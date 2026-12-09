@@ -2,8 +2,10 @@
 // Speed of each stage, to find bottlenecks: random exact seeks (originals vs proxies), sequential
 // decode / renderFrame / pipe-to-ffmpeg as the exporter does them; past-the-end seeks must not crash.
 #include "compositor.h"
+#include "exporter.h"
 #include "media.h"
 #include <QDir>
+#include <QFile>
 #include <QElapsedTimer>
 #include <QGuiApplication>
 #include <QProcess>
@@ -63,10 +65,27 @@ int main(int argc, char** argv) {
     ff.waitForFinished();
     std::printf("per 720p frame: decode %.1f ms, renderFrame %.1f ms (incl. decode), pipe to ffmpeg %.1f ms\n", dec, ren, pipe);
 
+    // real export: 3 clips x 2 s at 1280x720 through exportTimeline
+    Timeline ex;
+    ex.width = out.width(); ex.height = out.height();
+    for (int i = 0; i < 3; ++i) {
+        Clip c = Clip::media(ClipKind::Video, orig[i], VideoReader(orig[i]).duration(), i * 2.0, 0);
+        c.out = 2;
+        ex.clips.push_back(c);
+    }
+    ExportSettings es; es.path = dataDir() + "/tmp/pipeline_export.mp4"; es.width = out.width(); es.height = out.height();
+    std::atomic<bool> noCancel{false};
+    t.start();
+    const QString exErr = exportTimeline(ex, es, [](double) {}, noCancel);
+    const double wall = t.elapsed() / 1000.0;
+    QFile::remove(es.path);
+    if (!exErr.isEmpty()) std::printf("export error: %s\n", qPrintable(exErr));
+    std::printf("export 1280x720: %.2f s wall per %.1f s output = %.2f s/s\n", wall, ex.duration(), wall / ex.duration());
+
     VideoReader r(orig[0]);
     bool endOk = !r.frameAt(r.duration() + 5, {320, 180}, true).isNull();   // returns the last frame
     std::printf("seek past end: %s\n", endOk ? "last frame" : "FAIL");
-    bool ok = a > 0 && b > 0 && endOk;
+    bool ok = a > 0 && b > 0 && endOk && exErr.isEmpty();
     std::puts(ok ? "pipeline_test OK" : "pipeline_test FAIL");
     return ok ? 0 : 1;
 }

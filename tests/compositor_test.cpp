@@ -230,6 +230,17 @@ int main(int argc, char** argv) {
     err = exportTimeline(e, sc, [&](double) { if (++calls == 3) cancel = true; }, cancel);
     CHECK(err == "Cancelled" && !QFile::exists(sc.path));
 
+    // cancel while the writer is the bottleneck (4K frames: ffmpeg is slower than the render, so the queue is full)
+    cancel = false;
+    ExportSettings s4 = s; s4.path = dir.filePath("cancel4k.mp4"); s4.width = 3840; s4.height = 2160;
+    Timeline e4 = e; e4.width = 3840; e4.height = 2160;
+    calls = 0;
+    std::chrono::steady_clock::time_point tc;
+    err = exportTimeline(e4, s4, [&](double) { if (++calls == 8) { cancel = true; tc = std::chrono::steady_clock::now(); } }, cancel);
+    const double cancelSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tc).count();
+    std::printf("  cancel with full queue returned in %.2f s\n", cancelSec);
+    CHECK(err == "Cancelled" && !QFile::exists(s4.path) && cancelSec < 2);
+
     // never overwrite a source clip
     cancel = false;
     ExportSettings sw = s; sw.path = clips + "clip01.mp4";
