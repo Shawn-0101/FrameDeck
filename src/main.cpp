@@ -292,6 +292,8 @@ public:
         return ids;
     }
 
+    void startPlayback() { if (!playing) togglePlay(); }
+
     // --demo <folder> [repeats]: import every media file there (recursive) and place them on the main track.
     void startDemo(const QString& dir, int repeats) {
         std::vector<int> ids = importFiles(collectMedia({dir}));
@@ -707,5 +709,8 @@ int main(int argc, char** argv) {
     if (!scripted) w.offerRestore();
     if (int i = int(args.indexOf("--demo")); i >= 0 && i + 1 < args.size())
         w.startDemo(args[i + 1], i + 2 < args.size() ? args[i + 2].toInt() : 1);
+    // --play <seconds>: start playback after <seconds> (tests measure the preview fps shown in the status bar)
+    if (int i = int(args.indexOf("--play")); i >= 0 && i + 1 < args.size())
+        QTimer::singleShot(int(args[i + 1].toDouble() * 1000), &w, [&w] { w.startPlayback(); });
     return app.exec();
 }
