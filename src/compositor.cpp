@@ -5,6 +5,7 @@
 #include <QPainterPath>
 #include <QStringList>
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <list>
 #include <memory>
@@ -208,18 +209,28 @@ void drawText(Canvas& c, const Clip& clip, double t, double opacity, QPointF shi
     f.setPixelSize(std::max(1, int(clip.style.size * H + 0.5)));
     f.setBold(clip.style.bold);
     const QFontMetricsF fm(f);
+    double reveal = 1;
+    const Transform tf = animate(clip, clip.tfAt(t), t, &reveal);
+    const bool typed = activeAnim(clip, t) == Anim::Typewriter;
+    int budget = typed ? int(reveal * clip.text.size() + 1e-9) : INT_MAX;   // whole characters; the layout stays that of the full text
     const QStringList lines = clip.text.split('\n');
     double w = 0;
     for (const QString& l : lines) w = std::max(w, fm.horizontalAdvance(l));
     const double h = lines.size() * fm.lineSpacing();
     QPainterPath path;
     double y = -h / 2;
-    for (const QString& l : lines) { path.addText(-fm.horizontalAdvance(l) / 2, y + fm.ascent(), f, l); y += fm.lineSpacing(); }
+    for (const QString& l : lines) {
+        path.addText(-fm.horizontalAdvance(l) / 2, y + fm.ascent(), f, l.left(std::max(0, budget)));
+        budget -= l.size() + 1;
+        y += fm.lineSpacing();
+    }
+    if (reveal <= 0) return;
 
     c.p.save();
-    placeClip(c, clip.tfAt(t), opacity, shift);
+    placeClip(c, tf, opacity, shift);
+    const double pad = 0.3 * f.pixelSize(), edge = pad + clip.style.outlineWidth * H;
+    if (!typed && reveal < 1) c.p.setClipRect(QRectF(-w / 2 - edge, -h / 2 - edge, reveal * (w + 2 * edge), h + 2 * edge));   // Wipe
     if (clip.style.box.alpha() > 0) {
-        const double pad = 0.3 * f.pixelSize();
         c.p.fillRect(QRectF(-w / 2 - pad, -h / 2 - pad, w + 2 * pad, h + 2 * pad), clip.style.box);
     }
     if (clip.style.outlineWidth > 0)
@@ -231,7 +242,9 @@ void drawText(Canvas& c, const Clip& clip, double t, double opacity, QPointF shi
 // Draws one clip at timeline time t. A clip that is outside its range shows its edge frame.
 void drawLayer(Canvas& c, const Clip& clip, double t, double opacity = 1, QPointF shift = {}) {
     if (clip.kind == ClipKind::Text) return drawText(c, clip, t, opacity, shift);
-    const Transform tf = clip.tfAt(t);
+    double reveal = 1;
+    const Transform tf = animate(clip, clip.tfAt(t), t, &reveal);
+    if (reveal <= 0) return;
     const double keepW = std::max(0.05, 1 - tf.cropL - tf.cropR), keepH = std::max(0.05, 1 - tf.cropT - tf.cropB);
     const double s = std::min(1.0, tf.scale);   // never decode bigger than the output needs
     const QSize box(std::max(2, int(c.size.width() * s / keepW)), std::max(2, int(c.size.height() * s / keepH)));
@@ -248,6 +261,7 @@ void drawLayer(Canvas& c, const Clip& clip, double t, double opacity = 1, QPoint
 
     c.p.save();
     placeClip(c, tf, opacity, shift);
+    if (reveal < 1) c.p.setClipRect(QRectF(-fit.width() / 2, -fit.height() / 2, fit.width() * reveal, fit.height()));   // Wipe
     c.p.drawImage(QRectF(-fit.width() / 2, -fit.height() / 2, fit.width(), fit.height()), img);
     c.p.restore();
 }

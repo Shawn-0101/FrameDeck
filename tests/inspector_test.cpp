@@ -261,6 +261,37 @@ int main(int argc, char** argv) {
     CHECK(!in.findChild<QPushButton*>("keyDiamondTransform") && in.findChild<QPushButton*>("keyDiamondAudio"));
     in.showClip(0);
 
+    // animation: In / Out combo + duration, one undo step per change; Typewriter only for text; none for audio
+    FIND(animIn, QComboBox, "animIn");
+    FIND(animInDur, QDoubleSpinBox, "animInDurSpin");
+    FIND(animOut, QComboBox, "animOut");
+    FIND(animOutDur, QDoubleSpinBox, "animOutDurSpin");
+    CHECK(animIn->count() == 10 && !animInDur->isEnabled() && !animOutDur->isEnabled());
+    const int an = commits;
+    animIn->setCurrentIndex(int(Anim::Fade));
+    CHECK(tl.clips[0].anim.in == Anim::Fade && commits == an + 1 && last.clips[0].anim.in == Anim::None && animInDur->isEnabled());
+    animInDur->setValue(1.5);
+    NEAR(tl.clips[0].anim.inDur, 1.5);
+    CHECK(commits == an + 2);
+    animOut->setCurrentIndex(int(Anim::Zoom));
+    animOutDur->setValue(0.8);
+    CHECK(tl.clips[0].anim.out == Anim::Zoom && commits == an + 4);
+    NEAR(tl.clips[0].anim.outDur, 0.8);
+    in.findChild<QPushButton*>("resetAnimation")->click();
+    CHECK(tl.clips[0].anim.in == Anim::None && tl.clips[0].anim.out == Anim::None && commits == an + 5);
+    NEAR(tl.clips[0].anim.inDur, 0.5);
+    in.showClip(4);                                      // text clip
+    FIND(textIn, QComboBox, "animIn");
+    CHECK(textIn->count() == 11 && textIn->itemText(10) == "Typewriter");
+    textIn->setCurrentIndex(int(Anim::Typewriter));
+    CHECK(tl.clips[4].anim.in == Anim::Typewriter);
+    in.showClip(2);                                      // image
+    CHECK(in.findChild<QComboBox*>("animIn")->count() == 10);
+    in.showClip(3);                                      // audio
+    CHECK(!in.findChild<QComboBox*>("animIn"));
+    in.showClip(-1);
+    CHECK(!in.findChild<QComboBox*>("animIn"));
+
     if (fails) return 1;
     std::puts("inspector_test OK");
     return 0;

@@ -471,7 +471,7 @@ private:
             clip = addTextPreset(tl, t, id);
             if (clip < 0) r = Apply::Locked;
         } else {
-            r = type == "effect" ? applyEffect(tl, clip, id) : applyTransition(tl, clip, id);
+            r = type == "effect" ? applyEffect(tl, clip, id) : type == "anim" ? applyAnim(tl, clip, id) : applyTransition(tl, clip, id);
         }
         if (r != Apply::Ok) { theme::toast(this, applyMessage(r)); return; }
         commit(std::move(before));

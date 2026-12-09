@@ -277,11 +277,39 @@ int main(int argc, char** argv) {
         emit fxTiles->itemDoubleClicked(fxTiles->item(1));
         CHECK(AppTestAccess::undos(mw) == u && tl.clips[1].fx.sharpen == 0);
 
+        // animations: Text tab row (4 tiles) and Effects > Animations (6); double-click applies to the selected clip, one undo step
+        auto* textAnim = panel->findChild<QListWidget*>("textAnimTiles");
+        auto* fxAnim = panel->findChild<QListWidget*>("effectAnimTiles");
+        CHECK(textAnim && textAnim->count() == 4 && fxAnim && fxAnim->count() == 6);
+        CHECK(textAnim->item(0)->text() == "Typewriter" && fxAnim->item(0)->text() == "Fade in" && fxAnim->item(5)->text() == "Wipe in");
+        CHECK(!textAnim->item(1)->icon().isNull() && textAnim->item(1)->icon().pixmap(72, 40).toImage() != textAnim->item(2)->icon().pixmap(72, 40).toImage());
+        AppTestAccess::timeline(mw)->setSelected(1);
+        u = AppTestAccess::undos(mw);
+        emit fxAnim->itemDoubleClicked(fxAnim->item(2));        // Zoom in
+        CHECK(tl.clips[1].anim.in == Anim::Zoom && tl.clips[1].anim.out == Anim::None && AppTestAccess::undos(mw) == u + 1);
+        CHECK(tl.clips[0].anim.in == Anim::None && tl.clips[2].anim.in == Anim::None);
+        emit fxAnim->itemDoubleClicked(fxAnim->item(1));        // Fade out
+        CHECK(tl.clips[1].anim.in == Anim::Zoom && tl.clips[1].anim.out == Anim::Fade && AppTestAccess::undos(mw) == u + 2);
+        emit textAnim->itemDoubleClicked(textAnim->item(0));    // Typewriter: text clips only, refused on video
+        CHECK(tl.clips[1].anim.in == Anim::Zoom && AppTestAccess::undos(mw) == u + 2);
+        emit textAnim->itemDoubleClicked(textAnim->item(1));    // Pop works on any visual clip
+        CHECK(tl.clips[1].anim.in == Anim::Pop && AppTestAccess::undos(mw) == u + 3);
+        AppTestAccess::timeline(mw)->setSelected(-1);
+        emit textAnim->itemDoubleClicked(textAnim->item(1));
+        CHECK(AppTestAccess::undos(mw) == u + 3);
+        tl.clips.push_back(Clip());                             // a text clip takes Typewriter
+        tl.clips.back().kind = ClipKind::Text; tl.clips.back().still = true; tl.clips.back().out = 2; tl.clips.back().track = 1;
+        AppTestAccess::timeline(mw)->setSelected(3);
+        emit textAnim->itemDoubleClicked(textAnim->item(0));
+        CHECK(tl.clips[3].anim.in == Anim::Typewriter);
+        tl.clips.pop_back();
+        AppTestAccess::timeline(mw)->setSelected(-1);
+
         // transition drop: refused on the first clip (nothing before it), applied on a later one
         TimelineView* tv = AppTestAccess::timeline(mw);
-        auto drop = [&](const char* type, double t) {
+        auto drop = [&](const char* type, double t, const char* id = "0") {
             QMimeData md;
-            md.setData(QString("application/x-framedeck-") + type, "0");
+            md.setData(QString("application/x-framedeck-") + type, id);
             const QPointF pos(tv->tToX(t), tv->rowY(0) + TimelineView::H / 2);
             QDragEnterEvent enter(pos.toPoint(), Qt::CopyAction, &md, Qt::LeftButton, Qt::NoModifier);   // Qt only routes a drop after an accepted enter
             QApplication::sendEvent(tv, &enter);
@@ -296,9 +324,15 @@ int main(int argc, char** argv) {
         CHECK(!mw.findChildren<QWidget*>("toast").isEmpty());   // "Drop on a clip that follows another clip"
         drop("transition", 3.0);
         CHECK(tl.clips[1].transition == Transition::Crossfade && AppTestAccess::undos(mw) == u + 1);
+        tl.clips[1].anim = ClipAnim{};
+        drop("anim", 3.0);                                      // id 0 = Typewriter: refused on a video clip
+        CHECK(tl.clips[1].anim.in == Anim::None && AppTestAccess::undos(mw) == u + 1);
+        drop("anim", 3.0, "1");                                 // Pop
+        CHECK(tl.clips[1].anim.in == Anim::Pop && AppTestAccess::undos(mw) == u + 2);
         tl.tracks[0].locked = true;                             // a locked track refuses
         drop("effect", 3.0);
-        CHECK(AppTestAccess::undos(mw) == u + 1);
+        drop("anim", 3.0, "1");
+        CHECK(AppTestAccess::undos(mw) == u + 2);
         CHECK(applyEffect(tl, 1, 2) == Apply::Locked && applyTransition(tl, 1, 2) == Apply::Locked);
         CHECK(addTextPreset(tl, 0, 0) >= 0);                    // text goes to a free track above Main
     }

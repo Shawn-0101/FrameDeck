@@ -431,6 +431,15 @@ void TimelineView::paintEvent(QPaintEvent*) {
             p.setFont(normal);
         }
         p.fillRect(QRect(r.left(), r.top(), r.width(), 2), kc.lighter(170));   // kind bar
+        if (c.anim.in != Anim::None || c.anim.out != Anim::None) {            // in / out animation: a thin ramp at that edge
+            double ain, aout;
+            animSpans(c, &ain, &aout);
+            p.setPen(Qt::NoPen);
+            p.setBrush(theme::withAlpha(theme::accent, 130));
+            const double y = r.top() + 3, hh = 6, wi = ain * pps, wo = aout * pps;
+            if (wi > 0) p.drawPolygon(QPolygonF({{x0, y + hh}, {x0 + wi, y}, {x0 + wi, y + hh}}));
+            if (wo > 0) p.drawPolygon(QPolygonF({{x1 - wo, y}, {x1, y + hh}, {x1 - wo, y + hh}}));
+        }
         if (r.width() > 40) {
             QLinearGradient g(0, r.bottom() - 20, 0, r.bottom());
             g.setColorAt(0, theme::withAlpha(Qt::black, 0));
@@ -763,7 +772,7 @@ int TimelineView::clipAtPos(int track, double x) const {
     return -1;
 }
 
-static const char* const kPresetTypes[] = {"text", "transition", "effect"};
+static const char* const kPresetTypes[] = {"text", "transition", "effect", "anim"};
 static QString presetMime(const char* type) { return QString("application/x-framedeck-") + type; }
 static const char* presetTypeOf(const QMimeData* m) {
     for (const char* t : kPresetTypes) if (m->hasFormat(presetMime(t))) return t;

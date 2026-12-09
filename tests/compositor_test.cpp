@@ -94,6 +94,46 @@ int main(int argc, char** argv) {
     for (int y = 25; y < 65; ++y) for (int x = 40; x < 120; ++x) drawn |= im.pixel(x, y) != qRgb(10, 20, 30);
     CHECK(drawn);
 
+    // clip animations (preview == export: same renderFrame). Fake frames are 160x90 = the canvas, so the clip fills it.
+    {
+        const auto bg = [](QRgb c) { return near(c, 10, 20, 30, 0); };
+        auto vclip = [&](Anim in, Anim out) { Clip c = vid("red", 2, 0, 0); c.anim.in = in; c.anim.out = out; return c; };
+        tl.clips = {vclip(Anim::Fade, Anim::None)};
+        CHECK(bg(draw(tl, 0).pixel(80, 45)));                                        // Fade at 0: invisible
+        CHECK(near(draw(tl, tl.clips[0].anim.inDur).pixel(80, 45), 255, 0, 0, 0));   // at inDur: fully visible
+        CHECK(near(draw(tl, 1).pixel(80, 45), 255, 0, 0, 0));
+        tl.clips = {vclip(Anim::None, Anim::Fade)};
+        CHECK(near(draw(tl, 1).pixel(80, 45), 255, 0, 0, 0) && bg(draw(tl, 1.99999).pixel(80, 45)));
+        tl.clips = {vclip(Anim::SlideLeft, Anim::None)};
+        CHECK(bg(draw(tl, 0).pixel(80, 45)) && bg(draw(tl, 0).pixel(5, 45)));        // starts a canvas width to the left
+        QImage a = draw(tl, 0.1), b = draw(tl, 0.25);                                // red comes in from the left edge
+        const auto edge = [](const QImage& im) { int x = 0; while (x < im.width() && near(im.pixel(x, 45), 255, 0, 0, 0)) ++x; return x; };
+        CHECK(near(a.pixel(5, 45), 255, 0, 0, 0) && !near(a.pixel(155, 45), 255, 0, 0, 0));
+        CHECK(edge(b) > edge(a) && near(draw(tl, 0.5).pixel(155, 45), 255, 0, 0, 0));
+        tl.clips = {vclip(Anim::Wipe, Anim::None)};
+        tl.clips[0].anim.inDur = 1;                                                  // t = 0.2: p = 0.2, e = 0.488
+        const double e = 1 - std::pow(0.8, 3);
+        im = draw(tl, 0.2);
+        CHECK(near(im.pixel(int(160 * e * 0.5), 45), 255, 0, 0, 0) && bg(im.pixel(int(160 * e) + 6, 45)));   // half revealed = left part only
+        tl.clips[0].anim.inDur = 0.5; tl.clips[0].anim.in = Anim::Zoom;
+        CHECK(bg(draw(tl, 0).pixel(80, 45)) && near(draw(tl, 0.5).pixel(2, 2), 255, 0, 0, 0));
+
+        // text: Typewriter draws more pixels as it types; Wipe clips the text
+        Clip t; t.kind = ClipKind::Text; t.still = true; t.out = 3; t.text = "HELLO WORLD"; t.anim.in = Anim::Typewriter; t.anim.inDur = 1;
+        const auto ink = [&](double at) {
+            tl.clips = {t};
+            const QImage f = draw(tl, at);
+            int n = 0;
+            for (int y = 0; y < f.height(); ++y) for (int x = 0; x < f.width(); ++x) n += f.pixel(x, y) != qRgb(10, 20, 30);
+            return n;
+        };
+        const int i0 = ink(0), i1 = ink(0.1), i2 = ink(0.3), i3 = ink(1.5);
+        CHECK(i0 == 0 && i1 > 0 && i2 > i1 && i3 > i2);
+        t.anim.in = Anim::Wipe;
+        const int w1 = ink(0.1), w2 = ink(0.3);
+        CHECK(w1 < w2 && w2 <= i3 && ink(1.5) == i3);
+    }
+
     // transitions: red 0..2, blue 2..4, window [1.5, 2.5], t = 2 gives p = 0.5
     tl.clips = {vid("red", 2, 0, 0), vid("blue", 2, 2, 0)};
     tl.clips[1].transition = Transition::Crossfade; tl.clips[1].transitionDur = 1;

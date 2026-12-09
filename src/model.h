@@ -9,6 +9,8 @@
 enum class ClipKind { Video, Image, Audio, Text };
 enum class TrackKind { Visual, Audio };
 enum class Transition { None, Crossfade, FadeBlack, WipeLeft, SlideLeft };
+// Clip in / out animations. Slides enter from (and leave to) that side; Wipe and Typewriter reveal left to right.
+enum class Anim { None, Fade, SlideLeft, SlideRight, SlideUp, SlideDown, Zoom, Pop, Spin, Wipe, Typewriter };
 
 // Identity = media fitted inside the canvas (keep aspect) and centred.
 struct Transform {
@@ -61,6 +63,11 @@ struct TextStyle {
 };
 
 // A snapshot of the animatable values at time `t` (seconds from the clip's start on the timeline).
+struct ClipAnim {
+    Anim in = Anim::None;  double inDur = 0.5;     // seconds; in + out are scaled down together if longer than the clip
+    Anim out = Anim::None; double outDur = 0.5;
+};
+
 struct Keyframe {
     double t = 0;
     Transform tf;           // position, scale, rotation, opacity, crop
@@ -97,6 +104,8 @@ struct Clip {
     Transition transition = Transition::None;
     double transitionDur = 0.5;
 
+    ClipAnim anim;           // see animate()
+
     QString text;            // Text clips
     TextStyle style;
 
@@ -114,6 +123,14 @@ struct Clip {
     double srcAt(double t) const { return still ? in : in + (t - start) * speed; }
     bool visual() const { return kind != ClipKind::Audio; }
 };
+
+// In / out animation lengths in seconds (0 = none), scaled down together when they do not fit in the clip.
+void animSpans(const Clip& c, double* in, double* out);
+// The animation running at timelineT (None = at rest, or Typewriter on a non-text clip).
+Anim activeAnim(const Clip& c, double timelineT);
+// `base` (normally c.tfAt(t)) with the clip's in / out animation applied. *reveal (if given) is set to the
+// fraction 0..1 of the clip or text shown, left to right: below 1 only for Wipe and Typewriter.
+Transform animate(const Clip& c, Transform base, double timelineT, double* reveal);
 
 struct Track {
     TrackKind kind = TrackKind::Visual;

@@ -18,6 +18,10 @@ const std::pair<const char*, TrackKind> kTrackKinds[] = {{"visual", TrackKind::V
 const std::pair<const char*, Transition> kTransitions[] = {
     {"none", Transition::None}, {"crossfade", Transition::Crossfade}, {"fadeBlack", Transition::FadeBlack},
     {"wipeLeft", Transition::WipeLeft}, {"slideLeft", Transition::SlideLeft}};
+const std::pair<const char*, Anim> kAnims[] = {
+    {"none", Anim::None}, {"fade", Anim::Fade}, {"slideLeft", Anim::SlideLeft}, {"slideRight", Anim::SlideRight},
+    {"slideUp", Anim::SlideUp}, {"slideDown", Anim::SlideDown}, {"zoom", Anim::Zoom}, {"pop", Anim::Pop},
+    {"spin", Anim::Spin}, {"wipe", Anim::Wipe}, {"typewriter", Anim::Typewriter}};
 
 template <typename E, std::size_t N>
 QString enumName(E v, const std::pair<const char*, E> (&table)[N]) {
@@ -98,6 +102,12 @@ QJsonObject clipJson(const Clip& c) {
 
     j["transition"] = enumName(c.transition, kTransitions);
     j["transitionDur"] = c.transitionDur;
+    QJsonObject anim;
+    anim["in"] = enumName(c.anim.in, kAnims);
+    anim["inDur"] = c.anim.inDur;
+    anim["out"] = enumName(c.anim.out, kAnims);
+    anim["outDur"] = c.anim.outDur;
+    j["anim"] = anim;
     j["text"] = c.text;
 
     QJsonObject style;
@@ -206,8 +216,17 @@ bool readKeys(const QJsonObject& o, std::vector<Keyframe>& keys, QString& err) {
     return true;
 }
 
+// A name this version does not know (a newer file) means no animation, not a broken file.
+bool readAnim(const QJsonObject& o, const char* key, Anim& v, QString& err) {
+    const QJsonValue x = o.value(key);
+    if (x.isUndefined()) return true;
+    if (!x.isString()) { err = QString("'%1' must be a string").arg(key); return false; }
+    if (!parseEnum(x.toString(), kAnims, v)) v = Anim::None;
+    return true;
+}
+
 bool parseClip(const QJsonObject& o, Clip& c, QString& err) {
-    QJsonObject tf, color, fx, style;
+    QJsonObject tf, color, fx, style, anim;
     return readEnum(o, "kind", c.kind, kClipKinds, err)
         && readStr(o, "path", c.path, err)
         && readNum(o, "in", c.in, err) && readNum(o, "out", c.out, err)
@@ -232,6 +251,9 @@ bool parseClip(const QJsonObject& o, Clip& c, QString& err) {
         && readStr(fx, "lut", c.fx.lut, err) && readNum(fx, "lutStrength", c.fx.lutStrength, err)
         && readEnum(o, "transition", c.transition, kTransitions, err)
         && readNum(o, "transitionDur", c.transitionDur, err)
+        && readObj(o, "anim", anim, err)
+        && readAnim(anim, "in", c.anim.in, err) && readNum(anim, "inDur", c.anim.inDur, err)
+        && readAnim(anim, "out", c.anim.out, err) && readNum(anim, "outDur", c.anim.outDur, err)
         && readStr(o, "text", c.text, err)
         && readObj(o, "style", style, err)
         && readStr(style, "font", c.style.font, err)

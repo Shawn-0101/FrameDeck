@@ -173,6 +173,77 @@ int main() {
         CHECK(s.split(0, 4) && s.clips[0].keys.empty() && s.clips[1].keys.empty());
     }
 
+    // clip animations: a 4 s clip at 2..6, in / out 0.5 s; e = 1 - (1 - p)^3, p = 0.5 gives 0.875
+    {
+        const auto eq = [](double a, double b) { return std::abs(a - b) < 1e-9; };
+        const auto mk = [](Anim in, Anim out, double len = 4, ClipKind k = ClipKind::Video) {
+            Clip c = Clip::media(k, "m", len, 2, 0);
+            c.anim.in = in; c.anim.out = out;
+            return c;
+        };
+        double rv = 0;
+        const Transform id;
+        Clip c = mk(Anim::Fade, Anim::Fade);
+        CHECK(eq(animate(c, id, 2, &rv).opacity, 0) && rv == 1);
+        CHECK(eq(animate(c, id, 2.25, nullptr).opacity, 0.875) && eq(animate(c, id, 2.5, &rv).opacity, 1));
+        CHECK(eq(animate(c, id, 4, &rv).opacity, 1) && eq(animate(c, id, 5.75, &rv).opacity, 0.875) && eq(animate(c, id, 6, &rv).opacity, 0));
+        CHECK(eq(animate(c, {0, 0, 1, 0, 0.5}, 2.25, &rv).opacity, 0.4375));        // on top of the base value
+        CHECK(activeAnim(c, 4) == Anim::None && activeAnim(c, 2.1) == Anim::Fade);
+        c.anim = ClipAnim{};
+        CHECK(eq(animate(c, id, 2, &rv).opacity, 1));                               // no animation: unchanged
+        struct Slide { Anim a; double x, y; };
+        for (Slide s : {Slide{Anim::SlideLeft, -1, 0}, {Anim::SlideRight, 1, 0}, {Anim::SlideUp, 0, -1}, {Anim::SlideDown, 0, 1}}) {
+            c = mk(s.a, Anim::None);
+            Transform t = animate(c, id, 2, &rv);
+            CHECK(eq(t.x, s.x) && eq(t.y, s.y));
+            t = animate(c, id, 2.25, &rv);
+            CHECK(eq(t.x, s.x * 0.125) && eq(t.y, s.y * 0.125));
+            t = animate(c, id, 2.5, &rv);
+            CHECK(eq(t.x, 0) && eq(t.y, 0));
+            c.anim = {Anim::None, 0.5, s.a, 0.5};                                    // out: leaves to that same side
+            t = animate(c, id, 6, &rv);
+            CHECK(eq(t.x, s.x) && eq(t.y, s.y) && eq(animate(c, id, 5.5, &rv).x, 0));
+        }
+        c = mk(Anim::Zoom, Anim::None);
+        Transform t = animate(c, id, 2, &rv);
+        CHECK(eq(t.scale, 0.6) && eq(t.opacity, 0) && eq(animate(c, id, 2.5, &rv).scale, 1));
+        c = mk(Anim::Spin, Anim::None);
+        t = animate(c, id, 2, &rv);
+        CHECK(eq(t.rotation, -90) && eq(t.opacity, 0) && eq(animate(c, id, 2.5, &rv).rotation, 0));
+        c = mk(Anim::Pop, Anim::None);
+        double top = 0;
+        for (double s = 2; s <= 2.5; s += 0.005) top = std::max(top, animate(c, id, s, &rv).scale);
+        CHECK(eq(animate(c, id, 2, &rv).scale, 0.85) && eq(animate(c, id, 2.5, &rv).scale, 1) && top > 1.03 && top <= 1.04 + 1e-9);
+        c = mk(Anim::Wipe, Anim::Wipe);
+        animate(c, id, 2, &rv); CHECK(rv == 0);
+        animate(c, id, 2.25, &rv); CHECK(eq(rv, 0.875));
+        animate(c, id, 3, &rv); CHECK(rv == 1);
+        animate(c, id, 5.75, &rv); CHECK(eq(rv, 0.875));
+        c = mk(Anim::Typewriter, Anim::None, 3, ClipKind::Text);
+        animate(c, id, 2.25, &rv); CHECK(eq(rv, 0.875) && activeAnim(c, 2.25) == Anim::Typewriter);
+        c.kind = ClipKind::Image;                                                   // text only
+        animate(c, id, 2.25, &rv); CHECK(rv == 1 && activeAnim(c, 2.25) == Anim::None);
+
+        // in + out longer than the clip: both scaled down together
+        c = mk(Anim::Fade, Anim::Fade, 1);                                          // 2..3, 0.5 + 0.5 fits exactly
+        c.anim.inDur = c.anim.outDur = 0.8;                                         // 1.6 s asked for 1 s: 0.5 each
+        double ai, ao;
+        animSpans(c, &ai, &ao);
+        CHECK(eq(ai, 0.5) && eq(ao, 0.5));
+        CHECK(eq(animate(c, id, 2.25, &rv).opacity, 0.875) && eq(animate(c, id, 2.5, &rv).opacity, 1) && eq(animate(c, id, 3, &rv).opacity, 0));
+        c.anim.out = Anim::None;                                                    // only `in` counts: not scaled
+        animSpans(c, &ai, &ao);
+        CHECK(eq(ai, 0.8) && ao == 0);
+
+        // split: the first half keeps `in`, the second keeps `out`
+        Timeline s;
+        s.clips = {mk(Anim::Fade, Anim::Zoom)};
+        CHECK(s.split(0, 4));
+        CHECK(s.clips[0].anim.in == Anim::Fade && s.clips[0].anim.out == Anim::None);
+        CHECK(s.clips[1].anim.in == Anim::None && s.clips[1].anim.out == Anim::Zoom);
+        CHECK(eq(animate(s.clips[1], id, 4, &rv).opacity, 1) && eq(animate(s.clips[0], id, 3.99, &rv).opacity, 1));   // nothing replays at the cut
+    }
+
     std::puts("model_test OK");
     return 0;
 }

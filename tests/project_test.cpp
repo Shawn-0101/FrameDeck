@@ -50,6 +50,7 @@ bool same(const Clip& a, const Clip& b) {
     FIELD(speed); FIELD(still); FIELD(volume); FIELD(muted); FIELD(fadeIn); FIELD(fadeOut);
     if (!same(a.tf, b.tf) || !same(a.color, b.color) || !same(a.fx, b.fx)) return false;
     FIELD(transition); FIELD(transitionDur); FIELD(text);
+    FIELD(anim.in); FIELD(anim.inDur); FIELD(anim.out); FIELD(anim.outDur);
     if (a.keys.size() != b.keys.size()) return differs("keys.size");
     for (std::size_t i = 0; i < a.keys.size(); ++i)
         if (!same(a.keys[i], b.keys[i])) { std::printf("  at key %zu\n", i); return false; }
@@ -98,6 +99,7 @@ Timeline sample() {
     a.fx.keyColor = QColor(10, 20, 250); a.fx.keySimilarity = 0.42; a.fx.keyBlend = 0.17;
     a.fx.lut = QString::fromUtf8(u8"D:/luts/film \u00E9.cube"); a.fx.lutStrength = 0.65;
     a.transition = Transition::Crossfade; a.transitionDur = 0.75;
+    a.anim = {Anim::SlideUp, 0.8, Anim::Spin, 1.25};
     a.style.font = "Arial"; a.style.size = 0.1; a.style.color = QColor(255, 200, 0, 128);
     a.style.bold = false; a.style.outline = QColor(10, 20, 30, 40); a.style.outlineWidth = 0.01;
     a.style.box = QColor(1, 2, 3, 4);
@@ -125,6 +127,7 @@ Timeline sample() {
     d.start = 12; d.in = 0; d.out = 4; d.still = true; d.track = 2;
     d.text = QString::fromUtf8(u8"Song \u266A 2026\nsecond line");
     d.transition = Transition::WipeLeft; d.transitionDur = 0.25;
+    d.anim = {Anim::Typewriter, 1.5, Anim::Wipe, 0.25};
     d.style.font = "Georgia"; d.style.size = 0.12; d.style.color = QColor(255, 0, 128, 255);
     d.style.bold = false; d.style.outline = QColor(0, 255, 0, 200); d.style.outlineWidth = 0.02;
     d.style.box = QColor(5, 5, 5, 160);
@@ -166,6 +169,7 @@ int main() {
     CHECK(json.value("version").toInt() == 1);
     CHECK(json.value("background").toString() == QLatin1String("#c80c2238"));
     CHECK(json.value("clips").toArray().at(0).toObject().value("transition").toString() == QLatin1String("crossfade"));
+    CHECK(json.value("clips").toArray().at(0).toObject().value("anim").toObject().value("in").toString() == QLatin1String("slideUp"));
 
     QTemporaryDir dir;
     CHECK(dir.isValid());
@@ -194,6 +198,9 @@ int main() {
     CHECK(c.tf.x == 0.5 && c.tf.scale == 1 && c.speed == 1);
     CHECK(c.transition == Transition::None && c.style.font == QLatin1String("Segoe UI"));
     CHECK(c.keys.empty());                                              // old file: no "keys"
+    CHECK(c.anim.in == Anim::None && c.anim.out == Anim::None && c.anim.inDur == 0.5);   // old file: no "anim"
+    CHECK_ERR(fromJson(parse("{\"version\":1,\"clips\":[{\"anim\":{\"in\":\"swoosh\",\"out\":\"pop\",\"outDur\":2}}]}"), p, &err));
+    CHECK(p.clips[0].anim.in == Anim::None && p.clips[0].anim.out == Anim::Pop && p.clips[0].anim.outDur == 2);   // unknown name: None
     CHECK(c.fx.isIdentity() && c.fx.keyColor == QColor(0, 255, 0) && c.fx.lutStrength == 1);   // old file: no "fx"
     std::puts("  missing fields keep defaults");
 

@@ -41,6 +41,15 @@ const std::vector<EffectPreset>& effectPresets() {
     return p;
 }
 
+const std::vector<AnimPreset>& animPresets() {
+    static const std::vector<AnimPreset> p = {
+        {"Typewriter", Anim::Typewriter, false}, {"Pop", Anim::Pop, false}, {"Fade", Anim::Fade, false}, {"Slide up", Anim::SlideUp, false},
+        {"Fade in", Anim::Fade, false}, {"Fade out", Anim::Fade, true}, {"Zoom in", Anim::Zoom, false},
+        {"Slide in", Anim::SlideLeft, false}, {"Spin in", Anim::Spin, false}, {"Wipe in", Anim::Wipe, false},
+    };
+    return p;
+}
+
 const std::vector<const char*>& transitionNames() {
     static const std::vector<const char*> n = {"Crossfade", "Fade to black", "Wipe", "Slide"};
     return n;
@@ -53,6 +62,7 @@ QString applyMessage(Apply a) {
         case Apply::NoClip: return "Drop on a clip, or select one first";
         case Apply::NoPrev: return "Drop on a clip that follows another clip";
         case Apply::WrongKind: return "This works on video, image and text clips";
+        case Apply::TextOnly: return "Typewriter works on text clips only";
         default: return {};
     }
 }
@@ -78,6 +88,16 @@ Apply applyEffect(Timeline& tl, int clip, int effect) {
     if (Apply r = checkClip(tl, clip); r != Apply::Ok) return r;
     if (effect < 0 || effect >= int(effectPresets().size())) return Apply::NoClip;
     effectPresets()[effect].apply(tl.clips[clip]);
+    return Apply::Ok;
+}
+
+Apply applyAnim(Timeline& tl, int clip, int preset) {
+    if (Apply r = checkClip(tl, clip); r != Apply::Ok) return r;
+    if (preset < 0 || preset >= int(animPresets().size())) return Apply::NoClip;
+    const AnimPreset& a = animPresets()[preset];
+    Clip& c = tl.clips[clip];
+    if (a.anim == Anim::Typewriter && c.kind != ClipKind::Text) return Apply::TextOnly;
+    (a.out ? c.anim.out : c.anim.in) = a.anim;
     return Apply::Ok;
 }
 
@@ -157,8 +177,8 @@ private:
 
 constexpr QSize kTile(128, 72);
 
-static QPixmap roundedTile(const std::function<void(QPainter&, QRect)>& draw) {
-    QPixmap pm(kTile);
+static QPixmap roundedTile(const std::function<void(QPainter&, QRect)>& draw, QSize size = kTile) {
+    QPixmap pm(size);
     pm.fill(Qt::transparent);
     QPainter p(&pm);
     p.setRenderHint(QPainter::Antialiasing);
@@ -214,6 +234,53 @@ static QPixmap transitionTile(int id, double secs) {
     static const double rest[] = {0.5, 0.3, 0.65, 0.35};
     const double q = secs < 0 ? rest[id] : theme::easeInOut().valueForProgress(std::min(1.0, std::fmod(secs, 1.2)));
     return roundedTile([&](QPainter& p, QRect r) { drawBlend(p, r, id, q); });
+}
+
+// Animation tiles are small and calm: "Text" (text presets) or a block, run through the real animate().
+constexpr QSize kAnimTile(72, 40);
+constexpr double kAnimLoop = 1.6, kAnimDur = 0.6;   // preview loop and length of the animation inside it
+
+// secs < 0: the resting picture, a quarter into the animation. Otherwise a looping preview.
+static QPixmap animTile(int id, double secs) {
+    const AnimPreset& a = animPresets()[id];
+    Clip c;
+    c.kind = ClipKind::Text;
+    c.still = true;
+    c.out = kAnimLoop;
+    (a.out ? c.anim.out : c.anim.in) = a.anim;
+    c.anim.inDur = c.anim.outDur = kAnimDur;
+    const double quarter = kAnimDur / 4, t = secs < 0 ? (a.out ? kAnimLoop - quarter : quarter) : std::fmod(secs, kAnimLoop);
+    double reveal;
+    const Transform tf = animate(c, {}, t, &reveal);
+    return roundedTile([&](QPainter& p, QRect r) {
+        QLinearGradient g(r.topLeft(), r.bottomRight());
+        g.setColorAt(0, theme::bg3);
+        g.setColorAt(1, theme::bg0);
+        p.fillRect(r, g);
+        p.translate(r.center().x() + tf.x * r.width(), r.center().y() + tf.y * r.height());
+        p.rotate(tf.rotation);
+        p.scale(tf.scale, tf.scale);
+        p.setOpacity(std::clamp(tf.opacity, 0.0, 1.0));
+        QFont f;
+        f.setBold(true);
+        f.setPixelSize(r.height() / 2);
+        const QFontMetricsF fm(f);
+        const QString word = "Text";
+        const bool text = id < 4;
+        const QRectF box = text ? QRectF(-fm.horizontalAdvance(word) / 2, -fm.height() / 2, fm.horizontalAdvance(word), fm.height())
+                                : QRectF(-r.width() * 0.25, -r.height() * 0.25, r.width() * 0.5, r.height() * 0.5);
+        if (!text) {
+            p.setClipRect(QRectF(box.left(), box.top(), box.width() * reveal, box.height()));
+            p.setPen(Qt::NoPen);
+            p.setBrush(theme::accent);
+            p.drawRoundedRect(box, 4, 4);
+        } else {
+            if (a.anim != Anim::Typewriter && reveal < 1) p.setClipRect(QRectF(box.left(), box.top(), box.width() * reveal, box.height()));
+            p.setFont(f);
+            p.setPen(theme::t0);
+            p.drawText(QPointF(box.left(), box.top() + fm.ascent()), a.anim == Anim::Typewriter ? word.left(int(reveal * word.size() + 1e-9)) : word);
+        }
+    }, kAnimTile);
 }
 
 static QImage scene() {
@@ -291,10 +358,10 @@ class TileList : public QListWidget {
 public:
     std::function<QPixmap(int, double)> anim;
 
-    explicit TileList(const QString& kind) : mime("application/x-framedeck-" + kind) {
+    explicit TileList(const QString& kind, QSize icon = kTile, QSize grid = {150, 104}) : mime("application/x-framedeck-" + kind) {
         setViewMode(QListView::IconMode);
-        setIconSize(kTile);
-        setGridSize({150, 104});
+        setIconSize(icon);
+        setGridSize(grid);
         setTextElideMode(Qt::ElideMiddle);
         setResizeMode(QListView::Adjust);
         setMovement(QListView::Static);
@@ -494,11 +561,15 @@ QLabel#hint { color: %5; font-size: 8pt; }
     for (const auto& t : textPresets()) textNames << t.name;
     for (const auto& e : effectPresets()) effectNames << e.name;
     for (const char* t : transitionNames()) transNames << t;
-    pages->addWidget(tilePage("text", "Double-click, or drag onto the timeline, to add text.", textNames,
-                              [](int i) { return textTile(textPresets()[i]); }));
+    QWidget* textPage = tilePage("text", "Double-click, or drag onto the timeline, to add text.", textNames,
+                                 [](int i) { return textTile(textPresets()[i]); });
+    pages->addWidget(textPage);
     pages->addWidget(tilePage("transition", "Drag onto a clip that follows another clip, or double-click to apply to the selected clip. Hover to preview.",
                               transNames, [](int i) { return transitionTile(i, -1); }, transitionTile));
-    pages->addWidget(tilePage("effect", "Drag onto a clip, or double-click to apply to the selected clip.", effectNames, effectTile));
+    QWidget* effectPage = tilePage("effect", "Drag onto a clip, or double-click to apply to the selected clip.", effectNames, effectTile);
+    pages->addWidget(effectPage);
+    animGroup(textPage, "Animate a clip: drag onto it, or double-click.", "textAnimTiles", 0, 4, 72);
+    animGroup(effectPage, "Animations", "effectAnimTiles", 4, 10, 144);
 
     scrub = std::make_unique<ScrubCache>(dataDir() + "/cache/scrub", this, [this](const QString& path) {
         if (hot && lib->at(hot->data(Qt::UserRole).toInt()).path == path) showScrub();
@@ -531,8 +602,29 @@ QWidget* MediaPanel::tilePage(const QString& type, const QString& hint, const QS
     connect(list, &QListWidget::itemDoubleClicked, this, [this, type](QListWidgetItem* it) {
         emit activated(type, it->data(Qt::UserRole).toInt());
     });
+    list->setMinimumHeight(220);                     // two tile rows stay visible above an animation group
     v->addWidget(list, 1);
     return page;
+}
+
+// Appends a titled row of animation tiles (presets first..last-1) to a tile page; they drag out as "anim".
+void MediaPanel::animGroup(QWidget* page, const QString& title, const QString& name, int first, int last, int height) {
+    auto* v = static_cast<QVBoxLayout*>(page->layout());
+    auto* h = new QLabel(title);
+    h->setObjectName("hint");
+    v->addWidget(h);
+    auto* list = new TileList("anim", kAnimTile, {82, 66});
+    list->setObjectName(name);
+    list->anim = animTile;
+    list->setFixedHeight(height);
+    for (int i = first; i < last; ++i) {
+        auto* it = new QListWidgetItem(animTile(i, -1), animPresets()[i].name);
+        it->setData(Qt::UserRole, i);
+        it->setToolTip(animPresets()[i].name);
+        list->addItem(it);
+    }
+    connect(list, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* it) { emit activated("anim", it->data(Qt::UserRole).toInt()); });
+    v->addWidget(list);
 }
 
 bool MediaPanel::shown(const Media& m) const {

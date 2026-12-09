@@ -444,6 +444,34 @@ void Inspector::showClip(int index) {
         slider(g, "Opacity", "opacity", TFREF(opacity), 0, 100, 1, 100, " %");
     }
 
+    if (!audio) {
+        auto* g = section(v, "Animation", resetWith([this] { clip().anim = ClipAnim{}; }));
+        QStringList names{"None", "Fade", "Slide left", "Slide right", "Slide up", "Slide down", "Zoom", "Pop", "Spin", "Wipe"};
+        if (text) names << "Typewriter";             // index == int(Anim)
+        const auto row = [&](const char* label, const char* name, Anim ClipAnim::*kind, double ClipAnim::*dur) {
+            auto* combo = addCombo(g, label, name, names, int(c.anim.*kind));
+            auto* spin = new QDoubleSpinBox;
+            spin->setObjectName(QString(name) + "DurSpin");
+            spin->setRange(0.1, 10);
+            spin->setSingleStep(0.1);
+            spin->setDecimals(1);
+            spin->setSuffix(" s");
+            spin->setKeyboardTracking(false);
+            spin->setValue(c.anim.*dur);
+            spin->setEnabled(c.anim.*kind != Anim::None);
+            g->addWidget(new QLabel("Duration"), g->rowCount(), 0);
+            g->addWidget(spin, g->rowCount() - 1, 1, 1, 2);
+            connect(combo, &QComboBox::currentIndexChanged, this, [this, spin, kind](int i) {
+                if (i < 0) return;
+                edit([&] { clip().anim.*kind = Anim(i); });
+                spin->setEnabled(i != 0);
+            });
+            connect(spin, &QDoubleSpinBox::valueChanged, this, [this, dur](double x) { edit([&] { clip().anim.*dur = x; }); });
+        };
+        row("In", "animIn", &ClipAnim::in, &ClipAnim::inDur);
+        row("Out", "animOut", &ClipAnim::out, &ClipAnim::outDur);
+    }
+
     if (!audio && !text) {
         auto* g = section(v, "Crop", resetWith([this] {
             Transform& t = tfTarget(true);

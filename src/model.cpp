@@ -78,6 +78,50 @@ static Keyframe sample(const std::vector<Keyframe>& k, double rel) {
 Transform Clip::tfAt(double timelineT) const { return keys.empty() ? tf : sample(keys, timelineT - start).tf; }
 double Clip::volumeAt(double timelineT) const { return keys.empty() ? volume : sample(keys, timelineT - start).volume; }
 
+// How far the animation has entered at t: 0 = hidden .. 1 = at rest (ease-out cubic; the out animation is the
+// in animation run backwards, i.e. ease-in over time). Returns the animation, None when at rest.
+void animSpans(const Clip& c, double* in, double* out) {
+    *in = c.anim.in == Anim::None ? 0 : std::max(0.0, c.anim.inDur);
+    *out = c.anim.out == Anim::None ? 0 : std::max(0.0, c.anim.outDur);
+    if (*in + *out > c.length()) { const double k = c.length() / (*in + *out); *in *= k; *out *= k; }
+}
+
+static Anim animPhase(const Clip& c, double t, double& e) {
+    const double len = c.length();
+    double in, out;
+    animSpans(c, &in, &out);
+    const double rel = t - c.start;
+    double p;
+    Anim a;
+    if (in > 0 && rel < in) { a = c.anim.in; p = rel / in; }
+    else if (out > 0 && rel > len - out) { a = c.anim.out; p = (len - rel) / out; }
+    else return Anim::None;
+    if (a == Anim::Typewriter && c.kind != ClipKind::Text) return Anim::None;
+    p = std::clamp(p, 0.0, 1.0);
+    e = 1 - (1 - p) * (1 - p) * (1 - p);
+    return a;
+}
+
+Anim activeAnim(const Clip& c, double t) { double e; return animPhase(c, t, e); }
+
+Transform animate(const Clip& c, Transform tf, double t, double* reveal) {
+    if (reveal) *reveal = 1;
+    double e;
+    switch (animPhase(c, t, e)) {
+    case Anim::Fade: tf.opacity *= e; break;
+    case Anim::SlideLeft: tf.x -= 1 - e; break;
+    case Anim::SlideRight: tf.x += 1 - e; break;
+    case Anim::SlideUp: tf.y -= 1 - e; break;
+    case Anim::SlideDown: tf.y += 1 - e; break;
+    case Anim::Zoom: tf.scale *= 0.6 + 0.4 * e; tf.opacity *= e; break;
+    case Anim::Pop: tf.scale *= e < 0.7 ? 0.85 + 0.19 * e / 0.7 : 1.04 - 0.04 * (e - 0.7) / 0.3; tf.opacity *= e; break;
+    case Anim::Spin: tf.rotation -= 90 * (1 - e); tf.opacity *= e; break;
+    case Anim::Wipe: case Anim::Typewriter: if (reveal) *reveal = e; break;
+    case Anim::None: break;
+    }
+    return tf;
+}
+
 bool Timeline::split(int index, double t) {
     if (index < 0 || index >= int(clips.size())) return false;
     Clip& a = clips[index];
@@ -102,6 +146,8 @@ bool Timeline::split(int index, double t) {
         b.in = cut;
     }
     b.start = t;
+    a.anim.out = Anim::None;             // nothing replays at the cut: the first half keeps `in`, the second `out`
+    b.anim.in = Anim::None;
     b.transition = Transition::None;     // the cut between the halves is a plain cut
     clips.push_back(b);
     return true;
@@ -165,6 +211,7 @@ bool Timeline::freezeFrame(int index, double t, double len) {
     frame.muted = true;
     frame.fadeIn = frame.fadeOut = 0;
     frame.transition = Transition::None;
+    frame.anim = ClipAnim{};
     for (Clip& c : clips)
         if (c.track == frame.track && c.start >= t - 1e-6) c.start += len;
     clips.push_back(frame);

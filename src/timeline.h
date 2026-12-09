@@ -65,7 +65,7 @@ signals:
     void selectionChanged(int index);   // click, delete, undo; -1 = nothing
     void zoomChanged(double pixelsPerSecond);   // any zoom: wheel, keys, fit, setZoom
     void filesDropped(const QStringList& paths);   // files/folders from Explorer
-    // A panel tile ("text", "transition" or "effect"; id = tile index) dropped on the clip under the cursor
+    // A panel tile ("text", "transition", "effect" or "anim"; id = tile index) dropped on the clip under the cursor
     // (-1 = none, also on a locked track: the receiver refuses). t = time under the cursor.
     void presetDropped(const QString& type, int id, int clip, double t);
 
