@@ -25,6 +25,16 @@ struct ColorAdjust {
     bool isIdentity() const { return brightness == 0 && contrast == 1 && saturation == 1 && temperature == 0; }
 };
 
+// Colour presets, shared by the inspector's Look menu and the Effects panel.
+struct ColorLook { const char* name; ColorAdjust c; };
+inline const ColorLook kColorLooks[] = {
+    {"None", {0, 1, 1, 0}}, {"B&W", {0, 1.1, 0, 0}}, {"Warm", {0, 1, 1.1, 0.4}},
+    {"Cool", {0, 1, 1.05, -0.4}}, {"Vivid", {0, 1.2, 1.5, 0}}, {"Faded", {0.1, 0.8, 0.7, 0}}};
+inline ColorAdjust colorLook(const char* name) {
+    for (const ColorLook& l : kColorLooks) if (QString(l.name) == name) return l.c;
+    return {};
+}
+
 // Filters applied after colour adjust, with FFmpeg libavfilter. Sizes are relative to the canvas, so the
 // small preview and the full-size export look the same.
 struct Effects {

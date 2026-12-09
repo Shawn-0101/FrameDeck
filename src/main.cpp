@@ -2,10 +2,12 @@
 #include "dialogs.h"
 #include "library.h"
 #include "media.h"
+#include "mediapanel.h"
 #include "model.h"
 #include "playback.h"
 #include "inspector.h"
 #include "project.h"
+#include "startscreen.h"
 #include "theme.h"
 #include "timeline.h"
 #include <QtWidgets>
@@ -32,21 +34,6 @@ protected:
         p.setRenderHint(QPainter::SmoothPixmapTransform);   // only matters for a frame from before a resize
         QSize s = img.size().scaled(size(), Qt::KeepAspectRatio);
         p.drawImage(QRect(QPoint((width() - s.width()) / 2, (height() - s.height()) / 2), s), img);
-    }
-};
-
-// Media bin. Drags carry library indexes to the timeline.
-class MediaList : public QListWidget {
-public:
-    using QListWidget::QListWidget;
-protected:
-    QStringList mimeTypes() const override { return {"application/x-framedeck-media"}; }
-    QMimeData* mimeData(const QList<QListWidgetItem*>& items) const override {
-        QStringList ids;
-        for (auto* i : items) ids << QString::number(i->data(Qt::UserRole).toInt());
-        auto* md = new QMimeData;
-        md->setData("application/x-framedeck-media", ids.join(',').toUtf8());
-        return md;
     }
 };
 
@@ -84,18 +71,8 @@ public:
         fullView->onResize = preview->onResize;
         new QShortcut(QKeySequence(Qt::Key_Escape), fullView, [this] { setFullPreview(false); });
 
-        bin = new MediaList;
-        bin->setViewMode(QListView::IconMode);
-        bin->setIconSize({128, 72});
-        bin->setGridSize({150, 110});
-        bin->setTextElideMode(Qt::ElideMiddle);      // long camera names keep their start and extension
-        bin->setResizeMode(QListView::Adjust);
-        bin->setMovement(QListView::Static);
-        bin->setUniformItemSizes(true);              // lets the view skip per-item layout
-        bin->setLayoutMode(QListView::Batched);
-        bin->setSelectionMode(QAbstractItemView::ExtendedSelection);
-        bin->setDragEnabled(true);
-        bin->setDragDropMode(QAbstractItemView::DragOnly);
+        panel = new MediaPanel(&lib);
+        bin = panel->bin;
 
         timeline = new TimelineView(&tl, &lib);
         timeline->commit = [this](Timeline b) { commit(std::move(b)); };
@@ -256,7 +233,7 @@ public:
 
         auto* top = new QSplitter;
         top->setHandleWidth(8);
-        top->addWidget(bin);
+        top->addWidget(panel);
         top->addWidget(pv);
         top->addWidget(inspector);
         top->setStretchFactor(1, 2);
@@ -307,11 +284,25 @@ public:
         cl->setSpacing(8);
         cl->addWidget(topRow->parentWidget());
         cl->addWidget(split, 1);
-        setCentralWidget(central);
+        editorPage = central;
+        stack = new QStackedWidget;
+        stack->addWidget(central);
+        start = new StartScreen(dataDir());
+        stack->addWidget(start);
+        setCentralWidget(stack);
+        connect(start, &StartScreen::newRequested, this, [this] { showEditor(); });
+        connect(start, &StartScreen::openRequested, this, [this] { openProject(); });
+        connect(start, &StartScreen::recentRequested, this, [this](const QString& p) { loadInto(p); });
+        connect(start, &StartScreen::mediaDropped, this, [this](const QStringList& p) { startWith(p); });
+        connect(panel, &MediaPanel::importRequested, aImport, &QAction::trigger);
+        connect(panel, &MediaPanel::activated, this, [this](const QString& type, int id) { usePreset(type, id, -1, playhead); });
+        connect(timeline, &TimelineView::presetDropped, this, [this](const QString& type, int id, int clip, double t) {
+            usePreset(type, id, clip, t, true);
+        });
 
         connect(&lib, &MediaLibrary::mediaReady, this, [this](int i) {
             const Media& m = lib.at(i);
-            items[i]->setIcon(binIcon(m));
+            items[i]->setIcon(MediaPanel::binIcon(m));
             if (!m.ready) warnOnce("read:" + m.path, "Could not read " + QFileInfo(m.path).fileName());
             const char* kind = m.kind == ClipKind::Image ? "Image" : m.kind == ClipKind::Audio ? "Audio" : "Video";
             items[i]->setToolTip(!m.ready ? m.path + "\n(could not read this file)"
@@ -320,12 +311,9 @@ public:
             timeline->update();
             drainAppendQueue();
         });
-        connect(timeline, &TimelineView::filesDropped, this, [this](const QStringList& paths) {
-            for (int i : importFiles(collectMedia(paths))) appendQueue.push_back(i);
-            drainAppendQueue();
-        });
+        connect(timeline, &TimelineView::filesDropped, this, [this](const QStringList& paths) { startWith(paths); });
         connect(&lib, &MediaLibrary::waveReady, this, [this](int i) {
-            items[i]->setIcon(binIcon(lib.at(i)));
+            items[i]->setIcon(MediaPanel::binIcon(lib.at(i)));
             timeline->update();
         });
         connect(&lib, &MediaLibrary::proxyProgress, this, [this](int i) { showProxy(i); });
@@ -380,42 +368,54 @@ public:
     ~MainWindow() override { audio.stop(); renderer.stop(); }
 
     // Start-up: unsaved work from a crashed session, or delete the leftover.
-    void offerRestore() {
-        if (!QFile::exists(autosavePath())) return;
-        if (QMessageBox::question(this, "FrameDeck", "Restore unsaved work?") == QMessageBox::Yes) {
-            if (loadInto(autosavePath())) {          // loadInto deletes the autosave: write it back at once
-                projectPath.clear(); modified = true; updateTitle();
-                ::saveProject(tl, autosavePath(), nullptr);
-            }
-        } else {
+    bool offerRestore() {                            // true = the work came back
+        if (!QFile::exists(autosavePath())) return false;
+        if (QMessageBox::question(this, "FrameDeck", "Restore unsaved work?") != QMessageBox::Yes) {
             QFile::remove(autosavePath());
+            return false;
         }
+        if (!loadInto(autosavePath())) return false;
+        projectPath.clear(); modified = true; updateTitle();    // loadInto deletes the autosave: write it back at once
+        ::saveProject(tl, autosavePath(), nullptr);
+        return true;
     }
 
     std::vector<int> importFiles(const QStringList& files) {
+        showEditor();                                // importing starts a project
         std::vector<int> ids;
         for (const QString& f : files) {
             int i = lib.add(f);
             ids.push_back(i);
             if (i < int(items.size())) continue;      // already imported
-            auto* it = new QListWidgetItem(QFileInfo(f).fileName());
-            it->setData(Qt::UserRole, i);
-            it->setIcon(binIcon(lib.at(i)));
-            bin->addItem(it);
-            items.push_back(it);
+            items.push_back(panel->add(i));
         }
         return ids;
     }
 
     void startPlayback() { if (!playing) togglePlay(); }
 
-    // --demo <folder> [repeats]: import every media file there (recursive) and place them on the main track.
-    void startDemo(const QString& dir, int repeats) {
-        std::vector<int> ids = importFiles(collectMedia({dir}));
+    // Imports media files and folders and places them on the main track, in order.
+    void startWith(const QStringList& paths, int repeats = 1) {
+        const std::vector<int> ids = importFiles(collectMedia(paths));
         for (int r = 0; r < repeats; ++r)
             for (int i : ids) appendQueue.push_back(i);
         drainAppendQueue();
     }
+
+    void showStart() { start->reload(); stack->setCurrentWidget(start); setEditorKeys(false); }
+
+    // Editor actions and shortcuts only work while the editor is shown (New and Open work everywhere).
+    void setEditorKeys(bool on) {
+        // direct children only: widgets' own actions (text field context menus, ...) are not ours to switch
+        for (QAction* a : findChildren<QAction*>(Qt::FindDirectChildrenOnly))
+            if (a->objectName() != "new" && a->objectName() != "open") a->setEnabled(on);
+        for (QShortcut* s : findChildren<QShortcut*>(Qt::FindDirectChildrenOnly)) s->setEnabled(on);
+        statusBar()->setVisible(on);                 // preview/proxy numbers mean nothing on the start screen
+    }
+    void showTab(int tab) { panel->setTab(tab); }   // --tab <0..4>, for snapshots
+
+    // --demo <folder> [repeats]
+    void startDemo(const QString& dir, int repeats) { startWith({dir}, repeats); }
 
 protected:
     void closeEvent(QCloseEvent* e) override {
@@ -433,42 +433,50 @@ protected:
     }
 
 private:
-    // Thumbnail with the proxy state as a badge across its bottom (no badge once ready).
-    static QPixmap binIcon(const Media& m) {
-        QPixmap pm(128, 72);
-        pm.fill(theme::bg3);
-        QPainter p(&pm);
-        if (m.kind == ClipKind::Audio) {               // drawn waveform
-            p.setPen(theme::clipAudio.lighter(190));
-            for (int x = 0; x < pm.width() && !m.peaks.empty(); ++x) {
-                const size_t a = m.peaks.size() * x / pm.width(), b = std::max(a + 1, m.peaks.size() * (x + 1) / pm.width());
-                const int h = int(std::sqrt(*std::max_element(m.peaks.begin() + a, m.peaks.begin() + b)) * 34);
-                p.drawLine(x, 36 - h, x, 36 + h);
-            }
-        } else if (!m.thumb.isNull()) {
-            QImage t = m.thumb.scaled(pm.size(), Qt::KeepAspectRatio, Qt::SmoothTransformation);
-            p.drawImage((pm.width() - t.width()) / 2, (pm.height() - t.height()) / 2, t);
+    friend struct AppTestAccess;                     // tests read the document
+
+    // Swaps the start screen for the editor with a short fade (opacity only, so it is also fine with reduced motion).
+    void showEditor() {
+        if (stack->currentWidget() == editorPage) return;
+        stack->setCurrentWidget(editorPage);
+        setEditorKeys(true);
+        auto* fx = new QGraphicsOpacityEffect(editorPage);
+        editorPage->setGraphicsEffect(fx);
+        fx->setOpacity(0);
+        auto* a = new QVariantAnimation(this);
+        a->setStartValue(0.0);
+        a->setEndValue(1.0);
+        a->setDuration(theme::reducedMotion() ? 120 : 200);
+        a->setEasingCurve(theme::easeOut());
+        connect(a, &QVariantAnimation::valueChanged, fx, [fx](const QVariant& v) { fx->setOpacity(v.toDouble()); });
+        connect(a, &QVariantAnimation::finished, this, [this] { editorPage->setGraphicsEffect(nullptr); });
+        a->start(QAbstractAnimation::DeleteWhenStopped);
+    }
+
+    // A panel tile used on the timeline: dropped (clip = the clip under the cursor, t = time there) or
+    // double-clicked (clip = the selected clip, t = the playhead). One undo step, or a toast saying why not.
+    void usePreset(const QString& type, int id, int clip, double t, bool dropped = false) {
+        if (!dropped) clip = timeline->selected();
+        Timeline before = tl;
+        Apply r = Apply::Ok;
+        if (type == "text") {
+            clip = addTextPreset(tl, t, id);
+            if (clip < 0) r = Apply::Locked;
+        } else {
+            r = type == "effect" ? applyEffect(tl, clip, id) : applyTransition(tl, clip, id);
         }
-        QString badge;
-        switch (m.proxyState) {
-            case ProxyState::Waiting: badge = "waiting"; break;
-            case ProxyState::Running: badge = QString("optimizing %1%").arg(int(m.proxyProgress * 100)); break;
-            case ProxyState::Failed: badge = "proxy failed"; break;
-            default: break;
-        }
-        if (!badge.isEmpty()) {
-            const QRect r(0, pm.height() - 18, pm.width(), 18);
-            p.fillRect(r, theme::withAlpha(theme::bg0, 200));
-            p.setPen(m.proxyState == ProxyState::Failed ? theme::danger : theme::t0);
-            p.drawText(r, Qt::AlignCenter, badge);
-        }
-        return pm;
+        if (r != Apply::Ok) { theme::toast(this, applyMessage(r)); return; }
+        commit(std::move(before));
+        timeline->setSelected(clip);
+        inspector->showClip(clip);
+        timeline->update();
+        requestFrame(true);
     }
 
     // Bin badge and the "Optimizing media" area of the status bar.
     void showProxy(int idx) {
         const Media& m = lib.at(idx);
-        items[idx]->setIcon(binIcon(m));
+        items[idx]->setIcon(MediaPanel::binIcon(m));
         if (m.proxyState == ProxyState::Failed) warnOnce("proxy:" + m.path, "Preview copy failed for " + QFileInfo(m.path).fileName());
         double sum = 0;
         int pending = 0;
@@ -580,7 +588,9 @@ private:
             if (QFileInfo::exists(c.path)) importFiles({c.path});
             else if (!missing.contains(c.path)) missing << c.path;
         }
+        showEditor();                                // also when the project has no media
         resetDocument(std::move(t), path);
+        if (QDir::cleanPath(path) != QDir::cleanPath(autosavePath())) addRecent(dataDir(), path);
         if (!missing.isEmpty()) QMessageBox::warning(this, "Missing files", "These files were not found:\n" + missing.join('\n'));
         return true;
     }
@@ -604,6 +614,7 @@ private:
         if (!::saveProject(tl, path, &err)) { QMessageBox::warning(this, "Save project", err); return false; }
         projectPath = path;
         setClean();
+        addRecent(dataDir(), path);
         theme::toast(this, "Project saved");
         return true;
     }
@@ -751,7 +762,11 @@ private:
     PreviewRenderer renderer;
     AudioPlayer audio;
     PreviewWidget* preview;
+    MediaPanel* panel;
     MediaList* bin;
+    QStackedWidget* stack;
+    QWidget* editorPage;
+    StartScreen* start;
     TimelineView* timeline;
     Inspector* inspector;
     QLabel* timeLabel;
@@ -828,7 +843,9 @@ int main(int argc, char** argv) {
     } else {
         w.show();
     }
-    if (!scripted) w.offerRestore();
+    const bool restored = !scripted && w.offerRestore();
+    if (args.contains("--start") || (!scripted && !restored)) w.showStart();   // --start: for snapshots of this screen
+    if (int i = int(args.indexOf("--tab")); i >= 0 && i + 1 < args.size()) w.showTab(std::clamp(args[i + 1].toInt(), 0, 4));
     if (int i = int(args.indexOf("--demo")); i >= 0 && i + 1 < args.size())
         w.startDemo(args[i + 1], i + 2 < args.size() ? args[i + 2].toInt() : 1);
     // --play <seconds>: start playback after <seconds> (tests measure the preview fps shown in the status bar)

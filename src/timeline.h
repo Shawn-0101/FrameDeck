@@ -60,8 +60,12 @@ signals:
     void selectionChanged(int index);   // click, delete, undo; -1 = nothing
     void zoomChanged(double pixelsPerSecond);   // any zoom: wheel, keys, fit, setZoom
     void filesDropped(const QStringList& paths);   // files/folders from Explorer
+    // A panel tile ("text", "transition" or "effect"; id = tile index) dropped on the clip under the cursor
+    // (-1 = none, also on a locked track: the receiver refuses). t = time under the cursor.
+    void presetDropped(const QString& type, int id, int clip, double t);
 
 protected:
+    void dragLeaveEvent(QDragLeaveEvent*) override { dropHot = -1; update(); }
     void paintEvent(QPaintEvent*) override;
     void mousePressEvent(QMouseEvent*) override;
     void mouseMoveEvent(QMouseEvent*) override;
@@ -77,6 +81,8 @@ private:
     QRect addButton(int k) const;                 // 0 video, 1 audio
     int trackAtY(int y) const;                    // -1 = not on a track row
     int markerAt(double x) const;
+    int clipAtPos(int track, double x) const;     // topmost clip of that track under x, -1 = none
+    int dropHot = -1;                             // clip lit while a transition / effect tile is dragged over it
     double snap(double t) const;
     void scrubTo(double x, bool exact);
     void zoomAt(double factor, double x);

@@ -336,7 +336,7 @@ void TimelineView::paintEvent(QPaintEvent*) {
             p.drawText(r.adjusted(4, 0, -4, -2), Qt::AlignLeft | Qt::AlignBottom,
                        p.fontMetrics().elidedText(label, Qt::ElideRight, r.width() - 8));
         }
-        bool isSel = std::binary_search(selv.begin(), selv.end(), int(i));
+        bool isSel = std::binary_search(selv.begin(), selv.end(), int(i)) || int(i) == dropHot;
         p.setPen(QPen(isSel ? theme::accent : theme::bg0, isSel ? 2 : 1));
         p.setBrush(Qt::NoBrush);
         p.drawRect(r.adjusted(0, 0, -1, -1));
@@ -429,11 +429,7 @@ void TimelineView::mousePressEvent(QMouseEvent* e) {
     }
 
     int tr = trackAtY(int(pos.y()));
-    int hit = -1;
-    for (int i = int(tl->clips.size()) - 1; i >= 0 && tr >= 0 && !tl->tracks[tr].locked; --i) {
-        const Clip& c = tl->clips[i];
-        if (c.track == tr && pos.x() >= tToX(c.start) && pos.x() <= tToX(c.end())) { hit = i; break; }
-    }
+    const int hit = tr >= 0 && !tl->tracks[tr].locked ? clipAtPos(tr, pos.x()) : -1;
     const bool ctrl = e->modifiers() & Qt::ControlModifier;
     if (hit < 0) {                                // empty area: rubber band, or a plain click that seeks
         bandBase = ctrl ? selv : std::vector<int>{};
@@ -559,15 +555,42 @@ void TimelineView::wheelEvent(QWheelEvent* e) {
     }
 }
 
-void TimelineView::dragEnterEvent(QDragEnterEvent* e) {
-    if (e->mimeData()->hasFormat(kMime) || e->mimeData()->hasUrls()) e->acceptProposedAction();
+int TimelineView::clipAtPos(int track, double x) const {
+    for (int i = int(tl->clips.size()) - 1; i >= 0 && track >= 0; --i) {
+        const Clip& c = tl->clips[i];
+        if (c.track == track && x >= tToX(c.start) && x <= tToX(c.end())) return i;
+    }
+    return -1;
 }
 
+static const char* const kPresetTypes[] = {"text", "transition", "effect"};
+static QString presetMime(const char* type) { return QString("application/x-framedeck-") + type; }
+static const char* presetTypeOf(const QMimeData* m) {
+    for (const char* t : kPresetTypes) if (m->hasFormat(presetMime(t))) return t;
+    return nullptr;
+}
+
+void TimelineView::dragEnterEvent(QDragEnterEvent* e) { dragMoveEvent(e); }
+
 void TimelineView::dragMoveEvent(QDragMoveEvent* e) {
-    if (e->mimeData()->hasFormat(kMime) || e->mimeData()->hasUrls()) e->acceptProposedAction();
+    const char* type = presetTypeOf(e->mimeData());
+    if (!type && !e->mimeData()->hasFormat(kMime) && !e->mimeData()->hasUrls()) return;
+    const int hot = type && QByteArray(type) != "text"   // transition / effect: light the target clip
+        ? clipAtPos(trackAtY(int(e->position().y())), e->position().x()) : -1;
+    if (hot != dropHot) { dropHot = hot; update(); }
+    e->acceptProposedAction();
 }
 
 void TimelineView::dropEvent(QDropEvent* e) {
+    dropHot = -1;
+    update();
+    if (const char* type = presetTypeOf(e->mimeData())) {
+        const QPointF p = e->position();
+        const int hit = p.x() < HDR ? -1 : clipAtPos(trackAtY(int(p.y())), p.x());
+        emit presetDropped(type, e->mimeData()->data(presetMime(type)).toInt(), hit, std::max(0.0, xToT(p.x())));
+        e->acceptProposedAction();
+        return;
+    }
     if (!e->mimeData()->hasFormat(kMime)) {
         QStringList paths;
         for (const QUrl& u : e->mimeData()->urls()) if (u.isLocalFile()) paths << u.toLocalFile();

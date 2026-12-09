@@ -10,6 +10,19 @@ static int fails = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++fails; } } while (0)
 #define NEAR(a, b) CHECK(std::abs((a) - (b)) < 1e-6)
 
+struct AppTestAccess {   // MainWindow's friend: the tests look at the document
+    static Timeline& tl(MainWindow& w) { return w.tl; }
+    static size_t undos(MainWindow& w) { return w.undo.size(); }
+    static TimelineView* timeline(MainWindow& w) { return w.timeline; }
+    static MediaPanel* panel(MainWindow& w) { return w.panel; }
+};
+
+static int visibleItems(MediaPanel* p) {
+    int n = 0;
+    for (int i = 0; i < p->bin->count(); ++i) n += !p->bin->item(i)->isHidden();
+    return n;
+}
+
 static Timeline clips3() {
     Timeline tl;
     for (int i = 0; i < 3; ++i)
@@ -142,7 +155,7 @@ int main(int argc, char** argv) {
     (void)theme::reducedMotion();
     const QStringList names = {"play", "pause", "split", "delete", "ripple", "undo", "redo", "text", "freeze", "detach", "import",
         "export", "save", "open", "new", "snap", "marker", "zoom-in", "zoom-out", "fit", "fullscreen", "volume", "eye", "eye-off",
-        "lock", "unlock"};
+        "lock", "unlock", "media", "transition", "effects"};
     QList<QImage> imgs;
     for (const QString& n : names) {
         const QIcon ic = theme::icon(n);
@@ -205,6 +218,113 @@ int main(int argc, char** argv) {
         for (const char* k : {"Ctrl+C", "Ctrl+V", "Ctrl+D", "Ctrl+A", "+", "=", "-", "Left", "Right", "Shift+Left", "Shift+Right", "Home", "End", "Up", "Down", "F11"})
             CHECK(keys.contains(QKeySequence(k)));
         CHECK(mw.findChild<QAction*>("snap")->isChecked());
+    }
+
+    // left panel: tabs, filter, tiles
+    {
+        MainWindow mw;
+        mw.resize(1400, 860);
+        mw.show();
+        CHECK(QTest::qWaitForWindowExposed(&mw));
+        MediaPanel* panel = AppTestAccess::panel(mw);
+        QStringList names;
+        for (auto* b : panel->findChildren<QToolButton*>("panelTab")) { names << b->text(); CHECK(!b->icon().isNull()); }
+        CHECK(names == QStringList({"Media", "Audio", "Text", "Transitions", "Effects"}));
+
+        const QString png = dataDir() + "/tmp/panel_a.png", wav = dataDir() + "/tmp/panel_a.wav";
+        QImage(8, 8, QImage::Format_RGB32).save(png);
+        CHECK(QFile(wav).open(QIODevice::WriteOnly));
+        mw.importFiles({dataDir() + "/testmedia/clips/clip01.mp4", png, wav});
+        CHECK(visibleItems(panel) == 3);
+        for (auto [f, n] : std::initializer_list<std::pair<int, int>>{{MediaPanel::VideoOnly, 1}, {MediaPanel::ImagesOnly, 1}, {MediaPanel::AudioOnly, 1}, {MediaPanel::All, 3}}) {
+            panel->setFilter(f);
+            CHECK(visibleItems(panel) == n);
+        }
+        panel->setFilter(MediaPanel::VideoOnly);
+        panel->setTab(MediaPanel::AudioTab);                    // the Audio tab = the bin filtered to audio
+        CHECK(visibleItems(panel) == 1);
+        panel->setTab(MediaPanel::MediaTab);
+        CHECK(visibleItems(panel) == 1);                        // the chip filter is still Video
+        panel->setFilter(MediaPanel::All);
+        QFile::remove(png); QFile::remove(wav);
+
+        // text preset: double-click adds a Text clip in that style, one undo step
+        Timeline& tl = AppTestAccess::tl(mw);
+        auto* textTiles = panel->findChild<QListWidget*>("textTiles");
+        CHECK(textTiles && textTiles->count() == 6);
+        size_t u = AppTestAccess::undos(mw);
+        emit textTiles->itemDoubleClicked(textTiles->item(2));
+        const TextPreset& lt = textPresets()[2];
+        CHECK(tl.clips.size() == 1 && tl.clips[0].kind == ClipKind::Text);
+        CHECK(tl.clips[0].style.size == lt.style.size && tl.clips[0].style.box == lt.style.box && tl.clips[0].tf.x == lt.x);
+        CHECK(AppTestAccess::undos(mw) == u + 1);
+
+        // effect: double-click applies to the selected clip only; nothing selected = refused
+        tl = clips3();
+        AppTestAccess::timeline(mw)->setSelected(1);
+        auto* fxTiles = panel->findChild<QListWidget*>("effectTiles");
+        CHECK(fxTiles && fxTiles->count() == 8);
+        u = AppTestAccess::undos(mw);
+        emit fxTiles->itemDoubleClicked(fxTiles->item(5));      // Warm
+        CHECK(std::string(effectPresets()[5].name) == "Warm");
+        NEAR(tl.clips[1].color.temperature, 0.4);
+        CHECK(tl.clips[0].color.isIdentity() && tl.clips[2].color.isIdentity());
+        CHECK(AppTestAccess::undos(mw) == u + 1);
+        emit fxTiles->itemDoubleClicked(fxTiles->item(0));      // Blur
+        NEAR(tl.clips[1].fx.blur, 0.5);
+        AppTestAccess::timeline(mw)->setSelected(-1);
+        u = AppTestAccess::undos(mw);
+        emit fxTiles->itemDoubleClicked(fxTiles->item(1));
+        CHECK(AppTestAccess::undos(mw) == u && tl.clips[1].fx.sharpen == 0);
+
+        // transition drop: refused on the first clip (nothing before it), applied on a later one
+        TimelineView* tv = AppTestAccess::timeline(mw);
+        auto drop = [&](const char* type, double t) {
+            QMimeData md;
+            md.setData(QString("application/x-framedeck-") + type, "0");
+            const QPointF pos(tv->tToX(t), tv->rowY(0) + TimelineView::H / 2);
+            QDragEnterEvent enter(pos.toPoint(), Qt::CopyAction, &md, Qt::LeftButton, Qt::NoModifier);   // Qt only routes a drop after an accepted enter
+            QApplication::sendEvent(tv, &enter);
+            CHECK(enter.isAccepted());
+            QDropEvent ev(pos, Qt::CopyAction, &md, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(tv, &ev);
+        };
+        u = AppTestAccess::undos(mw);
+        drop("transition", 1.0);
+        CHECK(tl.clips[0].transition == Transition::None && AppTestAccess::undos(mw) == u);
+        QTest::qWait(300);
+        CHECK(!mw.findChildren<QWidget*>("toast").isEmpty());   // "Drop on a clip that follows another clip"
+        drop("transition", 3.0);
+        CHECK(tl.clips[1].transition == Transition::Crossfade && AppTestAccess::undos(mw) == u + 1);
+        tl.tracks[0].locked = true;                             // a locked track refuses
+        drop("effect", 3.0);
+        CHECK(AppTestAccess::undos(mw) == u + 1);
+        CHECK(applyEffect(tl, 1, 2) == Apply::Locked && applyTransition(tl, 1, 2) == Apply::Locked);
+        CHECK(addTextPreset(tl, 0, 0) >= 0);                    // text goes to a free track above Main
+    }
+
+    // hover scrub: x over the thumbnail picks a cached frame; the edges clamp
+    CHECK(scrubFrame(-5, 128) == 0 && scrubFrame(0, 128) == 0 && scrubFrame(127, 128) == kScrubFrames - 1);
+    CHECK(scrubFrame(128, 128) == kScrubFrames - 1 && scrubFrame(500, 128) == kScrubFrames - 1);
+    CHECK(scrubFrame(64, 128) == 6 && scrubFrame(10, 128) == 0 && scrubFrame(11, 128) == 1 && scrubFrame(5, 0) == 0);
+
+    // recent projects: add moves to the top, at most 10, remove, file survives a reload
+    {
+        const QString root = dataDir() + "/tmp/recent_test";
+        QDir(root).removeRecursively();
+        CHECK(loadRecent(root).isEmpty());
+        addRecent(root, "E:/x/a.fdproj");
+        addRecent(root, "E:/x/b.fdproj");
+        addRecent(root, "E:\\x\\A.fdproj");                     // same file again (other case and slashes): moves up
+        CHECK(loadRecent(root) == QStringList({"E:/x/A.fdproj", "E:/x/b.fdproj"}));
+        removeRecent(root, "E:/x/b.fdproj");
+        CHECK(loadRecent(root) == QStringList({"E:/x/A.fdproj"}));
+        for (int i = 0; i < 12; ++i) addRecent(root, QString("E:/x/p%1.fdproj").arg(i));
+        const QStringList l = loadRecent(root);
+        CHECK(l.size() == 10 && l[0] == "E:/x/p11.fdproj" && l[9] == "E:/x/p2.fdproj");
+        StartScreen ss(root);                                   // rows for missing files offer Remove
+        CHECK(ss.findChildren<QPushButton*>().size() == 12);
+        QDir(root).removeRecursively();
     }
 
     if (fails) return 1;

@@ -39,10 +39,6 @@ const Canvas kCanvas[] = {{"16:9", 1920, 1080}, {"9:16", 1080, 1920}, {"1:1", 10
                           {"4:5", 1080, 1350}, {"4:3", 1440, 1080}, {"21:9", 2560, 1080}};
 const double kFps[] = {24, 25, 30, 50, 60};
 
-struct Look { const char* name; ColorAdjust c; };
-const Look kLooks[] = {{"None", {0, 1, 1, 0}}, {"B&W", {0, 1.1, 0, 0}}, {"Warm", {0, 1, 1.1, 0.4}},
-                       {"Cool", {0, 1, 1.05, -0.4}}, {"Vivid", {0, 1.2, 1.5, 0}}, {"Faded", {0.1, 0.8, 0.7, 0}}};
-
 bool sameLook(const ColorAdjust& a, const ColorAdjust& b) {
     return a.brightness == b.brightness && a.contrast == b.contrast && a.saturation == b.saturation && a.temperature == b.temperature;
 }
@@ -337,11 +333,11 @@ void Inspector::showClip(int index) {
         g = section(v, "Colour", resetWith([this] { clip().color = ColorAdjust{}; }));
         QStringList looks;
         int cur = -1;
-        for (int i = 0; i < 6; ++i) { looks << kLooks[i].name; if (sameLook(c.color, kLooks[i].c)) cur = i; }
+        for (int i = 0; i < int(std::size(kColorLooks)); ++i) { looks << kColorLooks[i].name; if (sameLook(c.color, kColorLooks[i].c)) cur = i; }
         auto* p = addCombo(g, "Look", "colorPreset", looks, cur);
         connect(p, &QComboBox::currentIndexChanged, this, [this](int i) {
             if (i < 0) return;
-            edit([&] { clip().color = kLooks[i].c; });
+            edit([&] { clip().color = kColorLooks[i].c; });
             showClip(idx);
         });
         slider(g, "Brightness", "brightness", REF(clip().color.brightness), -100, 100, 1, 100, " %");

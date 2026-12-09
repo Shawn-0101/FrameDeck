@@ -71,6 +71,9 @@ static QPainterPath shape(const QString& n) {
     else if (n == "fit") { line(4, 5, 4, 19); line(20, 5, 20, 19); line(8, 12, 16, 12); poly({{11, 9}, {8, 12}, {11, 15}}); poly({{13, 9}, {16, 12}, {13, 15}}); }
     else if (n == "fullscreen") corners();
     else if (n == "volume") { poly({{4, 10}, {8, 10}, {13, 6}, {13, 18}, {8, 14}, {4, 14}}, true); p.arcMoveTo(QRectF(10, 7, 10, 10), -45); p.arcTo(QRectF(10, 7, 10, 10), -45, 90); }
+    else if (n == "media") { p.addRoundedRect(QRectF(3, 5, 18, 14), 2.5, 2.5); poly({{10, 9}, {15, 12}, {10, 15}}, true); }
+    else if (n == "transition") { p.addRoundedRect(QRectF(3, 6, 11, 12), 2, 2); p.addRoundedRect(QRectF(10, 6, 11, 12), 2, 2); }
+    else if (n == "effects") poly({{12, 3}, {14, 10}, {21, 12}, {14, 14}, {12, 21}, {10, 14}, {3, 12}, {10, 10}}, true);
     else if (n == "eye") eye();
     else if (n == "eye-off") { eye(); line(4, 4, 20, 20); }
     else if (n == "lock") { lockBody(); p.moveTo(8, 11); p.lineTo(8, 8); p.arcTo(QRectF(8, 4, 8, 8), 180, -180); p.lineTo(16, 11); }
