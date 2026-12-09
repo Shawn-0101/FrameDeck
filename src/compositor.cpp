@@ -7,8 +7,10 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <cstring>
 #include <list>
 #include <memory>
+#include <vector>
 #include <QDir>
 extern "C" {
 #include <libavfilter/avfilter.h>
@@ -186,6 +188,94 @@ QImage applyFx(QImage img, const Effects& fx, double sigma) {
     return out.convertToFormat(QImage::Format_ARGB32_Premultiplied);
 }
 
+// Box blur (radius r, `passes` times, edges clamped) over all four channels of a 32-bit image.
+void boxBlur(QImage& im, int r, int passes = 2) {
+    if (r < 1) return;
+    const int w = im.width(), h = im.height(), bpl = int(im.bytesPerLine());
+    std::vector<uchar> tmp(size_t(std::max(w, h)) * 4);
+    const auto line = [&](uchar* p, int n, int step) {
+        for (int ch = 0; ch < 4; ++ch) {
+            int sum = 0;
+            for (int i = -r; i <= r; ++i) sum += p[std::clamp(i, 0, n - 1) * step + ch];
+            for (int i = 0; i < n; ++i) {
+                tmp[size_t(i) * 4 + ch] = uchar(sum / (2 * r + 1));
+                sum += p[std::min(i + r + 1, n - 1) * step + ch] - p[std::max(i - r, 0) * step + ch];
+            }
+        }
+        for (int i = 0; i < n; ++i) memcpy(p + i * step, &tmp[size_t(i) * 4], 4);
+    };
+    for (int k = 0; k < passes; ++k) {
+        for (int y = 0; y < h; ++y) line(im.scanLine(y), w, 4);
+        for (int x = 0; x < w; ++x) line(im.bits() + x * 4, h, bpl);
+    }
+}
+
+// Alpha mask for an image of `size`, white where the clip stays visible. Static masks are built once per
+// thread (preview and export render at the same time).
+QImage maskImage(QSize size, const Mask& m) {
+    struct Entry { QSize size; Mask m; QImage img; };
+    thread_local std::list<Entry> cache;
+    const auto same = [&](const Entry& e) {
+        return e.size == size && e.m.shape == m.shape && e.m.cx == m.cx && e.m.cy == m.cy && e.m.w == m.w && e.m.h == m.h
+            && e.m.angle == m.angle && e.m.feather == m.feather && e.m.invert == m.invert;
+    };
+    auto it = std::find_if(cache.begin(), cache.end(), same);
+    if (it != cache.end()) { cache.splice(cache.begin(), cache, it); return cache.front().img; }
+
+    // A feathered edge is soft anyway: draw it at 1/4 size, blur, and let the draw below scale it back up.
+    const int ds = m.feather > 0 && std::min(size.width(), size.height()) >= 16 ? 4 : 1;
+    const QSize ms = size / ds;
+    const double W = ms.width(), H = ms.height();
+    QPainterPath path;
+    if (m.shape == MaskShape::Split) path.addRect(QRectF(-(W + H), -(W + H), W + H, 2 * (W + H)));
+    else {   // unit shapes in a box of w x h around the origin
+        const QRectF box(-0.5 * m.w * W, -0.5 * m.h * H, m.w * W, m.h * H);
+        if (m.shape == MaskShape::Rect) path.addRect(box);
+        else if (m.shape == MaskShape::Ellipse) path.addEllipse(box);
+        else if (m.shape == MaskShape::Star) {
+            QPolygonF poly;
+            for (int i = 0; i < 10; ++i) {
+                const double a = -M_PI / 2 + i * M_PI / 5, r = i % 2 ? 0.2 : 0.5;   // 0.5 = reaches the box edge
+                poly << QPointF(std::cos(a) * r / 0.5 * box.width() / 2, std::sin(a) * r / 0.5 * box.height() / 2);
+            }
+            path.addPolygon(poly);
+        } else if (m.shape == MaskShape::Heart) {
+            const double x = box.width() / 2, y = box.height() / 2;   // two arcs on top, a point at the bottom
+            path.moveTo(0, y);
+            path.cubicTo(-1.3 * x, 0.25 * y, -1.0 * x, -y, 0, -0.45 * y);
+            path.cubicTo(1.0 * x, -y, 1.3 * x, 0.25 * y, 0, y);
+        }
+    }
+    QImage img(ms, QImage::Format_ARGB32_Premultiplied);
+    img.fill(Qt::transparent);
+    {
+        QPainter p(&img);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.translate(m.cx * W, m.cy * H);
+        p.rotate(m.angle);
+        p.fillPath(path, Qt::white);
+    }
+    if (m.feather > 0) boxBlur(img, std::max(1, int(m.feather * std::min(W, H) / 2 + 0.5)));
+    if (m.invert) img.invertPixels(QImage::InvertRgba);   // premultiplied white: every channel equals alpha
+    if (ds > 1) img = img.scaled(size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    cache.emplace_front(Entry{size, m, img});
+    if (cache.size() > 4) cache.pop_back();
+    return img;
+}
+
+QPainter::CompositionMode blendMode(Blend b) {
+    switch (b) {
+    case Blend::Multiply: return QPainter::CompositionMode_Multiply;
+    case Blend::Screen: return QPainter::CompositionMode_Screen;
+    case Blend::Overlay: return QPainter::CompositionMode_Overlay;
+    case Blend::Darken: return QPainter::CompositionMode_Darken;
+    case Blend::Lighten: return QPainter::CompositionMode_Lighten;
+    case Blend::Add: return QPainter::CompositionMode_Plus;
+    case Blend::Difference: return QPainter::CompositionMode_Difference;
+    default: return QPainter::CompositionMode_SourceOver;
+    }
+}
+
 struct Canvas {
     const Timeline& tl;
     QSize size;
@@ -195,7 +285,8 @@ struct Canvas {
 };
 
 // Moves the origin to the clip centre and applies Transform + opacity (the caller already saved the painter).
-void placeClip(Canvas& c, const Transform& tf, double opacity, QPointF shift) {
+void placeClip(Canvas& c, const Transform& tf, double opacity, QPointF shift, Blend blend) {
+    c.p.setCompositionMode(blendMode(blend));
     c.p.translate(shift);
     c.p.translate(c.size.width() / 2.0 + tf.x * c.size.width(), c.size.height() / 2.0 + tf.y * c.size.height());
     c.p.rotate(tf.rotation);
@@ -227,7 +318,7 @@ void drawText(Canvas& c, const Clip& clip, double t, double opacity, QPointF shi
     if (reveal <= 0) return;
 
     c.p.save();
-    placeClip(c, tf, opacity, shift);
+    placeClip(c, tf, opacity, shift, clip.blend);
     const double pad = 0.3 * f.pixelSize(), edge = pad + clip.style.outlineWidth * H;
     if (!typed && reveal < 1) c.p.setClipRect(QRectF(-w / 2 - edge, -h / 2 - edge, reveal * (w + 2 * edge), h + 2 * edge));   // Wipe
     if (clip.style.box.alpha() > 0) {
@@ -236,6 +327,36 @@ void drawText(Canvas& c, const Clip& clip, double t, double opacity, QPointF shi
     if (clip.style.outlineWidth > 0)
         c.p.strokePath(path, QPen(clip.style.outline, clip.style.outlineWidth * H, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
     c.p.fillPath(path, clip.style.color);
+    c.p.restore();
+}
+
+// The clip's fill over the whole canvas: its own frame blown up to cover it and blurred, or a flat colour.
+// The blur is made at 1/16 size, so it costs about the same at any canvas size. `hole` is where the clip
+// will cover the fill for sure (empty = unknown): not painted, which saves most of the work for a clip that nearly fills the canvas.
+void drawFill(Canvas& c, const Clip& clip, const QImage& img, double opacity, QPointF shift, QRectF hole) {
+    hole = hole.adjusted(1, 1, -1, -1);   // 1 px under the clip edge: no seam
+    if (hole.contains(QRectF(QPoint(), c.size))) return;
+    c.p.save();
+    c.p.translate(shift);
+    if (!hole.isEmpty()) {
+        QPainterPath keep;
+        keep.addRect(QRectF(QPoint(), c.size));
+        keep.addRect(hole);   // odd-even fill: the hole is cut out
+        c.p.setClipPath(keep);
+    }
+    c.p.setOpacity(opacity);
+    const QRect all(QPoint(), c.size);
+    if (clip.fill == Fill::Color) c.p.fillRect(all, clip.fillColor);
+    else {
+        const QSize small(std::max(2, c.size.width() / 16), std::max(2, c.size.height() / 16));
+        const QSize cover = QSizeF(img.size()).scaled(small, Qt::KeepAspectRatioByExpanding).toSize().expandedTo(small);
+        QImage s(small, QImage::Format_ARGB32_Premultiplied);
+        QPainter sp(&s);
+        sp.drawImage(QRect(QPoint((small.width() - cover.width()) / 2, (small.height() - cover.height()) / 2), cover), img);
+        sp.end();
+        boxBlur(s, std::max(1, int(std::clamp(clip.fillBlur, 0.0, 1.0) * small.width() * 0.08 + 0.5)));
+        c.p.drawImage(all, s);
+    }
     c.p.restore();
 }
 
@@ -259,8 +380,23 @@ void drawLayer(Canvas& c, const Clip& clip, double t, double opacity = 1, QPoint
     if (!clip.fx.isIdentity())   // blur radius is a share of the canvas height, so preview == export
         img = applyFx(img, clip.fx, clip.fx.blur * 0.02 * c.size.height() * img.height() / fit.height());
 
+    if (clip.fill != Fill::None) {
+        const double op = std::clamp(tf.opacity * opacity, 0.0, 1.0);
+        const bool solid = tf.rotation == 0 && op >= 1 && reveal >= 1 && clip.blend == Blend::Normal
+                        && clip.mask.shape == MaskShape::None && !img.hasAlphaChannel();
+        const QSizeF sz = fit * tf.scale;
+        drawFill(c, clip, img, op, shift, solid ? QRectF(QPointF(c.size.width() * (0.5 + tf.x) - sz.width() / 2,
+                                                                  c.size.height() * (0.5 + tf.y) - sz.height() / 2), sz) : QRectF());
+    }
+    if (clip.mask.shape != MaskShape::None) {
+        img = img.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+        QPainter mp(&img);
+        mp.setCompositionMode(QPainter::CompositionMode_DestinationIn);
+        mp.drawImage(0, 0, maskImage(img.size(), clip.mask));
+    }
+
     c.p.save();
-    placeClip(c, tf, opacity, shift);
+    placeClip(c, tf, opacity, shift, clip.blend);
     if (reveal < 1) c.p.setClipRect(QRectF(-fit.width() / 2, -fit.height() / 2, fit.width() * reveal, fit.height()));   // Wipe
     c.p.drawImage(QRectF(-fit.width() / 2, -fit.height() / 2, fit.width(), fit.height()), img);
     c.p.restore();

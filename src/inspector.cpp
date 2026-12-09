@@ -436,12 +436,15 @@ void Inspector::showClip(int index) {
         auto* g = section(v, "Transform", resetWith([this] {
             Transform& t = tfTarget(true);
             t.x = t.y = t.rotation = 0; t.scale = t.opacity = 1;
+            clip().blend = Blend::Normal;
         }), true);
         slider(g, "Position X (% of width)", "x", TFREF(x), -100, 100, 0.5, 100, " %");
         slider(g, "Position Y (% of height)", "y", TFREF(y), -100, 100, 0.5, 100, " %");
         slider(g, "Scale", "scale", TFREF(scale), 10, 400, 1, 100, " %");
         slider(g, "Rotation", "rotation", TFREF(rotation), -180, 180, 1, 1, " degrees");
         slider(g, "Opacity", "opacity", TFREF(opacity), 0, 100, 1, 100, " %");
+        auto* bl = addCombo(g, "Blend", "blend", {"Normal", "Multiply", "Screen", "Overlay", "Darken", "Lighten", "Add", "Difference"}, int(c.blend));
+        connect(bl, &QComboBox::currentIndexChanged, this, [this](int i) { if (i >= 0) edit([&] { clip().blend = Blend(i); }); });
     }
 
     if (!audio) {
@@ -481,6 +484,24 @@ void Inspector::showClip(int index) {
         slider(g, "Crop top", "cropT", TFREF(cropT), 0, 90, 1, 100, " %");
         slider(g, "Crop right", "cropR", TFREF(cropR), 0, 90, 1, 100, " %");
         slider(g, "Crop bottom", "cropB", TFREF(cropB), 0, 90, 1, 100, " %");
+
+        g = section(v, "Background", resetWith([this] { clip().fill = Fill::None; clip().fillColor = Qt::black; clip().fillBlur = 0.5; }));
+        auto* fm = addCombo(g, "Fill around the clip", "fillMode", {"None", "Blur", "Colour"}, int(c.fill));
+        connect(fm, &QComboBox::currentIndexChanged, this, [this](int i) { if (i >= 0) edit([&] { clip().fill = Fill(i); }); });
+        slider(g, "Blur amount", "fillBlur", REF(clip().fillBlur), 0, 100, 1, 100, " %");
+        colorButton(g, "Fill colour", "fillColor", [this]() -> QColor& { return clip().fillColor; }, false);
+
+        g = section(v, "Mask", resetWith([this] { clip().mask = Mask{}; }));
+        auto* ms = addCombo(g, "Shape", "maskShape", {"None", "Rectangle", "Ellipse", "Heart", "Star", "Split"}, int(c.mask.shape));
+        connect(ms, &QComboBox::currentIndexChanged, this, [this](int i) { if (i >= 0) edit([&] { clip().mask.shape = MaskShape(i); }); });
+        slider(g, "Centre X", "maskCx", REF(clip().mask.cx), 0, 100, 1, 100, " %");
+        slider(g, "Centre Y", "maskCy", REF(clip().mask.cy), 0, 100, 1, 100, " %");
+        slider(g, "Width", "maskW", REF(clip().mask.w), 1, 200, 1, 100, " %");
+        slider(g, "Height", "maskH", REF(clip().mask.h), 1, 200, 1, 100, " %");
+        slider(g, "Rotation", "maskAngle", REF(clip().mask.angle), -180, 180, 1, 1, " degrees");
+        slider(g, "Feather", "maskFeather", REF(clip().mask.feather), 0, 50, 1, 100, " %");
+        auto* inv = addCheck(g, "Invert", "maskInvert", c.mask.invert);
+        connect(inv, &QCheckBox::toggled, this, [this](bool on) { edit([&] { clip().mask.invert = on; }); });
 
         g = section(v, "Colour", resetWith([this] { clip().color = ColorAdjust{}; }));
         QStringList looks;

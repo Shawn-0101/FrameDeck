@@ -23,6 +23,14 @@ const std::pair<const char*, Anim> kAnims[] = {
     {"slideUp", Anim::SlideUp}, {"slideDown", Anim::SlideDown}, {"zoom", Anim::Zoom}, {"pop", Anim::Pop},
     {"spin", Anim::Spin}, {"wipe", Anim::Wipe}, {"typewriter", Anim::Typewriter}};
 
+const std::pair<const char*, Fill> kFills[] = {{"none", Fill::None}, {"blur", Fill::Blur}, {"color", Fill::Color}};
+const std::pair<const char*, Blend> kBlends[] = {
+    {"normal", Blend::Normal}, {"multiply", Blend::Multiply}, {"screen", Blend::Screen}, {"overlay", Blend::Overlay},
+    {"darken", Blend::Darken}, {"lighten", Blend::Lighten}, {"add", Blend::Add}, {"difference", Blend::Difference}};
+const std::pair<const char*, MaskShape> kShapes[] = {
+    {"none", MaskShape::None}, {"rect", MaskShape::Rect}, {"ellipse", MaskShape::Ellipse},
+    {"heart", MaskShape::Heart}, {"star", MaskShape::Star}, {"split", MaskShape::Split}};
+
 template <typename E, std::size_t N>
 QString enumName(E v, const std::pair<const char*, E> (&table)[N]) {
     for (const auto& p : table)
@@ -108,6 +116,20 @@ QJsonObject clipJson(const Clip& c) {
     anim["out"] = enumName(c.anim.out, kAnims);
     anim["outDur"] = c.anim.outDur;
     j["anim"] = anim;
+    j["fill"] = enumName(c.fill, kFills);
+    j["fillColor"] = argb(c.fillColor);
+    j["fillBlur"] = c.fillBlur;
+    j["blend"] = enumName(c.blend, kBlends);
+    QJsonObject mask;
+    mask["shape"] = enumName(c.mask.shape, kShapes);
+    mask["cx"] = c.mask.cx;
+    mask["cy"] = c.mask.cy;
+    mask["w"] = c.mask.w;
+    mask["h"] = c.mask.h;
+    mask["angle"] = c.mask.angle;
+    mask["feather"] = c.mask.feather;
+    mask["invert"] = c.mask.invert;
+    j["mask"] = mask;
     j["text"] = c.text;
 
     QJsonObject style;
@@ -225,8 +247,18 @@ bool readAnim(const QJsonObject& o, const char* key, Anim& v, QString& err) {
     return true;
 }
 
+// Same for the newer enums: an unknown name (a newer file) gives the default.
+template <typename E, std::size_t N>
+bool readEnumOr(const QJsonObject& o, const char* key, E& v, const std::pair<const char*, E> (&table)[N], QString& err) {
+    const QJsonValue x = o.value(key);
+    if (x.isUndefined()) return true;
+    if (!x.isString()) { err = QString("'%1' must be a string").arg(key); return false; }
+    if (!parseEnum(x.toString(), table, v)) v = table[0].second;
+    return true;
+}
+
 bool parseClip(const QJsonObject& o, Clip& c, QString& err) {
-    QJsonObject tf, color, fx, style, anim;
+    QJsonObject tf, color, fx, style, anim, mask;
     return readEnum(o, "kind", c.kind, kClipKinds, err)
         && readStr(o, "path", c.path, err)
         && readNum(o, "in", c.in, err) && readNum(o, "out", c.out, err)
@@ -254,6 +286,14 @@ bool parseClip(const QJsonObject& o, Clip& c, QString& err) {
         && readObj(o, "anim", anim, err)
         && readAnim(anim, "in", c.anim.in, err) && readNum(anim, "inDur", c.anim.inDur, err)
         && readAnim(anim, "out", c.anim.out, err) && readNum(anim, "outDur", c.anim.outDur, err)
+        && readEnumOr(o, "fill", c.fill, kFills, err) && readColor(o, "fillColor", c.fillColor, err)
+        && readNum(o, "fillBlur", c.fillBlur, err) && readEnumOr(o, "blend", c.blend, kBlends, err)
+        && readObj(o, "mask", mask, err)
+        && readEnumOr(mask, "shape", c.mask.shape, kShapes, err)
+        && readNum(mask, "cx", c.mask.cx, err) && readNum(mask, "cy", c.mask.cy, err)
+        && readNum(mask, "w", c.mask.w, err) && readNum(mask, "h", c.mask.h, err)
+        && readNum(mask, "angle", c.mask.angle, err) && readNum(mask, "feather", c.mask.feather, err)
+        && readBool(mask, "invert", c.mask.invert, err)
         && readStr(o, "text", c.text, err)
         && readObj(o, "style", style, err)
         && readStr(style, "font", c.style.font, err)

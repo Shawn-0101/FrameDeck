@@ -80,6 +80,49 @@ int main(int argc, char** argv) {
     NEAR(last.clips[0].tf.x, 0.1);
     CHECK(tl.clips[0].tf.cropL > 0.19);                  // crop has its own reset
 
+    // background, blend, mask: one undo step per gesture, reset restores defaults
+    {
+        in.showClip(0);
+        const int c0 = commits;
+        FIND(fm, QComboBox, "fillMode");
+        fm->setCurrentIndex(1);
+        CHECK(tl.clips[0].fill == Fill::Blur && commits == c0 + 1 && last.clips[0].fill == Fill::None);
+        FIND(fb, QSlider, "fillBlurSlider");
+        emit fb->sliderPressed(); fb->setValue(20); fb->setValue(80); emit fb->sliderReleased();
+        NEAR(tl.clips[0].fillBlur, 0.8);
+        CHECK(commits == c0 + 2 && std::abs(last.clips[0].fillBlur - 0.5) < 1e-6);
+        FIND(bm, QComboBox, "blend");
+        bm->setCurrentIndex(int(Blend::Screen));
+        CHECK(tl.clips[0].blend == Blend::Screen && commits == c0 + 3);
+        FIND(ms, QComboBox, "maskShape");
+        ms->setCurrentIndex(int(MaskShape::Star));
+        CHECK(tl.clips[0].mask.shape == MaskShape::Star && commits == c0 + 4);
+        FIND(mw, QDoubleSpinBox, "maskWSpin");
+        mw->setValue(40);
+        NEAR(tl.clips[0].mask.w, 0.4);
+        FIND(mf, QDoubleSpinBox, "maskFeatherSpin");
+        mf->setValue(10);
+        NEAR(tl.clips[0].mask.feather, 0.1);
+        FIND(ma, QDoubleSpinBox, "maskAngleSpin");
+        ma->setValue(30);
+        NEAR(tl.clips[0].mask.angle, 30);
+        FIND(mx, QDoubleSpinBox, "maskCxSpin");
+        mx->setValue(25);
+        NEAR(tl.clips[0].mask.cx, 0.25);
+        FIND(inv, QCheckBox, "maskInvert");
+        inv->setChecked(true);
+        CHECK(tl.clips[0].mask.invert && commits == c0 + 9);
+        in.findChild<QPushButton*>("resetMask")->click();
+        CHECK(tl.clips[0].mask.shape == MaskShape::None && !tl.clips[0].mask.invert && commits == c0 + 10);
+        in.findChild<QPushButton*>("resetBackground")->click();
+        CHECK(tl.clips[0].fill == Fill::None && tl.clips[0].blend == Blend::Screen);   // blend belongs to Transform
+        in.showClip(4);                                    // text: blend only, no fill or mask
+        CHECK(in.findChild<QComboBox*>("blend") && !in.findChild<QComboBox*>("maskShape") && !in.findChild<QComboBox*>("fillMode"));
+        in.showClip(0);
+        tl.clips[0].blend = Blend::Normal;
+        commits = c0;                                      // the checks below count from here
+    }
+
     // transition only with a neighbour (undo the speed-up so the clips touch again)
     tl.clips[0].speed = 1;
     in.showClip(0);

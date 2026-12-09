@@ -17,7 +17,7 @@ struct Fake : FrameSource {
     QImage frame(const QString& path, double, QSize, bool) override {
         QImage im(path == "four3" ? QSize(400, 300) : path == "big" ? QSize(1920, 1080) : QSize(160, 90), QImage::Format_RGB32);
         QColor col = path == "red" ? QColor(255, 0, 0) : path == "blue" ? QColor(0, 0, 255) : path == "white" ? QColor(255, 255, 255)
-                   : path == "grey" ? QColor(100, 100, 100) : path == "orange" ? QColor(200, 100, 50) : QColor(0, 255, 0);
+                   : path == "black" ? QColor(0, 0, 0) : path == "grey" ? QColor(100, 100, 100) : path == "orange" ? QColor(200, 100, 50) : QColor(0, 255, 0);
         im.fill(col);
         if (path == "edge" || path == "big") {   // sharp vertical edge
             im.fill(Qt::black);
@@ -255,6 +255,76 @@ int main(int argc, char** argv) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 5;
         std::printf("  1920x1080 blur+vignette: %.1f ms per frame\n", ms);
         CHECK(ms < 1000);
+    }
+
+    // background fill, blend modes, masks
+    {
+        const QRgb bg = qRgb(10, 20, 30);
+        tl.tracks[1].hidden = false;
+        tl.clips = {vid("four3", 2, 0, 0)};
+        CHECK(draw(tl).pixel(5, 45) == bg);
+        tl.clips[0].fill = Fill::Blur;
+        im = draw(tl);
+        CHECK(near(im.pixel(5, 45), 0, 255, 0, 8) && near(im.pixel(155, 45), 0, 255, 0, 8) && near(im.pixel(80, 45), 0, 255, 0, 0));   // bars filled
+        tl.clips[0].fill = Fill::Color; tl.clips[0].fillColor = QColor(200, 0, 100);
+        im = draw(tl);
+        CHECK(near(im.pixel(5, 45), 200, 0, 100, 0) && near(im.pixel(80, 45), 0, 255, 0, 0));
+
+        tl.clips = {vid("red", 2, 0, 0), vid("white", 2, 0, 1)};
+        tl.clips[1].blend = Blend::Multiply;
+        CHECK(near(draw(tl).pixel(80, 45), 255, 0, 0, 1));
+        tl.clips[1].path = "black"; tl.clips[1].blend = Blend::Screen;
+        CHECK(near(draw(tl).pixel(80, 45), 255, 0, 0, 1));
+        tl.clips[1].blend = Blend::Multiply;
+        CHECK(near(draw(tl).pixel(80, 45), 0, 0, 0, 1));   // multiply by black: black
+        tl.clips[1].blend = Blend::Add; tl.clips[1].path = "blue";
+        CHECK(near(draw(tl).pixel(80, 45), 255, 0, 255, 1));
+
+        tl.clips = {vid("red", 2, 0, 0)};
+        Mask& m = tl.clips[0].mask;
+        m.shape = MaskShape::Ellipse;
+        im = draw(tl);
+        CHECK(near(im.pixel(80, 45), 255, 0, 0, 0) && im.pixel(2, 2) == bg && im.pixel(157, 87) == bg);
+        m.invert = true;
+        im = draw(tl);
+        CHECK(im.pixel(80, 45) == bg && near(im.pixel(2, 2), 255, 0, 0, 0));
+        m.invert = false; m.feather = 0.3;
+        im = draw(tl);
+        CHECK(qRed(im.pixel(128, 45)) > 30 && qRed(im.pixel(128, 45)) < 230 && near(im.pixel(80, 45), 255, 0, 0, 3));
+        m.feather = 0; m.shape = MaskShape::Split;   // left half stays
+        im = draw(tl);
+        CHECK(near(im.pixel(30, 45), 255, 0, 0, 0) && im.pixel(130, 45) == bg);
+        for (MaskShape sh : {MaskShape::Rect, MaskShape::Heart, MaskShape::Star}) {
+            m.shape = sh; m.w = m.h = 0.8;
+            im = draw(tl);
+            CHECK(im.pixel(1, 1) == bg && qRed(im.pixel(80, 50)) > 200);   // a little below the centre is inside all three
+        }
+        m = Mask{}; m.shape = MaskShape::Ellipse;
+        tl.clips[0].tf.scale = 0.5; tl.clips[0].tf.x = 0.25;   // clip covers x 80..160, y 22..67 (centre 120, 45)
+        im = draw(tl);
+        CHECK(near(im.pixel(120, 45), 255, 0, 0, 0) && im.pixel(82, 25) == bg && im.pixel(158, 65) == bg);
+
+        // speed of the blurred fill: 1080p frame, fill off / on
+        tl.clips = {vid("big", 2, 0, 0)};
+        const auto timeIt = [&] {
+            Fake f;
+            renderFrame(tl, 0.5, {1920, 1080}, f, true);
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 10; ++i) renderFrame(tl, 0.5, {1920, 1080}, f, true);
+            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 10;
+        };
+        tl.clips[0].path = "four3";   // worst case that matters: pillarbox bars to fill
+        const double off = timeIt();
+        tl.clips[0].fill = Fill::Blur;
+        const double on = timeIt();
+        tl.clips[0].path = "big";
+        const double onCover = timeIt();
+        tl.clips[0].fill = Fill::None;
+        const double offCover = timeIt();
+        tl.clips[0].mask.shape = MaskShape::Ellipse; tl.clips[0].mask.feather = 0.1;
+        const double masked = timeIt();
+        std::printf("  1080p renderFrame, 4:3 clip: fill none %.1f ms, fill blur %.1f ms (+%.1f); clip covering the canvas: none %.1f, blur %.1f; feathered ellipse mask on it %.1f (+%.1f)\n", off, on, on - off, offCover, onCover, masked, masked - offCover);
+        CHECK(on - off < 4);
     }
 
     // one real decode

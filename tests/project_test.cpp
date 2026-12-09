@@ -51,6 +51,8 @@ bool same(const Clip& a, const Clip& b) {
     if (!same(a.tf, b.tf) || !same(a.color, b.color) || !same(a.fx, b.fx)) return false;
     FIELD(transition); FIELD(transitionDur); FIELD(text);
     FIELD(anim.in); FIELD(anim.inDur); FIELD(anim.out); FIELD(anim.outDur);
+    FIELD(fill); FIELD(fillColor); FIELD(fillBlur); FIELD(blend);
+    FIELD(mask.shape); FIELD(mask.cx); FIELD(mask.cy); FIELD(mask.w); FIELD(mask.h); FIELD(mask.angle); FIELD(mask.feather); FIELD(mask.invert);
     if (a.keys.size() != b.keys.size()) return differs("keys.size");
     for (std::size_t i = 0; i < a.keys.size(); ++i)
         if (!same(a.keys[i], b.keys[i])) { std::printf("  at key %zu\n", i); return false; }
@@ -100,6 +102,8 @@ Timeline sample() {
     a.fx.lut = QString::fromUtf8(u8"D:/luts/film \u00E9.cube"); a.fx.lutStrength = 0.65;
     a.transition = Transition::Crossfade; a.transitionDur = 0.75;
     a.anim = {Anim::SlideUp, 0.8, Anim::Spin, 1.25};
+    a.fill = Fill::Color; a.fillColor = QColor(9, 8, 7, 6); a.fillBlur = 0.75; a.blend = Blend::Difference;
+    a.mask = {MaskShape::Heart, 0.4, 0.6, 0.5, 0.7, 25, 0.15, true};
     a.style.font = "Arial"; a.style.size = 0.1; a.style.color = QColor(255, 200, 0, 128);
     a.style.bold = false; a.style.outline = QColor(10, 20, 30, 40); a.style.outlineWidth = 0.01;
     a.style.box = QColor(1, 2, 3, 4);
@@ -138,6 +142,7 @@ Timeline sample() {
 
     // Video on the overlay track, slide transition, double speed, temperature and offset.
     Clip f = Clip::media(ClipKind::Video, "D:/media/overlay.mov", 9, 22, 1);
+    f.fill = Fill::Blur; f.blend = Blend::Overlay; f.mask.shape = MaskShape::Split;
     f.speed = 2; f.transition = Transition::SlideLeft; f.transitionDur = 2;
     f.color.temperature = 1; f.tf.x = -0.25; f.muted = true;
 
@@ -201,6 +206,10 @@ int main() {
     CHECK(c.anim.in == Anim::None && c.anim.out == Anim::None && c.anim.inDur == 0.5);   // old file: no "anim"
     CHECK_ERR(fromJson(parse("{\"version\":1,\"clips\":[{\"anim\":{\"in\":\"swoosh\",\"out\":\"pop\",\"outDur\":2}}]}"), p, &err));
     CHECK(p.clips[0].anim.in == Anim::None && p.clips[0].anim.out == Anim::Pop && p.clips[0].anim.outDur == 2);   // unknown name: None
+    CHECK(c.fill == Fill::None && c.blend == Blend::Normal && c.mask.shape == MaskShape::None && c.fillBlur == 0.5 && c.mask.w == 0.6);   // old file
+    CHECK_ERR(fromJson(parse("{\"version\":1,\"clips\":[{\"fill\":\"glitter\",\"blend\":\"xor\",\"mask\":{\"shape\":\"hexagon\",\"cx\":0.2}}]}"), p, &err));
+    CHECK(p.clips[0].fill == Fill::None && p.clips[0].blend == Blend::Normal && p.clips[0].mask.shape == MaskShape::None && p.clips[0].mask.cx == 0.2);   // unknown names: default
+    CHECK(json.value("clips").toArray().at(0).toObject().value("blend").toString() == QLatin1String("difference"));
     CHECK(c.fx.isIdentity() && c.fx.keyColor == QColor(0, 255, 0) && c.fx.lutStrength == 1);   // old file: no "fx"
     std::puts("  missing fields keep defaults");
 

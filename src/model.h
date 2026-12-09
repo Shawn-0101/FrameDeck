@@ -68,6 +68,17 @@ struct ClipAnim {
     Anim out = Anim::None; double outDur = 0.5;
 };
 
+enum class Fill { None, Blur, Color };          // what fills the canvas around a clip that does not cover it
+enum class Blend { Normal, Multiply, Screen, Overlay, Darken, Lighten, Add, Difference };
+enum class MaskShape { None, Rect, Ellipse, Heart, Star, Split };   // Split = linear (half-plane)
+// Fractions of the clip's own frame (before the transform), so the mask moves with the clip.
+// Split: the line goes through (cx, cy), the side left of it at angle 0 stays visible; w and h are unused.
+struct Mask {
+    MaskShape shape = MaskShape::None;
+    double cx = 0.5, cy = 0.5, w = 0.6, h = 0.6, angle = 0, feather = 0;   // angle in degrees; feather = edge blur, fraction of the shorter side
+    bool invert = false;
+};
+
 struct Keyframe {
     double t = 0;
     Transform tf;           // position, scale, rotation, opacity, crop
@@ -105,6 +116,12 @@ struct Clip {
     double transitionDur = 0.5;
 
     ClipAnim anim;           // see animate()
+
+    Fill fill = Fill::None;  // drawn over the whole canvas before the clip itself
+    QColor fillColor = Qt::black;
+    double fillBlur = 0.5;   // 0..1
+    Blend blend = Blend::Normal;
+    Mask mask;
 
     QString text;            // Text clips
     TextStyle style;
