@@ -26,6 +26,9 @@ public:
     void zoomToFit();
     void zoomIn() { zoomAt(1.25, HDR + (width() - HDR) / 2.0); }
     void zoomOut() { zoomAt(0.8, HDR + (width() - HDR) / 2.0); }
+    static constexpr double kMinZoom = 0.5, kMaxZoom = 400;   // pixels per second
+    double zoom() const { return pps; }
+    void setZoom(double pixelsPerSecond);                      // keeps the view centre
     void setSnap(bool on) { snapOn = on; }
     bool snapping() const { return snapOn; }
 
@@ -55,6 +58,7 @@ signals:
     void seekRequested(double t, bool exact);
     void edited();
     void selectionChanged(int index);   // click, delete, undo; -1 = nothing
+    void zoomChanged(double pixelsPerSecond);   // any zoom: wheel, keys, fit, setZoom
     void filesDropped(const QStringList& paths);   // files/folders from Explorer
 
 protected:

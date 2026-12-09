@@ -26,7 +26,7 @@ file(GLOB FFMPEG_RUNTIME "${FFMPEG_DIR}/bin/*.dll" "${FFMPEG_DIR}/bin/ffmpeg.exe
 add_custom_command(TARGET fdcore POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${FFMPEG_RUNTIME} ${CMAKE_BINARY_DIR})
 
-add_executable(FrameDeck WIN32 src/main.cpp src/dialogs.cpp src/timeline.cpp src/inspector.cpp)
+add_executable(FrameDeck WIN32 src/main.cpp src/dialogs.cpp src/timeline.cpp src/inspector.cpp src/theme.cpp)
 target_link_libraries(FrameDeck PRIVATE fdcore Qt6::Widgets)
 
 foreach(t model_test pipeline_test audio_test compositor_test project_test library_test)
@@ -34,11 +34,12 @@ foreach(t model_test pipeline_test audio_test compositor_test project_test libra
     target_link_libraries(${t} PRIVATE fdcore)
 endforeach()
 
-add_executable(inspector_test tests/inspector_test.cpp src/inspector.cpp)
+add_executable(inspector_test tests/inspector_test.cpp src/inspector.cpp src/theme.cpp)
 target_link_libraries(inspector_test PRIVATE fdcore Qt6::Widgets)
 
-add_executable(timeline_test tests/timeline_test.cpp src/timeline.cpp)
+add_executable(timeline_test tests/timeline_test.cpp src/timeline.cpp src/theme.cpp)
 target_link_libraries(timeline_test PRIVATE fdcore Qt6::Widgets Qt6::Test)
 
-add_executable(app_test tests/app_test.cpp src/dialogs.cpp)
+# app_test includes main.cpp (main renamed) to reach the real MainWindow.
+add_executable(app_test tests/app_test.cpp src/dialogs.cpp src/timeline.cpp src/inspector.cpp src/theme.cpp)
 target_link_libraries(app_test PRIVATE fdcore Qt6::Widgets Qt6::Test)

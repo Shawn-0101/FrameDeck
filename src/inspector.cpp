@@ -1,6 +1,8 @@
 #include "inspector.h"
+#include "theme.h"
 #include <QtWidgets>
 #include <cmath>
+#include <set>
 
 #define REF(e) [this]() -> double& { return e; }
 
@@ -10,6 +12,27 @@ struct TextEdit : QPlainTextEdit {
     std::function<void()> onBlur;
     void focusOutEvent(QFocusEvent* e) override { QPlainTextEdit::focusOutEvent(e); if (onBlur) onBlur(); }
 };
+
+// Sections the user folded stay folded when the panel is rebuilt for another clip.
+std::set<QString>& folded() { static std::set<QString> s; return s; }
+
+// Right-pointing chevron turned toward "down" as the section opens (open: 0..1).
+QIcon chevron(double open) {
+    QPixmap pm(32, 32);
+    pm.setDevicePixelRatio(2);
+    pm.fill(Qt::transparent);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.translate(8, 8);
+    p.rotate(90 * open);
+    p.translate(-8, -8);
+    QPen pen(theme::t1, 1.5);
+    pen.setCapStyle(Qt::RoundCap);
+    pen.setJoinStyle(Qt::RoundJoin);
+    p.setPen(pen);
+    p.drawPolyline(QPolygonF({{6, 4}, {10, 8}, {6, 12}}));
+    return QIcon(pm);
+}
 
 struct Canvas { const char* name; int w, h; };
 const Canvas kCanvas[] = {{"16:9", 1920, 1080}, {"9:16", 1080, 1920}, {"1:1", 1080, 1080},
@@ -41,6 +64,15 @@ QCheckBox* addCheck(QGridLayout* g, const QString& label, const QString& name, b
     c->setChecked(on);
     g->addWidget(c, g->rowCount(), 0, 1, 3);
     return c;
+}
+
+void restoreFolds(QWidget* w) {
+    for (auto* t : w->findChildren<QPushButton*>("sectionHead"))
+        if (folded().count(t->property("title").toString())) {
+            t->setProperty("instant", true);
+            t->click();
+            t->setProperty("instant", false);
+        }
 }
 }  // namespace
 
@@ -75,15 +107,63 @@ bool Inspector::setSpeed(double v) {
     return true;
 }
 
+// A card with a clickable header (chevron, title, Reset) and a body that folds: height + opacity, 180 ms.
+// Callers add their rows to the returned grid.
 QGridLayout* Inspector::section(QVBoxLayout* v, const QString& title, std::function<void()> reset) {
-    auto* box = new QGroupBox(title);
+    auto* box = new QGroupBox;
     box->setObjectName(title);
-    auto* g = new QGridLayout(box);
-    g->setColumnStretch(1, 1);
+    auto* outer = new QVBoxLayout(box);
+    outer->setContentsMargins(12, 8, 12, 12);
+    outer->setSpacing(8);
+    auto* head = new QHBoxLayout;
+    auto* toggle = new QPushButton(title);
+    toggle->setObjectName("sectionHead");
+    toggle->setProperty("flat", true);
+    toggle->setProperty("title", title);
+    toggle->setIcon(chevron(1));
+    toggle->setCursor(Qt::PointingHandCursor);
     auto* b = new QPushButton("Reset");
     b->setObjectName("reset" + title);
-    g->addWidget(b, 0, 2, Qt::AlignRight);
+    b->setProperty("flat", true);
+    head->addWidget(toggle, 1);
+    head->addWidget(b);
+    outer->addLayout(head);
+    auto* body = new QWidget;
+    auto* g = new QGridLayout(body);
+    g->setContentsMargins(0, 0, 0, 0);
+    g->setSpacing(8);
+    g->setColumnStretch(1, 1);
+    outer->addWidget(body);
     connect(b, &QPushButton::clicked, this, [reset] { reset(); });
+
+    auto* fx = new QGraphicsOpacityEffect(body);
+    fx->setEnabled(false);
+    body->setGraphicsEffect(fx);
+    auto* anim = new QVariantAnimation(box);
+    auto open = std::make_shared<double>(1.0);     // 0 folded .. 1 open; the animation retargets from here
+    auto full = std::make_shared<int>(0);
+    auto show = [=](double x) {
+        *open = x;
+        body->setMaximumHeight(x >= 1 ? QWIDGETSIZE_MAX : int(*full * x));
+        fx->setEnabled(x > 0 && x < 1);
+        fx->setOpacity(x);
+        body->setVisible(x > 0);
+        toggle->setIcon(chevron(x));
+    };
+    connect(anim, &QVariantAnimation::valueChanged, box, [show](const QVariant& x) { show(x.toDouble()); });
+    connect(toggle, &QPushButton::clicked, box, [=] {
+        const bool opening = *open < 0.5 || (anim->state() == QAbstractAnimation::Running && anim->endValue().toDouble() < 0.5);
+        if (opening) folded().erase(title); else folded().insert(title);
+        const bool instant = theme::reducedMotion() || toggle->property("instant").toBool();
+        anim->stop();
+        if (instant) { show(opening); return; }
+        if (*open >= 1 || *open <= 0) *full = body->sizeHint().height();
+        anim->setStartValue(*open);
+        anim->setEndValue(opening ? 1.0 : 0.0);
+        anim->setDuration(opening ? 180 : 140);
+        anim->setEasingCurve(theme::easeOut());
+        anim->start();
+    });
     v->addWidget(box);
     return g;
 }
@@ -162,14 +242,14 @@ void Inspector::showClip(int index) {
     auto* w = new QWidget;
     auto* v = new QVBoxLayout(w);
     auto* title = new QLabel;
-    title->setStyleSheet("font-weight: bold; font-size: 14px;");
+    title->setStyleSheet("font-weight: 600; font-size: 11pt;");
     v->addWidget(title);
     // A reset button rebuilds the panel so every control shows the new values.
     auto resetWith = [this](std::function<void()> f) { return [this, f] { edit(f); showClip(idx); }; };
 
     if (idx < 0) {
         title->setText("Project");
-        auto* g = section(v, "Project", resetWith([this] {
+        auto* g = section(v, "Canvas", resetWith([this] {
             tl->width = 1920; tl->height = 1080; tl->fps = 30; tl->background = Qt::black;
         }));
         int cur = -1;
@@ -190,6 +270,7 @@ void Inspector::showClip(int index) {
         colorButton(g, "Background colour", "background", [this]() -> QColor& { return tl->background; }, false);
         v->addStretch();
         scroll->setWidget(w);
+        restoreFolds(w);
         return;
     }
 
@@ -308,7 +389,7 @@ void Inspector::showClip(int index) {
     if ((c.kind == ClipKind::Video && !c.still) || audio) {
         auto* msg = new QLabel;
         msg->setObjectName("speedMsg");
-        msg->setStyleSheet("color: #ff7878;");
+        msg->setStyleSheet(QString("color: %1;").arg(theme::danger.name()));
         msg->setWordWrap(true);
         auto* g = section(v, "Speed", [this, msg] {
             if (setSpeed(1)) showClip(idx);
@@ -357,4 +438,5 @@ void Inspector::showClip(int index) {
 
     v->addStretch();
     scroll->setWidget(w);
+    restoreFolds(w);
 }

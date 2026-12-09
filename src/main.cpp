@@ -6,6 +6,7 @@
 #include "playback.h"
 #include "inspector.h"
 #include "project.h"
+#include "theme.h"
 #include "timeline.h"
 #include <QtWidgets>
 #include <algorithm>
@@ -104,25 +105,19 @@ public:
         connect(inspector, &Inspector::changed, this, [this] { requestFrame(true); timeline->update(); });
         connect(timeline, &TimelineView::selectionChanged, inspector, &Inspector::showClip);
 
-        auto* top = new QSplitter;
-        top->addWidget(bin);
-        top->addWidget(preview);
-        top->addWidget(inspector);
-        top->setStretchFactor(1, 2);
-        top->setStretchFactor(2, 0);
-        auto* split = new QSplitter(Qt::Vertical);
-        split->addWidget(top);
-        split->addWidget(timeline);
-        split->setStretchFactor(0, 3);
-        split->setStretchFactor(1, 2);
-        setCentralWidget(split);
-
-        timeLabel = new QLabel;
+        timeLabel = new QLabel("00:00.00 / 00:00.00");
+        timeLabel->setObjectName("timecode");
+        QFont tf = timeLabel->font();
+        tf.setPointSize(10);
+        tf.setFeature(QFont::Tag("tnum"), 1);          // tabular digits: the timecode does not jitter
+        timeLabel->setFont(tf);
         perfLabel = new QLabel;
+        perfLabel->setObjectName("perf");
         proxyBox = new QWidget;
         auto* pl = new QHBoxLayout(proxyBox);
         pl->setContentsMargins(0, 0, 0, 0);
         proxyBar = new QProgressBar;
+        proxyBar->setObjectName("proxyBar");
         proxyBar->setRange(0, 1000);
         proxyBar->setTextVisible(false);
         proxyBar->setFixedWidth(140);
@@ -134,42 +129,56 @@ public:
         proxyBox->hide();
         statusBar()->addWidget(proxyBox);
         statusBar()->addPermanentWidget(perfLabel);
-        statusBar()->addPermanentWidget(timeLabel);
 
-        auto* tb = addToolBar("Main");
-        tb->setMovable(false);
-        auto act = [&](const QString& name, const QKeySequence& ks, auto fn) {
-            QAction* a = tb->addAction(name);
+        auto act = [&](const char* id, const QString& name, const char* icon, const QKeySequence& ks, auto fn) {
+            QAction* a = new QAction(name, this);
+            a->setObjectName(id);
+            a->setIcon(theme::icon(icon));
             a->setShortcut(ks);
             a->setShortcutContext(Qt::ApplicationShortcut);
             a->setToolTip(ks.isEmpty() ? name : name + "  (" + ks.toString(QKeySequence::NativeText) + ")");
             connect(a, &QAction::triggered, this, fn);
+            addAction(a);
             return a;
         };
-        act("New", QKeySequence("Ctrl+N"), [this] { newProject(); });
-        act("Open", QKeySequence("Ctrl+O"), [this] { openProject(); });
-        act("Save", QKeySequence("Ctrl+S"), [this] { saveProject(); });
-        act("Save As", QKeySequence("Ctrl+Shift+S"), [this] { saveProjectAs(); });
-        act("Import", QKeySequence("Ctrl+I"), [this] {
+        QAction* aNew = act("new", "New", "new", QKeySequence("Ctrl+N"), [this] { newProject(); });
+        QAction* aOpen = act("open", "Open", "open", QKeySequence("Ctrl+O"), [this] { openProject(); });
+        QAction* aSave = act("save", "Save", "save", QKeySequence("Ctrl+S"), [this] { saveProject(); });
+        QAction* aSaveAs = act("saveAs", "Save As", "save", QKeySequence("Ctrl+Shift+S"), [this] { saveProjectAs(); });
+        aSave->setToolTip("Save  (Ctrl+S).  Right-click for Save As  (Ctrl+Shift+S)");
+        QAction* aImport = act("import", "Import", "import", QKeySequence("Ctrl+I"), [this] {
             importFiles(QFileDialog::getOpenFileNames(this, "Import media", {}, mediaFilter()));
         });
-        act("Play / Pause", QKeySequence("Space"), [this] { togglePlay(); });
-        act("Split", QKeySequence("S"), [this] { splitAtPlayhead(); });
-        act("Text", QKeySequence("T"), [this] { addTextAtPlayhead(); });
-        act("Freeze", {}, [this] { freezeAtPlayhead(); });
-        act("Detach audio", {}, [this] { detachSelected(); });
-        act("Delete", QKeySequence(QKeySequence::Delete), [this] { timeline->deleteSelected(); });
-        act("Ripple Delete", QKeySequence("Shift+Delete"), [this] { timeline->rippleDeleteSelected(); });
-        act("Undo", QKeySequence(QKeySequence::Undo), [this] { restore(undo, redo); });
-        act("Redo", QKeySequence("Ctrl+Y"), [this] { restore(redo, undo); });
-        act("Fit", QKeySequence("Shift+Z"), [this] { timeline->zoomToFit(); });
+        QAction* aExport = act("export", "Export", "export", QKeySequence("Ctrl+E"), [this] { exportVideo(); });
+        playAct = act("play", "Play / Pause", "play", QKeySequence("Space"), [this] { togglePlay(); });
+        QAction* aSplit = act("split", "Split", "split", QKeySequence("S"), [this] { splitAtPlayhead(); });
+        QAction* aText = act("text", "Text", "text", QKeySequence("T"), [this] { addTextAtPlayhead(); });
+        QAction* aFreeze = act("freeze", "Freeze", "freeze", {}, [this] { freezeAtPlayhead(); });
+        QAction* aDetach = act("detach", "Detach audio", "detach", {}, [this] { detachSelected(); });
+        QAction* aDelete = act("delete", "Delete", "delete", QKeySequence(QKeySequence::Delete), [this] { timeline->deleteSelected(); });
+        QAction* aRipple = act("rippleDelete", "Ripple Delete", "ripple", QKeySequence("Shift+Delete"), [this] { timeline->rippleDeleteSelected(); });
+        QAction* aUndo = act("undo", "Undo", "undo", QKeySequence(QKeySequence::Undo), [this] { restore(undo, redo); });
+        QAction* aRedo = act("redo", "Redo", "redo", QKeySequence("Ctrl+Y"), [this] { restore(redo, undo); });
+        QAction* aMarker = act("marker", "Marker", "marker", QKeySequence("M"), [this] { timeline->addMarker(); });
+        QAction* aFit = act("fit", "Fit", "fit", QKeySequence("Shift+Z"), [this] { timeline->zoomToFit(); });
+        QAction* aSnap = act("snap", "Snap", "snap", QKeySequence("N"), [] {});
+        aSnap->setCheckable(true);
+        aSnap->setChecked(true);
+        aSnap->setToolTip("Snap clips to cuts, markers and the playhead  (N)");
+        connect(aSnap, &QAction::toggled, this, [this](bool on) { timeline->setSnap(on); });
+        QAction* aZoomIn = act("zoomIn", "Zoom in", "zoom-in", {}, [this] { timeline->zoomIn(); });
+        QAction* aZoomOut = act("zoomOut", "Zoom out", "zoom-out", {}, [this] { timeline->zoomOut(); });
+        aZoomIn->setToolTip("Zoom in  (+)");
+        aZoomOut->setToolTip("Zoom out  (-)");
+        QAction* aFull = act("fullscreen", "Fullscreen preview", "fullscreen", {}, [this] { setFullPreview(!fullView->isVisible()); });
+        aFull->setToolTip("Fullscreen preview  (F11)");
+
         // Keyboard-only editing keys. A focused text field still gets its own keys first.
         auto key = [&](const QKeySequence& ks, auto fn) { new QShortcut(ks, this, fn, Qt::ApplicationShortcut); };
         key(QKeySequence("Ctrl+C"), [this] { timeline->copySelected(); });
         key(QKeySequence("Ctrl+V"), [this] { timeline->paste(); });
         key(QKeySequence("Ctrl+D"), [this] { timeline->duplicateSelected(); });
         key(QKeySequence("Ctrl+A"), [this] { timeline->selectAll(); });
-        key(QKeySequence("M"), [this] { timeline->addMarker(); });
         key(QKeySequence(Qt::Key_Plus), [this] { timeline->zoomIn(); });
         key(QKeySequence(Qt::Key_Equal), [this] { timeline->zoomIn(); });
         key(QKeySequence(Qt::Key_Minus), [this] { timeline->zoomOut(); });
@@ -182,22 +191,128 @@ public:
         key(QKeySequence(Qt::Key_Up), [this] { seekTo(prevCut(tl, playhead)); });
         key(QKeySequence(Qt::Key_Down), [this] { seekTo(nextCut(tl, playhead)); });
         key(QKeySequence(Qt::Key_F11), [this] { setFullPreview(!fullView->isVisible()); });
-        auto* snapBox = new QCheckBox("Snap");
-        snapBox->setChecked(true);
-        snapBox->setToolTip("Snap clips to cuts, markers and the playhead  (N)");
-        tb->addWidget(snapBox);
-        connect(snapBox, &QCheckBox::toggled, this, [this](bool on) { timeline->setSnap(on); });
-        key(QKeySequence("N"), [snapBox] { snapBox->toggle(); });
-        act("Export", QKeySequence("Ctrl+E"), [this] { exportVideo(); });
+
+        // ---- layout ----
+        auto button = [&](QAction* a, bool withText) {
+            auto* b = new QToolButton;
+            b->setDefaultAction(a);
+            b->setToolButtonStyle(withText ? Qt::ToolButtonTextBesideIcon : Qt::ToolButtonIconOnly);
+            b->setIconSize({18, 18});
+            b->setFocusPolicy(Qt::NoFocus);              // Space and the arrow keys stay with the shortcuts
+            return b;
+        };
+        auto bar = [&](const char* name, int margin) {
+            auto* w = new QWidget;
+            w->setObjectName(name);
+            w->setAttribute(Qt::WA_StyledBackground);
+            auto* h = new QHBoxLayout(w);
+            h->setContentsMargins(margin, 4, margin, 4);
+            h->setSpacing(4);
+            return h;
+        };
+        auto sep = [&](QHBoxLayout* h) {
+            auto* f = new QFrame;
+            f->setObjectName("sep");
+            f->setFixedHeight(18);
+            h->addSpacing(4); h->addWidget(f); h->addSpacing(4);
+        };
+
+        QHBoxLayout* topRow = bar("topBar", 8);
+        titleLabel = new QLabel;
+        titleLabel->setObjectName("title");
+        for (QAction* a : {aNew, aOpen, aSave, aImport}) topRow->addWidget(button(a, true));
+        auto* saveBtn = qobject_cast<QToolButton*>(topRow->itemAt(2)->widget());
+        saveBtn->addAction(aSaveAs);
+        saveBtn->setContextMenuPolicy(Qt::ActionsContextMenu);
+        topRow->addStretch();
+        topRow->addWidget(titleLabel);
+        topRow->addStretch();
+        QToolButton* exportBtn = button(aExport, true);
+        exportBtn->setProperty("primary", true);
+        topRow->addWidget(exportBtn);
+
         auto* q = new QComboBox;                       // preview only; export is always full quality
         q->addItems({"Preview: Full", "Preview: Half", "Preview: Quarter"});
+        q->setFocusPolicy(Qt::NoFocus);
         q->setToolTip("Lower preview quality = smoother playback with many layers. Export is not affected.");
-        tb->addWidget(q);
         connect(q, &QComboBox::currentIndexChanged, this, [this](int i) { quality = 1.0 / (1 << i); requestFrame(true); });
+        auto* pv = new QWidget;
+        auto* pvl = new QVBoxLayout(pv);
+        pvl->setContentsMargins(0, 0, 0, 0);
+        pvl->setSpacing(8);
+        pvl->addWidget(preview, 1);
+        auto* ctl = new QHBoxLayout;
+        ctl->setSpacing(12);
+        auto* playBtn = button(playAct, false);
+        playBtn->setIconSize({22, 22});
+        ctl->addStretch();
+        ctl->addWidget(playBtn);
+        ctl->addWidget(timeLabel);
+        ctl->addSpacing(8);
+        ctl->addWidget(q);
+        ctl->addWidget(button(aFull, false));
+        ctl->addStretch();
+        pvl->addLayout(ctl);
+
+        auto* top = new QSplitter;
+        top->setHandleWidth(8);
+        top->addWidget(bin);
+        top->addWidget(pv);
+        top->addWidget(inspector);
+        top->setStretchFactor(1, 2);
+        top->setStretchFactor(2, 0);
+
+        QHBoxLayout* tools = bar("toolRow", 8);
+        for (QAction* a : {aUndo, aRedo}) tools->addWidget(button(a, false));
+        sep(tools);
+        for (QAction* a : {aSplit, aDelete, aRipple, aFreeze, aDetach, aText, aMarker}) tools->addWidget(button(a, false));
+        sep(tools);
+        tools->addWidget(button(aSnap, false));
+        tools->addStretch();
+        zoomSlider = new QSlider(Qt::Horizontal);
+        // Log scale over the timeline's zoom range; the timeline owns the value and reports every change.
+        zoomSlider->setRange(0, 1000);
+        zoomSlider->setFixedWidth(120);
+        zoomSlider->setFocusPolicy(Qt::NoFocus);
+        zoomSlider->setToolTip("Timeline zoom");
+        const double span = std::log(TimelineView::kMaxZoom / TimelineView::kMinZoom);
+        connect(zoomSlider, &QSlider::valueChanged, this, [this, span](int v) {
+            timeline->setZoom(TimelineView::kMinZoom * std::exp(span * v / 1000.0));
+        });
+        connect(timeline, &TimelineView::zoomChanged, this, [this, span](double pps) {
+            QSignalBlocker b(zoomSlider);
+            zoomSlider->setValue(int(std::lround(1000 * std::log(pps / TimelineView::kMinZoom) / span)));
+        });
+        zoomSlider->setValue(int(std::lround(1000 * std::log(timeline->zoom() / TimelineView::kMinZoom) / span)));
+        tools->addWidget(button(aZoomOut, false));
+        tools->addWidget(zoomSlider);
+        tools->addWidget(button(aZoomIn, false));
+        tools->addWidget(button(aFit, false));
+        auto* tlBox = new QWidget;
+        auto* tlv = new QVBoxLayout(tlBox);
+        tlv->setContentsMargins(0, 0, 0, 0);
+        tlv->setSpacing(8);
+        tlv->addWidget(tools->parentWidget());
+        tlv->addWidget(timeline, 1);
+
+        auto* split = new QSplitter(Qt::Vertical);
+        split->setHandleWidth(8);
+        split->addWidget(top);
+        split->addWidget(tlBox);
+        split->setStretchFactor(0, 3);
+        split->setStretchFactor(1, 2);
+        auto* central = new QWidget;
+        auto* cl = new QVBoxLayout(central);
+        cl->setContentsMargins(8, 8, 8, 0);
+        cl->setSpacing(8);
+        cl->addWidget(topRow->parentWidget());
+        cl->addWidget(split, 1);
+        setCentralWidget(central);
 
         connect(&lib, &MediaLibrary::mediaReady, this, [this](int i) {
             const Media& m = lib.at(i);
             items[i]->setIcon(binIcon(m));
+            if (!m.ready) warnOnce("read:" + m.path, "Could not read " + QFileInfo(m.path).fileName());
             const char* kind = m.kind == ClipKind::Image ? "Image" : m.kind == ClipKind::Audio ? "Audio" : "Video";
             items[i]->setToolTip(!m.ready ? m.path + "\n(could not read this file)"
                                  : m.kind == ClipKind::Image ? QString("%1\n%2").arg(m.path, kind)
@@ -321,10 +436,10 @@ private:
     // Thumbnail with the proxy state as a badge across its bottom (no badge once ready).
     static QPixmap binIcon(const Media& m) {
         QPixmap pm(128, 72);
-        pm.fill(QColor(50, 50, 56));
+        pm.fill(theme::bg3);
         QPainter p(&pm);
         if (m.kind == ClipKind::Audio) {               // drawn waveform
-            p.setPen(QColor(120, 210, 140));
+            p.setPen(theme::clipAudio.lighter(190));
             for (int x = 0; x < pm.width() && !m.peaks.empty(); ++x) {
                 const size_t a = m.peaks.size() * x / pm.width(), b = std::max(a + 1, m.peaks.size() * (x + 1) / pm.width());
                 const int h = int(std::sqrt(*std::max_element(m.peaks.begin() + a, m.peaks.begin() + b)) * 34);
@@ -343,8 +458,8 @@ private:
         }
         if (!badge.isEmpty()) {
             const QRect r(0, pm.height() - 18, pm.width(), 18);
-            p.fillRect(r, QColor(0, 0, 0, 180));
-            p.setPen(m.proxyState == ProxyState::Failed ? QColor(255, 120, 120) : Qt::white);
+            p.fillRect(r, theme::withAlpha(theme::bg0, 200));
+            p.setPen(m.proxyState == ProxyState::Failed ? theme::danger : theme::t0);
             p.drawText(r, Qt::AlignCenter, badge);
         }
         return pm;
@@ -354,6 +469,7 @@ private:
     void showProxy(int idx) {
         const Media& m = lib.at(idx);
         items[idx]->setIcon(binIcon(m));
+        if (m.proxyState == ProxyState::Failed) warnOnce("proxy:" + m.path, "Preview copy failed for " + QFileInfo(m.path).fileName());
         double sum = 0;
         int pending = 0;
         const Media* cur = nullptr;
@@ -410,7 +526,16 @@ private:
     }
 
     static QString autosavePath() { return dataDir() + "/cache/autosave.fdproj"; }
-    void updateTitle() { setWindowTitle(::windowTitle(projectPath, modified)); }
+    void updateTitle() {
+        const QString t = ::windowTitle(projectPath, modified);
+        setWindowTitle(t);
+        titleLabel->setText(QString(t).remove(" - FrameDeck"));
+    }
+    void warnOnce(const QString& key, const QString& text) {
+        if (warned.contains(key)) return;
+        warned.insert(key);
+        theme::toast(this, text);
+    }
     void setClean() {
         modified = false;
         QFile::remove(autosavePath());
@@ -479,6 +604,7 @@ private:
         if (!::saveProject(tl, path, &err)) { QMessageBox::warning(this, "Save project", err); return false; }
         projectPath = path;
         setClean();
+        theme::toast(this, "Project saved");
         return true;
     }
 
@@ -509,7 +635,7 @@ private:
 
     void appendToMain(int i) {
         const Media& m = lib.at(i);
-        if (!m.ready) { statusBar()->showMessage("This file is still loading, or it cannot be read.", 3000); return; }
+        if (!m.ready) { theme::toast(this, "This file is still loading, or it cannot be read."); return; }
         Timeline before = tl;
         if (!place(m)) return;
         commit(std::move(before));
@@ -562,13 +688,16 @@ private:
 
     void splitAtPlayhead() {
         const int i = clipForEdit();
-        if (i < 0 || tl.tracks[tl.clips[i].track].locked) return;
+        if (i < 0) { theme::toast(this, "Nothing to split at the playhead"); return; }
+        if (tl.tracks[tl.clips[i].track].locked) { theme::toast(this, "This track is locked"); return; }
         Timeline before = tl;
         if (tl.split(i, playhead)) { commit(std::move(before)); inspector->showClip(timeline->selected()); timeline->update(); }
+        else theme::toast(this, "Nothing to split at the playhead");
     }
 
     void togglePlay() {
         playing = !playing;
+        playAct->setIcon(theme::icon(playing ? "pause" : "play"));
         if (playing) {
             if (playhead >= tl.duration()) playhead = 0;
             audio.setTimeline(std::make_shared<Timeline>(tl));
@@ -611,12 +740,10 @@ private:
         if (QFile::exists(s.path) && QMessageBox::question(this, "Export", s.path + " exists. Replace it?") != QMessageBox::Yes) return;
         ExportProgress p(tl, s, this);
         p.exec();
-        if (p.cancelled()) { statusBar()->showMessage("Export cancelled", 3000); return; }
+        if (p.cancelled()) { theme::toast(this, "Export cancelled"); return; }
         if (!p.error().isEmpty()) { QMessageBox::warning(this, "Export failed", p.error()); return; }
-        QMessageBox m(QMessageBox::Information, "Export", "Saved " + s.path, QMessageBox::Ok, this);
-        auto* open = m.addButton("Open folder", QMessageBox::ActionRole);
-        m.exec();
-        if (m.clickedButton() == open) QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(s.path).absolutePath()));
+        theme::toast(this, "Export finished: " + QFileInfo(s.path).fileName() + "  -  click to open the folder",
+                     [dir = QFileInfo(s.path).absolutePath()] { QDesktopServices::openUrl(QUrl::fromLocalFile(dir)); });
     }
 
     Timeline tl;
@@ -628,6 +755,10 @@ private:
     TimelineView* timeline;
     Inspector* inspector;
     QLabel* timeLabel;
+    QLabel* titleLabel;
+    QAction* playAct;
+    QSlider* zoomSlider;
+    QSet<QString> warned;
     QLabel* perfLabel;
     QWidget* proxyBox;
     QProgressBar* proxyBar;
@@ -656,16 +787,7 @@ int main(int argc, char** argv) {
     installEditKeysGuard(&app);
     useDataTemp();
     QApplication::setApplicationName("FrameDeck");
-    QApplication::setStyle("Fusion");
-    QPalette pal;
-    pal.setColor(QPalette::Window, QColor(30, 30, 34));
-    pal.setColor(QPalette::WindowText, QColor(220, 220, 225));
-    pal.setColor(QPalette::Base, QColor(22, 22, 26));
-    pal.setColor(QPalette::Text, QColor(220, 220, 225));
-    pal.setColor(QPalette::Button, QColor(44, 44, 50));
-    pal.setColor(QPalette::ButtonText, QColor(220, 220, 225));
-    pal.setColor(QPalette::Highlight, QColor(60, 130, 200));
-    QApplication::setPalette(pal);
+    theme::apply();
 
     // Headless tools for tests:  --render <project> <t> <out.png> [width height]   --export <project> <out.mp4>
     const QStringList args = QApplication::arguments();

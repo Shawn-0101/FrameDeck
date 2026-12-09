@@ -1,10 +1,10 @@
-#include "dialogs.h"
-#include "media.h"
-#include "project.h"
 #include <QtWidgets>
 #include <QTest>
 #include <cmath>
 #include <cstdio>
+#define main fd_main            // the real MainWindow lives in main.cpp
+#include "main.cpp"
+#undef main
 
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++fails; } } while (0)
@@ -135,6 +135,76 @@ int main(int argc, char** argv) {
         other->setFocus();
         QTest::keyClick(other, Qt::Key_Left);
         CHECK(hits == 1);
+    }
+
+    // theme: icons
+    theme::apply();
+    (void)theme::reducedMotion();
+    const QStringList names = {"play", "pause", "split", "delete", "ripple", "undo", "redo", "text", "freeze", "detach", "import",
+        "export", "save", "open", "new", "snap", "marker", "zoom-in", "zoom-out", "fit", "fullscreen", "volume", "eye", "eye-off",
+        "lock", "unlock"};
+    QList<QImage> imgs;
+    for (const QString& n : names) {
+        const QIcon ic = theme::icon(n);
+        CHECK(!ic.isNull());
+        const QImage im = ic.pixmap(32, 32).toImage();
+        bool ink = false;
+        for (int y = 0; y < im.height() && !ink; ++y) for (int x = 0; x < im.width(); ++x) if (qAlpha(im.pixel(x, y))) { ink = true; break; }
+        CHECK(ink);
+        for (const QImage& o : imgs) CHECK(o != im);
+        imgs << im;
+    }
+    CHECK(theme::icon("play").pixmap(32, 32, QIcon::Disabled).toImage() != imgs[0]);
+
+    // theme: toasts
+    {
+        QWidget w;
+        w.resize(800, 600);
+        w.show();
+        CHECK(QTest::qWaitForWindowExposed(&w));
+        theme::toast(&w, "First notice");
+        theme::toast(&w, "Second notice");
+        QTest::qWait(500);
+        const auto ts = w.findChildren<QWidget*>("toast");
+        CHECK(ts.size() == 2);
+        if (ts.size() == 2) {
+            CHECK(ts[0]->isVisible() && ts[1]->isVisible());
+            CHECK(!ts[0]->geometry().intersects(ts[1]->geometry()));
+        }
+        QTest::qWait(2400);                                    // 2 s life + 140 ms fade
+        CHECK(w.findChildren<QWidget*>("toast").isEmpty());
+        theme::toast(&w, "Click me");
+        QTest::qWait(300);
+        const auto one = w.findChildren<QWidget*>("toast");
+        CHECK(one.size() == 1);
+        if (one.size() == 1) QTest::mouseClick(one[0], Qt::LeftButton);
+        QTest::qWait(400);
+        CHECK(w.findChildren<QWidget*>("toast").isEmpty());
+    }
+
+    // main window: every action is still there with its shortcut
+    {
+        MainWindow mw;
+        struct A { const char* id; const char* text; QKeySequence ks; };
+        const A acts[] = {
+            {"new", "New", QKeySequence("Ctrl+N")}, {"open", "Open", QKeySequence("Ctrl+O")}, {"save", "Save", QKeySequence("Ctrl+S")},
+            {"saveAs", "Save As", QKeySequence("Ctrl+Shift+S")}, {"import", "Import", QKeySequence("Ctrl+I")},
+            {"play", "Play / Pause", QKeySequence("Space")}, {"split", "Split", QKeySequence("S")}, {"text", "Text", QKeySequence("T")},
+            {"freeze", "Freeze", {}}, {"detach", "Detach audio", {}}, {"delete", "Delete", QKeySequence(QKeySequence::Delete)},
+            {"rippleDelete", "Ripple Delete", QKeySequence("Shift+Delete")}, {"undo", "Undo", QKeySequence(QKeySequence::Undo)},
+            {"redo", "Redo", QKeySequence("Ctrl+Y")}, {"fit", "Fit", QKeySequence("Shift+Z")}, {"export", "Export", QKeySequence("Ctrl+E")},
+            {"marker", "Marker", QKeySequence("M")}, {"snap", "Snap", QKeySequence("N")}};
+        for (const A& a : acts) {
+            auto* q = mw.findChild<QAction*>(a.id);
+            CHECK(q && q->text() == a.text && q->shortcut() == a.ks);
+            if (q && !a.ks.isEmpty()) CHECK(q->toolTip().contains(a.ks.toString(QKeySequence::NativeText)));
+            if (q) CHECK(!q->icon().isNull());
+        }
+        QSet<QKeySequence> keys;
+        for (auto* s : mw.findChildren<QShortcut*>()) keys.insert(s->key());
+        for (const char* k : {"Ctrl+C", "Ctrl+V", "Ctrl+D", "Ctrl+A", "+", "=", "-", "Left", "Right", "Shift+Left", "Shift+Right", "Home", "End", "Up", "Down", "F11"})
+            CHECK(keys.contains(QKeySequence(k)));
+        CHECK(mw.findChild<QAction*>("snap")->isChecked());
     }
 
     if (fails) return 1;

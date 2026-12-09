@@ -137,7 +137,7 @@ int main(int argc, char** argv) {
     FIND(fps, QComboBox, "fps");
     fps->setCurrentIndex(4);
     NEAR(tl.fps, 60);
-    in.findChild<QPushButton*>("resetProject")->click();
+    in.findChild<QPushButton*>("resetCanvas")->click();
     CHECK(tl.width == 1920 && tl.height == 1080 && tl.fps == 30);
 
     // effects
