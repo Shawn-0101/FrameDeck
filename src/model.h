@@ -60,6 +60,14 @@ struct TextStyle {
     QColor box = QColor(0, 0, 0, 0);    // background box, alpha 0 = none
 };
 
+// A snapshot of the animatable values at time `t` (seconds from the clip's start on the timeline).
+struct Keyframe {
+    double t = 0;
+    Transform tf;           // position, scale, rotation, opacity, crop
+    double volume = 1;
+    bool smooth = true;     // ease in-out towards the next keyframe; false = linear
+};
+
 struct Clip {
     ClipKind kind = ClipKind::Video;
     QString path;            // media file (empty for Text)
@@ -77,6 +85,12 @@ struct Clip {
     Transform tf;
     ColorAdjust color;
     Effects fx;
+
+    // Keyframes, sorted by t. Empty = tf and volume are constant. Otherwise tfAt()/volumeAt() interpolate
+    // between them (before the first / after the last keyframe the value holds) and tf/volume are unused.
+    std::vector<Keyframe> keys;
+    Transform tfAt(double timelineT) const;
+    double volumeAt(double timelineT) const;
 
     // Transition into this clip from the clip that ends at `start` on the same track,
     // centred on the cut (each side holds its edge frame if it has no media beyond the cut).

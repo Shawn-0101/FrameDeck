@@ -87,6 +87,8 @@ private:
     QRect addButton(int k) const;                 // 0 video, 1 audio
     int trackAtY(int y) const;                    // -1 = not on a track row
     int markerAt(double x) const;
+    QPoint keyPos(double start, const Keyframe& k, int track) const;   // diamond centre, widget pixels
+    double keyTimeAt(QPoint pos) const;           // timeline time of the selected clip's keyframe diamond at pos, -1 = none
     int clipAtPos(int track, double x) const;     // topmost clip of that track under x, -1 = none
     int dropHot = -1;                             // clip lit while a transition / effect tile is dragged over it
     double snap(double t) const;

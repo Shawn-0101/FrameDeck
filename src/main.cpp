@@ -81,6 +81,7 @@ public:
         inspector->commit = [this](Timeline b) { commit(std::move(b)); };
         connect(inspector, &Inspector::changed, this, [this] { requestFrame(true); timeline->update(); });
         connect(timeline, &TimelineView::selectionChanged, inspector, &Inspector::showClip);
+        connect(inspector, &Inspector::seekRequested, this, [this](double t) { seekTo(t); });
 
         timeLabel = new QLabel("00:00.00 / 00:00.00");
         timeLabel->setObjectName("timecode");
@@ -336,6 +337,7 @@ public:
         connect(timeline, &TimelineView::seekRequested, this, [this](double t, bool exact) {
             if (playing) togglePlay();
             playhead = t;
+            inspector->setPlayhead(t);
             requestFrame(exact);
         });
         connect(timeline, &TimelineView::edited, this, [this] { inspector->showClip(timeline->selected()); requestFrame(true); });
@@ -572,6 +574,7 @@ private:
         undo.clear();
         redo.clear();
         playhead = 0;
+        inspector->setPlayhead(0);
         timeline->setSelected(-1);
         timeline->setPlayhead(0, false);
         timeline->zoomToFit();
@@ -636,6 +639,7 @@ private:
     void seekTo(double t) {
         if (playing) togglePlay();
         playhead = std::clamp(t, 0.0, tl.duration());
+        inspector->setPlayhead(playhead);
         timeline->setPlayhead(playhead, true);
         requestFrame(true);
     }
@@ -733,6 +737,7 @@ private:
     void tick() {
         playhead = audio.position();             // the audio clock leads; video follows it
         if (playhead >= tl.duration()) { playhead = tl.duration(); togglePlay(); }
+        inspector->setPlayhead(playhead);
         timeline->setPlayhead(playhead, true);
         requestFrame(true);
     }

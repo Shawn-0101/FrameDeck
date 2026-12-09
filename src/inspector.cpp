@@ -1,10 +1,13 @@
 #include "inspector.h"
 #include "theme.h"
 #include <QtWidgets>
+#include <algorithm>
 #include <cmath>
 #include <set>
 
-#define REF(e) [this]() -> double& { return e; }
+#define REF(e) [this](bool) -> double& { return e; }
+// Animated fields: the keyframe at the playhead when the clip has keys, else the clip's own value.
+#define TFREF(f) [this](bool w) -> double& { return tfTarget(w).f; }
 
 namespace {
 // Text box that tells us when the user is done typing.
@@ -31,6 +34,25 @@ QIcon chevron(double open) {
     pen.setJoinStyle(Qt::RoundJoin);
     p.setPen(pen);
     p.drawPolyline(QPolygonF({{6, 4}, {10, 8}, {6, 12}}));
+    return QIcon(pm);
+}
+
+// kind: 0 outlined diamond, 1 filled diamond, 2 left arrow, 3 right arrow.
+QIcon keyIcon(int kind) {
+    QPixmap pm(32, 32);
+    pm.setDevicePixelRatio(2);
+    pm.fill(Qt::transparent);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing);
+    QPolygonF poly;
+    if (kind < 2) poly = QPolygonF({{8, 2}, {14, 8}, {8, 14}, {2, 8}});
+    else if (kind == 2) poly = QPolygonF({{10, 4}, {5, 8}, {10, 12}});
+    else poly = QPolygonF({{6, 4}, {11, 8}, {6, 12}});
+    QPen pen(kind < 2 ? theme::accent : theme::t1, 1.5);
+    pen.setJoinStyle(Qt::RoundJoin);
+    p.setPen(pen);
+    p.setBrush(kind == 1 ? QBrush(theme::accent) : kind > 1 ? QBrush(theme::t1) : Qt::NoBrush);
+    p.drawPolygon(poly);
     return QIcon(pm);
 }
 
@@ -91,8 +113,63 @@ Clip& Inspector::clip() {
 void Inspector::edit(const std::function<void()>& f) {
     Timeline before = *tl;
     f();
+    syncKeys();
     emit changed();
     if (commit) commit(std::move(before));
+}
+
+int Inspector::keyIndex() {
+    const Clip& c = clip();
+    const double rel = ph - c.start, half = 0.5 / tl->fps;
+    for (size_t i = 0; i < c.keys.size(); ++i)
+        if (std::abs(c.keys[i].t - rel) <= half) return int(i);
+    return -1;
+}
+
+// The keyframe at the playhead; a new one starts from the value shown there, so nothing jumps.
+Keyframe& Inspector::ensureKey() {
+    Clip& c = clip();
+    if (const int i = keyIndex(); i >= 0) return c.keys[i];
+    Keyframe k;
+    k.t = std::clamp(ph - c.start, 0.0, c.length());
+    k.tf = c.tfAt(c.start + k.t);
+    k.volume = c.volumeAt(c.start + k.t);
+    auto at = std::upper_bound(c.keys.begin(), c.keys.end(), k.t, [](double v, const Keyframe& e) { return v < e.t; });
+    return *c.keys.insert(at, k);
+}
+
+Transform& Inspector::tfTarget(bool write) {
+    Clip& c = clip();
+    if (c.keys.empty()) return c.tf;
+    if (write) return ensureKey().tf;
+    return scratchTf = c.tfAt(ph);
+}
+
+double& Inspector::volTarget(bool write) {
+    Clip& c = clip();
+    if (c.keys.empty()) return c.volume;
+    if (write) return ensureKey().volume;
+    return scratchVol = c.volumeAt(ph);
+}
+
+void Inspector::toggleKey() {
+    edit([this] {
+        Clip& c = clip();
+        const int i = keyIndex();
+        if (i < 0) { ensureKey(); return; }
+        if (c.keys.size() == 1) { c.tf = c.keys[0].tf; c.volume = c.keys[0].volume; }   // last key: its value becomes the constant
+        c.keys.erase(c.keys.begin() + i);
+    });
+}
+
+void Inspector::syncKeys() {
+    for (auto& f : keySync) f();
+}
+
+void Inspector::setPlayhead(double t) {
+    ph = t;
+    syncKeys();
+    if (!clip().keys.empty()) for (auto& f : valueSync) f();
 }
 
 bool Inspector::setSpeed(double v) {
@@ -105,7 +182,7 @@ bool Inspector::setSpeed(double v) {
 
 // A card with a clickable header (chevron, title, Reset) and a body that folds: height + opacity, 180 ms.
 // Callers add their rows to the returned grid.
-QGridLayout* Inspector::section(QVBoxLayout* v, const QString& title, std::function<void()> reset) {
+QGridLayout* Inspector::section(QVBoxLayout* v, const QString& title, std::function<void()> reset, bool animated) {
     auto* box = new QGroupBox;
     box->setObjectName(title);
     auto* outer = new QVBoxLayout(box);
@@ -122,6 +199,45 @@ QGridLayout* Inspector::section(QVBoxLayout* v, const QString& title, std::funct
     b->setObjectName("reset" + title);
     b->setProperty("flat", true);
     head->addWidget(toggle, 1);
+    if (animated) {   // previous keyframe, add / remove at the playhead, next keyframe
+        const auto mk = [&](const char* name, const char* tip) {
+            auto* k = new QPushButton;
+            k->setObjectName(name + title);
+            k->setProperty("flat", true);
+            k->setToolTip(tip);
+            k->setFixedSize(24, 24);
+            k->setCursor(Qt::PointingHandCursor);
+            head->addWidget(k);
+            return k;
+        };
+        auto* prev = mk("prevKey", "Previous keyframe");
+        auto* dia = mk("keyDiamond", "Add or remove a keyframe at the playhead");
+        auto* next = mk("nextKey", "Next keyframe");
+        prev->setIcon(keyIcon(2));
+        next->setIcon(keyIcon(3));
+        connect(dia, &QPushButton::clicked, this, [this] { toggleKey(); });
+        const auto jump = [this](int dir) {
+            const Clip& c = clip();
+            const double rel = ph - c.start, half = 0.5 / tl->fps;
+            const Keyframe* best = nullptr;
+            for (const Keyframe& k : c.keys)
+                if (dir < 0 ? k.t < rel - half && (!best || k.t > best->t) : k.t > rel + half && (!best || k.t < best->t)) best = &k;
+            if (best) emit seekRequested(c.start + best->t);
+        };
+        connect(prev, &QPushButton::clicked, this, [jump] { jump(-1); });
+        connect(next, &QPushButton::clicked, this, [jump] { jump(1); });
+        keySync.push_back([=] {
+            const Clip& c = clip();
+            const double rel = ph - c.start, half = 0.5 / tl->fps;
+            const bool on = keyIndex() >= 0;
+            dia->setProperty("filled", on);
+            dia->setIcon(keyIcon(on));
+            dia->setEnabled(rel >= -half && rel <= c.length() + half);
+            prev->setEnabled(std::any_of(c.keys.begin(), c.keys.end(), [=](const Keyframe& k) { return k.t < rel - half; }));
+            next->setEnabled(std::any_of(c.keys.begin(), c.keys.end(), [=](const Keyframe& k) { return k.t > rel + half; }));
+        });
+        keySync.back()();
+    }
     head->addWidget(b);
     outer->addLayout(head);
     auto* body = new QWidget;
@@ -176,7 +292,7 @@ void Inspector::slider(QGridLayout* g, const QString& label, const QString& name
     b->setDecimals(step >= 1 ? 0 : step >= 0.1 ? 1 : 2);
     b->setSuffix(unit);
     b->setKeyboardTracking(false);   // typing commits on Enter / focus out, arrows commit per step
-    b->setValue(ref() * k);
+    b->setValue(ref(false) * k);
     s->setRange(0, qRound((hi - lo) / step));
     s->setValue(qRound((b->value() - lo) / step));
     int r = g->rowCount();
@@ -188,8 +304,8 @@ void Inspector::slider(QGridLayout* g, const QString& label, const QString& name
     connect(s, &QSlider::valueChanged, this, [=](int v) {
         const double ui = lo + v * step;
         { QSignalBlocker bl(b); b->setValue(ui); }
-        if (pending) { ref() = ui / k; emit changed(); }
-        else edit([&] { ref() = ui / k; });          // keyboard / wheel / click on the groove
+        if (pending) { ref(true) = ui / k; syncKeys(); emit changed(); }
+        else edit([&] { ref(true) = ui / k; });      // keyboard / wheel / click on the groove
     });
     connect(s, &QSlider::sliderReleased, this, [this] {
         if (!pending) return;
@@ -199,7 +315,13 @@ void Inspector::slider(QGridLayout* g, const QString& label, const QString& name
     });
     connect(b, &QDoubleSpinBox::valueChanged, this, [=](double v) {
         { QSignalBlocker bl(s); s->setValue(qRound((v - lo) / step)); }
-        edit([&] { ref() = v / k; });
+        edit([&] { ref(true) = v / k; });
+    });
+    valueSync.push_back([=] {                        // the playhead moved: show the animated value
+        const double ui = ref(false) * k;
+        QSignalBlocker b1(s), b2(b);
+        b->setValue(ui);
+        s->setValue(qRound((ui - lo) / step));
     });
 }
 
@@ -233,6 +355,8 @@ void Inspector::showClip(int index) {
         if (commit) commit(std::move(before));
     }
     idx = index >= 0 && index < int(tl->clips.size()) ? index : -1;
+    keySync.clear();
+    valueSync.clear();
     if (QWidget* old = scroll->takeWidget()) { old->setParent(nullptr); old->deleteLater(); }   // may run inside its own slot
 
     auto* w = new QWidget;
@@ -310,25 +434,25 @@ void Inspector::showClip(int index) {
 
     if (!audio) {
         auto* g = section(v, "Transform", resetWith([this] {
-            Transform& t = clip().tf;
+            Transform& t = tfTarget(true);
             t.x = t.y = t.rotation = 0; t.scale = t.opacity = 1;
-        }));
-        slider(g, "Position X (% of width)", "x", REF(clip().tf.x), -100, 100, 0.5, 100, " %");
-        slider(g, "Position Y (% of height)", "y", REF(clip().tf.y), -100, 100, 0.5, 100, " %");
-        slider(g, "Scale", "scale", REF(clip().tf.scale), 10, 400, 1, 100, " %");
-        slider(g, "Rotation", "rotation", REF(clip().tf.rotation), -180, 180, 1, 1, " degrees");
-        slider(g, "Opacity", "opacity", REF(clip().tf.opacity), 0, 100, 1, 100, " %");
+        }), true);
+        slider(g, "Position X (% of width)", "x", TFREF(x), -100, 100, 0.5, 100, " %");
+        slider(g, "Position Y (% of height)", "y", TFREF(y), -100, 100, 0.5, 100, " %");
+        slider(g, "Scale", "scale", TFREF(scale), 10, 400, 1, 100, " %");
+        slider(g, "Rotation", "rotation", TFREF(rotation), -180, 180, 1, 1, " degrees");
+        slider(g, "Opacity", "opacity", TFREF(opacity), 0, 100, 1, 100, " %");
     }
 
     if (!audio && !text) {
         auto* g = section(v, "Crop", resetWith([this] {
-            Transform& t = clip().tf;
+            Transform& t = tfTarget(true);
             t.cropL = t.cropT = t.cropR = t.cropB = 0;
         }));
-        slider(g, "Crop left", "cropL", REF(clip().tf.cropL), 0, 90, 1, 100, " %");
-        slider(g, "Crop top", "cropT", REF(clip().tf.cropT), 0, 90, 1, 100, " %");
-        slider(g, "Crop right", "cropR", REF(clip().tf.cropR), 0, 90, 1, 100, " %");
-        slider(g, "Crop bottom", "cropB", REF(clip().tf.cropB), 0, 90, 1, 100, " %");
+        slider(g, "Crop left", "cropL", TFREF(cropL), 0, 90, 1, 100, " %");
+        slider(g, "Crop top", "cropT", TFREF(cropT), 0, 90, 1, 100, " %");
+        slider(g, "Crop right", "cropR", TFREF(cropR), 0, 90, 1, 100, " %");
+        slider(g, "Crop bottom", "cropB", TFREF(cropB), 0, 90, 1, 100, " %");
 
         g = section(v, "Colour", resetWith([this] { clip().color = ColorAdjust{}; }));
         QStringList looks;
@@ -414,9 +538,9 @@ void Inspector::showClip(int index) {
     if (c.kind == ClipKind::Video || audio) {
         auto* g = section(v, "Audio", resetWith([this] {
             Clip& k = clip();
-            k.volume = 1; k.muted = false; k.fadeIn = k.fadeOut = 0;
-        }));
-        slider(g, "Volume", "volume", REF(clip().volume), 0, 200, 1, 100, " %");
+            volTarget(true) = 1; k.muted = false; k.fadeIn = k.fadeOut = 0;
+        }), true);
+        slider(g, "Volume", "volume", [this](bool w) -> double& { return volTarget(w); }, 0, 200, 1, 100, " %");
         auto* m = addCheck(g, "Mute", "muted", c.muted);
         connect(m, &QCheckBox::toggled, this, [this](bool on) { edit([&] { clip().muted = on; }); });
         slider(g, "Fade in", "fadeIn", REF(clip().fadeIn), 0, 10, 0.1, 1, " s");

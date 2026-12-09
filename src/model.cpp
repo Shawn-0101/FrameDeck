@@ -56,11 +56,43 @@ bool Timeline::overlaps(int track, double start, double end, int ignore) const {
     return false;
 }
 
+// The animated values at `rel` seconds from the clip start; keys must not be empty. smooth = the segment's own flag.
+static Keyframe sample(const std::vector<Keyframe>& k, double rel) {
+    auto it = std::upper_bound(k.begin(), k.end(), rel, [](double v, const Keyframe& e) { return v < e.t; });
+    if (it == k.begin()) { Keyframe r = k.front(); r.t = rel; return r; }         // before the first: hold
+    const Keyframe& a = *(it - 1);
+    if (it == k.end()) { Keyframe r = a; r.t = rel; return r; }                   // after the last: hold
+    const Keyframe& b = *it;
+    double u = (rel - a.t) / (b.t - a.t);                                         // b.t > rel >= a.t
+    if (a.smooth) u = u * u * (3 - 2 * u);
+    const auto mix = [u](double p, double q) { return p + (q - p) * u; };
+    Keyframe r;
+    r.t = rel; r.smooth = a.smooth;
+    r.tf = {mix(a.tf.x, b.tf.x), mix(a.tf.y, b.tf.y), mix(a.tf.scale, b.tf.scale), mix(a.tf.rotation, b.tf.rotation),
+            mix(a.tf.opacity, b.tf.opacity), mix(a.tf.cropL, b.tf.cropL), mix(a.tf.cropT, b.tf.cropT),
+            mix(a.tf.cropR, b.tf.cropR), mix(a.tf.cropB, b.tf.cropB)};
+    r.volume = mix(a.volume, b.volume);
+    return r;
+}
+
+Transform Clip::tfAt(double timelineT) const { return keys.empty() ? tf : sample(keys, timelineT - start).tf; }
+double Clip::volumeAt(double timelineT) const { return keys.empty() ? volume : sample(keys, timelineT - start).volume; }
+
 bool Timeline::split(int index, double t) {
     if (index < 0 || index >= int(clips.size())) return false;
     Clip& a = clips[index];
     if (t <= a.start + 0.1 || t >= a.end() - 0.1) return false;   // no pieces shorter than 0.1 s
     Clip b = a;
+    if (!a.keys.empty()) {   // both halves get a keyframe at the cut; keys are relative to each clip's start
+        const double cut = t - a.start;
+        Keyframe at = sample(a.keys, cut);
+        a.keys.erase(std::remove_if(a.keys.begin(), a.keys.end(), [cut](const Keyframe& k) { return k.t >= cut - 1e-9; }), a.keys.end());
+        a.keys.push_back(at);
+        b.keys.erase(std::remove_if(b.keys.begin(), b.keys.end(), [cut](const Keyframe& k) { return k.t <= cut + 1e-9; }), b.keys.end());
+        for (Keyframe& k : b.keys) k.t -= cut;
+        at.t = 0;
+        b.keys.insert(b.keys.begin(), at);
+    }
     if (a.still) {                       // same frame, the length is divided
         a.out = a.in + (t - a.start);
         b.out = b.in + (b.end() - t);

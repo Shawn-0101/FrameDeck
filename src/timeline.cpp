@@ -155,6 +155,20 @@ int TimelineView::markerAt(double x) const {
     return -1;
 }
 
+QPoint TimelineView::keyPos(double start, const Keyframe& k, int track) const {
+    return QPoint(int(tToX(start + k.t)), rowY(track) + H / 2);
+}
+
+double TimelineView::keyTimeAt(QPoint pos) const {
+    if (sel < 0 || sel >= int(tl->clips.size())) return -1;
+    const Clip& c = tl->clips[sel];
+    for (const Keyframe& k : c.keys) {
+        const QPoint d = pos - keyPos(shownStart(sel), k, c.track);
+        if (k.t <= c.length() && std::abs(d.x()) <= 6 && std::abs(d.y()) <= 7) return c.start + k.t;
+    }
+    return -1;
+}
+
 double TimelineView::snap(double t) const {
     if (!snapOn) return t;
     double best = t, bestPx = 8;                 // snap distance in pixels
@@ -463,6 +477,15 @@ void TimelineView::paintEvent(QPaintEvent*) {
                 p.drawLine(QPointF(hr.center().x(), hr.top() + 8), QPointF(hr.center().x(), hr.bottom() - 8));
             }
         }
+        if (int(i) == sel) {                          // keyframe diamonds
+            p.setPen(theme::bg0);
+            p.setBrush(theme::accent);
+            for (const Keyframe& k : c.keys) {
+                if (k.t > c.length()) continue;
+                const QPoint m = keyPos(sx, k, c.track);
+                p.drawPolygon(QPolygon({m + QPoint(0, -6), m + QPoint(6, 0), m + QPoint(0, 6), m + QPoint(-6, 0)}));
+            }
+        }
         if (locked && r.width() > 24) {
             p.setPen(Qt::NoPen);
             p.setBrush(theme::withAlpha(theme::bg0, 190));
@@ -582,6 +605,7 @@ void TimelineView::mousePressEvent(QMouseEvent* e) {
         drag = Scrub; scrubTo(pos.x(), false); return;
     }
 
+    if (const double kt = keyTimeAt(pos.toPoint()); kt >= 0) { ph = kt; update(); emit seekRequested(ph, true); return; }
     int tr = trackAtY(int(pos.y()));
     const int hit = tr >= 0 && !tl->tracks[tr].locked ? clipAtPos(tr, pos.x()) : -1;
     const bool ctrl = e->modifiers() & Qt::ControlModifier;

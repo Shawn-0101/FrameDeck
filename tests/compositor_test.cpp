@@ -113,6 +113,32 @@ int main(int argc, char** argv) {
     im = draw(tl, 3.75);
     CHECK(near(im.pixel(80, 45), 64, 64, 255));
 
+    // keyframes: half-size blue clip moves from the centre (x 0) to x 0.5 between t = 0 and 1, smooth
+    {
+        tl.clips = {vid("blue", 2, 0, 0)};
+        tl.clips[0].tf.scale = 0.5;
+        Keyframe k0, k1;
+        k0.tf.scale = k1.tf.scale = 0.5;
+        k1.t = 1; k1.tf.x = 0.5;
+        tl.clips[0].keys = {k0, k1};
+        const QRgb bg = qRgb(10, 20, 30);
+        im = draw(tl, 0);                                       // covers x 40..120
+        CHECK(near(im.pixel(80, 45), 0, 0, 255) && im.pixel(130, 45) == bg && im.pixel(30, 45) == bg);
+        im = draw(tl, 0.5);                                     // smoothstep(0.5) = 0.5: x 0.25, covers 80..160
+        CHECK(near(im.pixel(90, 45), 0, 0, 255) && near(im.pixel(120, 45), 0, 0, 255) && im.pixel(70, 45) == bg && near(im.pixel(150, 45), 0, 0, 255));
+        CHECK(im.pixel(78, 45) == bg && near(im.pixel(82, 45), 0, 0, 255));   // left edge at 80 (centre 120 - 40)
+        im = draw(tl, 1.0);                                     // x 0.5: covers 120..200, the canvas ends at 160
+        CHECK(near(im.pixel(130, 45), 0, 0, 255) && im.pixel(90, 45) == bg && im.pixel(60, 45) == bg);
+        im = draw(tl, 1.5);                                     // holds the last key
+        CHECK(near(im.pixel(130, 45), 0, 0, 255) && im.pixel(90, 45) == bg);
+        tl.clips[0].tf.x = -0.4;                                // the keys win over the plain transform
+        CHECK(near(draw(tl, 0).pixel(80, 45), 0, 0, 255));
+        tl.clips[0].keys[0].smooth = false;                     // linear: x 0.125 at t 0.25 (smooth gives 0.078)
+        im = draw(tl, 0.25);
+        CHECK(im.pixel(56, 45) == bg && near(im.pixel(64, 45), 0, 0, 255));   // covers 60..140
+        CHECK(near(im.pixel(136, 45), 0, 0, 255) && im.pixel(144, 45) == bg);
+    }
+
     // effects (libavfilter)
     {
         const auto fxClip = [&](const QString& p) { tl.clips = {vid(p, 2, 0, 0)}; return &tl.clips[0].fx; };

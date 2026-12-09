@@ -40,11 +40,19 @@ bool same(const TextStyle& a, const TextStyle& b) {
     return true;
 }
 
+bool same(const Keyframe& a, const Keyframe& b) {
+    FIELD(t); FIELD(volume); FIELD(smooth);
+    return same(a.tf, b.tf);
+}
+
 bool same(const Clip& a, const Clip& b) {
     FIELD(kind); FIELD(path); FIELD(in); FIELD(out); FIELD(start); FIELD(track); FIELD(srcDur);
     FIELD(speed); FIELD(still); FIELD(volume); FIELD(muted); FIELD(fadeIn); FIELD(fadeOut);
     if (!same(a.tf, b.tf) || !same(a.color, b.color) || !same(a.fx, b.fx)) return false;
     FIELD(transition); FIELD(transitionDur); FIELD(text);
+    if (a.keys.size() != b.keys.size()) return differs("keys.size");
+    for (std::size_t i = 0; i < a.keys.size(); ++i)
+        if (!same(a.keys[i], b.keys[i])) { std::printf("  at key %zu\n", i); return false; }
     return same(a.style, b.style);
 }
 
@@ -93,6 +101,13 @@ Timeline sample() {
     a.style.font = "Arial"; a.style.size = 0.1; a.style.color = QColor(255, 200, 0, 128);
     a.style.bold = false; a.style.outline = QColor(10, 20, 30, 40); a.style.outlineWidth = 0.01;
     a.style.box = QColor(1, 2, 3, 4);
+
+    // Two keyframes: every transform field, volume and both smooth flags.
+    Keyframe k0, k1;
+    k0.t = 0.5; k0.tf.x = -0.3; k0.tf.y = 0.25; k0.tf.scale = 0.75; k0.tf.rotation = -12.5; k0.tf.opacity = 0.2;
+    k0.tf.cropL = 0.01; k0.tf.cropT = 0.02; k0.tf.cropR = 0.03; k0.tf.cropB = 0.04; k0.volume = 0.1; k0.smooth = false;
+    k1.t = 3.25; k1.tf.x = 0.4; k1.tf.scale = 2; k1.tf.rotation = 170; k1.volume = 1.9; k1.smooth = true;
+    a.keys = {k0, k1};
 
     // Image freeze frame on track 1 with a fade-to-black transition.
     Clip b = Clip::media(ClipKind::Image, QString::fromUtf8(u8"D:/media/cover \u00E9.png"), 0, 10, 1);
@@ -160,6 +175,7 @@ int main() {
     Timeline loaded;
     CHECK_ERR(loadProject(path, loaded, &err));
     CHECK(same(loaded, full));
+    CHECK(loaded.clips[0].keys.size() == 2 && loaded.clips[0].keys[1].tf.rotation == 170);
     std::puts("  full save/load identical");
 
     // Only the version: every field keeps its model.h default.
@@ -177,6 +193,7 @@ int main() {
     CHECK(c.kind == ClipKind::Text && c.text == QLatin1String("hi"));
     CHECK(c.tf.x == 0.5 && c.tf.scale == 1 && c.speed == 1);
     CHECK(c.transition == Transition::None && c.style.font == QLatin1String("Segoe UI"));
+    CHECK(c.keys.empty());                                              // old file: no "keys"
     CHECK(c.fx.isIdentity() && c.fx.keyColor == QColor(0, 255, 0) && c.fx.lutStrength == 1);   // old file: no "fx"
     std::puts("  missing fields keep defaults");
 
@@ -193,6 +210,8 @@ int main() {
     CHECK(rejected("out before in", "{\"version\":1,\"clips\":[{\"in\":5,\"out\":2}]}"));
     CHECK(rejected("wrong version", "{\"version\":2}"));
     CHECK(rejected("missing version", "{}"));
+    CHECK(rejected("keys not an array", "{\"version\":1,\"clips\":[{\"keys\":3}]}"));
+    CHECK(rejected("key with a bad number", "{\"version\":1,\"clips\":[{\"keys\":[{\"t\":\"x\"}]}]}"));
 
     // Not JSON, and a missing file.
     const QString bad = dir.filePath("bad.fdproj");

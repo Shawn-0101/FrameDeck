@@ -355,6 +355,27 @@ int main(int argc, char** argv) {
         CHECK(!f.v.grab().isNull());
     }
 
+    {   // keyframe diamonds on the selected clip: painted, a click moves the playhead there
+        F f;
+        int a = f.add(ClipKind::Video, 2, 6, 0);
+        Keyframe k0, k1;
+        k0.t = 1; k1.t = 4;
+        f.tl.clips[a].keys = {k0, k1};
+        f.v.setSelected(a);
+        CHECK(!f.v.grab().isNull());
+        QSignalSpy seek(&f.v, &TimelineView::seekRequested);
+        f.click(f.at(6, 0));                             // second key: 2 + 4
+        CHECK(seek.count() == 1 && seek[0][0].toDouble() == 6 && seek[0][1].toBool() && std::abs(f.v.playhead() - 6) < 1e-9);
+        CHECK(f.v.selection() == std::vector<int>{a} && f.n == 0);   // the click did not start a drag or a deselect
+        f.click(f.at(3, 0));
+        CHECK(seek.count() == 2 && std::abs(f.v.playhead() - 3) < 1e-9);
+        f.click(f.at(4.5, 0));                           // between the diamonds: plain clip click, no seek
+        CHECK(seek.count() == 2);
+        f.v.setSelected(-1);                             // diamonds are only for the selected clip
+        f.click(f.at(6, 0));
+        CHECK(seek.count() == 2 && f.v.selection() == std::vector<int>{a});
+    }
+
     std::puts("timeline_test OK");
     return 0;
 }

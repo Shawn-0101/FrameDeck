@@ -202,7 +202,7 @@ void placeClip(Canvas& c, const Transform& tf, double opacity, QPointF shift) {
     c.p.setOpacity(std::clamp(tf.opacity * opacity, 0.0, 1.0));
 }
 
-void drawText(Canvas& c, const Clip& clip, double opacity, QPointF shift) {
+void drawText(Canvas& c, const Clip& clip, double t, double opacity, QPointF shift) {
     const double H = c.size.height();
     QFont f(clip.style.font);
     f.setPixelSize(std::max(1, int(clip.style.size * H + 0.5)));
@@ -217,7 +217,7 @@ void drawText(Canvas& c, const Clip& clip, double opacity, QPointF shift) {
     for (const QString& l : lines) { path.addText(-fm.horizontalAdvance(l) / 2, y + fm.ascent(), f, l); y += fm.lineSpacing(); }
 
     c.p.save();
-    placeClip(c, clip.tf, opacity, shift);
+    placeClip(c, clip.tfAt(t), opacity, shift);
     if (clip.style.box.alpha() > 0) {
         const double pad = 0.3 * f.pixelSize();
         c.p.fillRect(QRectF(-w / 2 - pad, -h / 2 - pad, w + 2 * pad, h + 2 * pad), clip.style.box);
@@ -230,8 +230,8 @@ void drawText(Canvas& c, const Clip& clip, double opacity, QPointF shift) {
 
 // Draws one clip at timeline time t. A clip that is outside its range shows its edge frame.
 void drawLayer(Canvas& c, const Clip& clip, double t, double opacity = 1, QPointF shift = {}) {
-    if (clip.kind == ClipKind::Text) return drawText(c, clip, opacity, shift);
-    const Transform& tf = clip.tf;
+    if (clip.kind == ClipKind::Text) return drawText(c, clip, t, opacity, shift);
+    const Transform tf = clip.tfAt(t);
     const double keepW = std::max(0.05, 1 - tf.cropL - tf.cropR), keepH = std::max(0.05, 1 - tf.cropT - tf.cropB);
     const double s = std::min(1.0, tf.scale);   // never decode bigger than the output needs
     const QSize box(std::max(2, int(c.size.width() * s / keepW)), std::max(2, int(c.size.height() * s / keepH)));

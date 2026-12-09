@@ -1,4 +1,5 @@
 #include "../src/model.h"
+#include <cmath>
 #include <cstdio>
 
 #define CHECK(x) do { if (!(x)) { std::printf("FAIL line %d: %s\n", __LINE__, #x); return 1; } } while (0)
@@ -124,6 +125,53 @@ int main() {
     m.clips[0].start = -1;                             // centre 0.5: now in front
     CHECK(m.packMain() && m.clips[0].start == 0 && m.clips[1].start == 3);
     CHECK(m.clips[2].track == 1 && m.clips[2].start == 5);   // overlay clip unchanged
+
+    // keyframes
+    {
+        const auto kf = [](double t, double x, double vol, bool smooth) {
+            Keyframe k; k.t = t; k.tf.x = x; k.tf.rotation = 90 * x; k.tf.scale = 1 + x; k.volume = vol; k.smooth = smooth; return k;
+        };
+        const auto eq = [](double a, double b) { return std::abs(a - b) < 1e-9; };
+        Clip c = Clip::media(ClipKind::Video, "k", 10, 5, 0);           // 5..15
+        c.tf.x = 0.7; c.volume = 0.4;
+        CHECK(c.tfAt(7).x == 0.7 && c.volumeAt(7) == 0.4);              // no keys: the plain values
+        c.keys = {kf(0, 0, 1, true), kf(2, 1, 0, false), kf(4, 0, 1, false)};
+        CHECK(c.tfAt(3).x == 0 && c.volumeAt(3) == 1);                  // before the clip: holds the first
+        CHECK(eq(c.tfAt(5.5).x, 0.15625));  // smooth: smoothstep(0.25)
+        CHECK(eq(c.tfAt(6).x, 0.5) && eq(c.tfAt(6).rotation, 45) && eq(c.tfAt(6).scale, 1.5) && eq(c.volumeAt(6), 0.5));
+        CHECK(eq(c.tfAt(7).x, 1) && eq(c.volumeAt(7), 0));          // on a key
+        CHECK(eq(c.tfAt(8).x, 0.5) && eq(c.tfAt(7.5).x, 0.75));     // linear segment (earlier key is not smooth)
+        CHECK(c.tfAt(100).x == 0 && c.volumeAt(100) == 1);              // after the last: holds
+        c.speed = 2;                                                    // keys are timeline seconds: speed does not move them
+        CHECK(eq(c.tfAt(6).x, 0.5));
+        c.speed = 1;
+
+        // split: both halves look the same as the whole (linear segments exactly, smooth at the keys and the cut)
+        Timeline s;
+        Clip w = Clip::media(ClipKind::Video, "w", 10, 2, 0);          // 2..12
+        w.keys = {kf(0, 0, 1, false), kf(4, 1, 0, false), kf(8, 0.5, 0.5, true)};
+        s.clips = {w};
+        CHECK(s.split(0, 5));                                           // cut at 3 s into the clip, inside the first segment
+        const Clip &a = s.clips[0], &b = s.clips[1];
+        CHECK(a.keys.size() == 2 && eq(a.keys[1].t, 3) && eq(a.keys[1].tf.x, 0.75) && eq(a.keys[1].volume, 0.25));
+        CHECK(b.keys.size() == 3 && b.keys[0].t == 0 && eq(b.keys[0].tf.x, 0.75) && !b.keys[0].smooth);
+        CHECK(eq(b.keys[1].t, 1) && eq(b.keys[2].t, 5));
+        for (double t : {2.0, 3.5, 4.9}) CHECK(eq(a.tfAt(t).x, w.tfAt(t).x) && eq(a.volumeAt(t), w.volumeAt(t)));
+        for (double t : {5.0, 6.0, 6.5, 9.0, 11.0}) CHECK(eq(b.tfAt(t).x, w.tfAt(t).x) && eq(b.volumeAt(t), w.volumeAt(t)));
+        s.clips = {w};
+        CHECK(s.split(0, 6));                                           // cut exactly on the key at 4 s: no duplicate
+        CHECK(s.clips[0].keys.size() == 2 && eq(s.clips[0].keys[1].t, 4) && s.clips[1].keys.size() == 2 && s.clips[1].keys[0].t == 0);
+        CHECK(eq(s.clips[1].keys[0].tf.x, 1));
+        s.clips = {w};
+        CHECK(s.split(0, 11.5));                                        // cut after the last key: the second half holds its value
+        CHECK(s.clips[1].keys.size() == 1 && eq(s.clips[1].keys[0].tf.x, 0.5) && eq(s.clips[1].tfAt(12).x, 0.5));
+        s.clips = {w};
+        s.clips[0].speed = 2;                                           // 5 s long: cut at 3 s of timeline, 6 s of source
+        CHECK(s.split(0, 5) && eq(s.clips[0].keys.back().t, 3) && eq(s.clips[1].tfAt(5).x, w.tfAt(5).x));
+        Clip n = Clip::media(ClipKind::Video, "n", 10, 0, 0);           // no keys stay no keys
+        s.clips = {n};
+        CHECK(s.split(0, 4) && s.clips[0].keys.empty() && s.clips[1].keys.empty());
+    }
 
     std::puts("model_test OK");
     return 0;

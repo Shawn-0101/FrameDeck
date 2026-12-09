@@ -14,17 +14,26 @@ class Inspector : public QWidget {
 public:
     explicit Inspector(Timeline* tl, QWidget* parent = nullptr);
     void showClip(int index);                      // -1 = project settings; also refreshes after undo/redo
+    void setPlayhead(double t);                    // timeline seconds; moves the keyframe buttons and shows animated values, no undo step
     std::function<void(Timeline before)> commit;   // once per finished edit gesture, with the state before it
 
 signals:
     void changed();                                // model changed (also live while dragging)
+    void seekRequested(double t);                  // previous / next keyframe arrows: move the playhead here (timeline seconds)
 
 private:
-    using Ref = std::function<double&()>;
+    // ref(false) reads, ref(true) is the value to write (with keys: the keyframe at the playhead, created if missing).
+    using Ref = std::function<double&(bool write)>;
     Clip& clip();
     void edit(const std::function<void()>& f);     // one undoable edit
     bool setSpeed(double v);                       // false = refused, would overlap the next clip
-    QGridLayout* section(QVBoxLayout* v, const QString& title, std::function<void()> reset);
+    int keyIndex();                                // keyframe within half a frame of the playhead, -1 = none
+    Keyframe& ensureKey();
+    Transform& tfTarget(bool write);
+    double& volTarget(bool write);
+    void toggleKey();
+    void syncKeys();
+    QGridLayout* section(QVBoxLayout* v, const QString& title, std::function<void()> reset, bool animated = false);
     void slider(QGridLayout* g, const QString& label, const QString& name, Ref ref,
                 double lo, double hi, double step, double k, const QString& unit);
     void colorButton(QGridLayout* g, const QString& label, const QString& name,
@@ -34,4 +43,8 @@ private:
     int idx = -1;
     QScrollArea* scroll;
     std::optional<Timeline> pending;               // state before a slider drag / text typing in progress
+    double ph = 0;                                 // playhead, timeline seconds
+    Transform scratchTf;                           // what tfTarget(false) returns for a keyframed clip
+    double scratchVol = 1;
+    std::vector<std::function<void()>> keySync, valueSync;   // refresh the keyframe buttons / the animated editors
 };

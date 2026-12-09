@@ -188,6 +188,79 @@ int main(int argc, char** argv) {
     CHECK(!in.findChild<QDoubleSpinBox*>("blurSpin"));   // audio: no effects
     in.showClip(0);
 
+    // keyframes: a video clip 20..30 (the playhead is in timeline seconds)
+    tl.clips.push_back(Clip::media(ClipKind::Video, "k.mp4", 10, 20, 0));
+    const int K = int(tl.clips.size()) - 1;
+    Clip& kc = tl.clips[K];
+    double sought = -1;
+    QObject::connect(&in, &Inspector::seekRequested, [&](double t) { sought = t; });
+    in.showClip(K);
+    in.setPlayhead(5);                                   // outside the clip: no keyframe here
+    FIND(dia, QPushButton, "keyDiamondTransform");
+    FIND(diaA, QPushButton, "keyDiamondAudio");
+    FIND(prevT, QPushButton, "prevKeyTransform");
+    FIND(nextT, QPushButton, "nextKeyTransform");
+    CHECK(!dia->isEnabled() && !diaA->isEnabled());
+    in.setPlayhead(22);
+    CHECK(dia->isEnabled() && !dia->property("filled").toBool() && !prevT->isEnabled() && !nextT->isEnabled());
+    const int k0 = commits;
+    dia->click();                                        // add
+    CHECK(kc.keys.size() == 1 && std::abs(kc.keys[0].t - 2) < 1e-9 && commits == k0 + 1);
+    CHECK(dia->property("filled").toBool() && diaA->property("filled").toBool());
+    CHECK(last.clips[K].keys.empty());                // the undo state is the one without keys
+    FIND(kx, QDoubleSpinBox, "xSpin");
+    kx->setValue(10);                                    // with keys: edits the key, not the plain transform
+    NEAR(kc.keys[0].tf.x, 0.1);
+    NEAR(kc.tf.x, 0);
+    CHECK(commits == k0 + 2);
+    in.setPlayhead(25);                                  // another time: the next edit creates a key there
+    CHECK(!dia->property("filled").toBool() && prevT->isEnabled() && !nextT->isEnabled());
+    NEAR(kx->value(), 10);                               // shows the held value
+    kx->setValue(30);
+    CHECK(kc.keys.size() == 2 && std::abs(kc.keys[1].t - 5) < 1e-9 && commits == k0 + 3);
+    NEAR(kc.keys[1].tf.x, 0.3);
+    NEAR(kc.keys[0].tf.x, 0.1);
+    CHECK(dia->property("filled").toBool());
+    in.setPlayhead(23.5);                                // halfway (smooth): the editors show the animated value
+    NEAR(kx->value(), 20);
+    FIND(kop, QSlider, "opacitySlider");
+    emit kop->sliderPressed();                           // a drag creates one key and one undo step
+    kop->setValue(50);
+    kop->setValue(40);
+    CHECK(commits == k0 + 3);
+    emit kop->sliderReleased();
+    CHECK(commits == k0 + 4 && kc.keys.size() == 3 && std::abs(kc.keys[1].t - 3.5) < 1e-9);
+    NEAR(kc.keys[1].tf.opacity, 0.4);
+    NEAR(kc.keys[1].tf.x, 0.2);                          // the new key started from the shown value
+    FIND(kvol, QDoubleSpinBox, "volumeSpin");
+    kvol->setValue(50);                                  // Audio section edits the same key
+    NEAR(kc.keys[1].volume, 0.5);
+    NEAR(kc.volume, 1);
+    CHECK(commits == k0 + 5);
+    dia->click();                                        // remove
+    CHECK(kc.keys.size() == 2 && !dia->property("filled").toBool() && commits == k0 + 6);
+    in.setPlayhead(25);
+    prevT->click();
+    NEAR(sought, 22);
+    in.setPlayhead(22);
+    nextT->click();
+    NEAR(sought, 25);
+    diaA->click();                                       // the Audio diamond works the same way
+    CHECK(kc.keys.size() == 1 && commits == k0 + 7);
+    in.setPlayhead(25);
+    dia->click();                                        // last key: its value becomes the plain transform
+    CHECK(kc.keys.empty() && commits == k0 + 8);
+    NEAR(kc.tf.x, 0.3);
+    kx->setValue(40);                                    // no keys: edits tf as before
+    NEAR(kc.tf.x, 0.4);
+    CHECK(kc.keys.empty() && commits == k0 + 9);
+    const int k1 = commits;
+    in.setPlayhead(1); in.setPlayhead(26);               // moving the playhead never commits
+    CHECK(commits == k1);
+    in.showClip(3);                                      // audio clip: only the Audio section has a diamond
+    CHECK(!in.findChild<QPushButton*>("keyDiamondTransform") && in.findChild<QPushButton*>("keyDiamondAudio"));
+    in.showClip(0);
+
     if (fails) return 1;
     std::puts("inspector_test OK");
     return 0;

@@ -121,6 +121,24 @@ int main(int argc, char** argv) {
     mixAt(tlWith({fo}), 1.0);                                  // last second fades to 0
     CHECK(peak(o, N - 10, N) < 0.01);
 
+    {   // volume keys 1 -> 0 over the 2 s clip: the mix gets quieter, and each window ramps smoothly
+        Clip kv = w;
+        Keyframe a, b;
+        a.volume = 1; a.smooth = false;
+        b.t = 2; b.volume = 0;
+        kv.keys = {a, b};
+        mixAt(tlWith({kv}), 0, 24000);                         // 0..0.5 s: gain 1 -> 0.75
+        const double early = rms(o, 0, 24000);
+        CHECK(early > 0.8 * A && early < A);
+        mixAt(tlWith({kv}), 1.5, 24000);                       // 1.5..2 s: gain 0.25 -> 0
+        const double late = rms(o, 0, 24000);
+        CHECK(late < 0.2 * A && late > 0);
+        mixAt(tlWith({kv}), 0, N);                             // one window: the ramp inside it is linear
+        NEAR(rms(o, 0, 4800), A * 0.975, 0.06 * A);            // first 0.1 s: gain about 0.975 (volume 1 -> 0.5)
+        CHECK(rms(o, 0, 4800) > rms(o, 24000, 28800) && rms(o, 24000, 28800) > rms(o, 43200, 48000));
+        NEAR(rms(o, 43200, 48000), A * 0.525, 0.05 * A);       // last 0.1 s: gain about 0.525
+    }
+
     Clip w2 = w; w2.track = 4;
     mixAt(tlWith({w, w2}), 0);
     NEAR(rms(o, 0, N), 2 * A, 0.04);                          // sum (peak 1.0, no clipping)

@@ -5,6 +5,7 @@
 #include <QJsonDocument>
 #include <QJsonParseError>
 #include <QSaveFile>
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <utility>
@@ -34,6 +35,20 @@ bool parseEnum(const QString& s, const std::pair<const char*, E> (&table)[N], E&
 
 QString argb(const QColor& c) { return c.name(QColor::HexArgb); }
 
+QJsonObject tfJson(const Transform& t) {
+    QJsonObject tf;
+    tf["x"] = t.x;
+    tf["y"] = t.y;
+    tf["scale"] = t.scale;
+    tf["rotation"] = t.rotation;
+    tf["opacity"] = t.opacity;
+    tf["cropL"] = t.cropL;
+    tf["cropT"] = t.cropT;
+    tf["cropR"] = t.cropR;
+    tf["cropB"] = t.cropB;
+    return tf;
+}
+
 QJsonObject clipJson(const Clip& c) {
     QJsonObject j;
     j["kind"] = enumName(c.kind, kClipKinds);
@@ -50,17 +65,17 @@ QJsonObject clipJson(const Clip& c) {
     j["fadeIn"] = c.fadeIn;
     j["fadeOut"] = c.fadeOut;
 
-    QJsonObject tf;
-    tf["x"] = c.tf.x;
-    tf["y"] = c.tf.y;
-    tf["scale"] = c.tf.scale;
-    tf["rotation"] = c.tf.rotation;
-    tf["opacity"] = c.tf.opacity;
-    tf["cropL"] = c.tf.cropL;
-    tf["cropT"] = c.tf.cropT;
-    tf["cropR"] = c.tf.cropR;
-    tf["cropB"] = c.tf.cropB;
-    j["tf"] = tf;
+    j["tf"] = tfJson(c.tf);
+    QJsonArray keys;
+    for (const Keyframe& k : c.keys) {
+        QJsonObject kj;
+        kj["t"] = k.t;
+        kj["tf"] = tfJson(k.tf);
+        kj["volume"] = k.volume;
+        kj["smooth"] = k.smooth;
+        keys.append(kj);
+    }
+    j["keys"] = keys;
 
     QJsonObject color;
     color["brightness"] = c.color.brightness;
@@ -164,6 +179,33 @@ bool parseTrack(const QJsonObject& o, Track& t, QString& err) {
         && readBool(o, "hidden", t.hidden, err) && readBool(o, "locked", t.locked, err);
 }
 
+bool readTf(const QJsonObject& o, Transform& t, QString& err) {
+    return readNum(o, "x", t.x, err) && readNum(o, "y", t.y, err)
+        && readNum(o, "scale", t.scale, err) && readNum(o, "rotation", t.rotation, err)
+        && readNum(o, "opacity", t.opacity, err)
+        && readNum(o, "cropL", t.cropL, err) && readNum(o, "cropT", t.cropT, err)
+        && readNum(o, "cropR", t.cropR, err) && readNum(o, "cropB", t.cropB, err);
+}
+
+bool readKeys(const QJsonObject& o, std::vector<Keyframe>& keys, QString& err) {
+    const QJsonValue v = o.value("keys");
+    if (v.isUndefined()) return true;
+    if (!v.isArray()) { err = "'keys' must be an array"; return false; }
+    const QJsonArray arr = v.toArray();
+    for (const QJsonValue& item : arr) {
+        if (!item.isObject()) { err = "each key must be an object"; return false; }
+        Keyframe k;
+        QJsonObject tf;
+        const QJsonObject ko = item.toObject();
+        if (!readNum(ko, "t", k.t, err) || !readObj(ko, "tf", tf, err) || !readTf(tf, k.tf, err)
+            || !readNum(ko, "volume", k.volume, err) || !readBool(ko, "smooth", k.smooth, err))
+            return false;
+        keys.push_back(k);
+    }
+    std::stable_sort(keys.begin(), keys.end(), [](const Keyframe& a, const Keyframe& b) { return a.t < b.t; });   // tfAt needs them sorted
+    return true;
+}
+
 bool parseClip(const QJsonObject& o, Clip& c, QString& err) {
     QJsonObject tf, color, fx, style;
     return readEnum(o, "kind", c.kind, kClipKinds, err)
@@ -175,11 +217,8 @@ bool parseClip(const QJsonObject& o, Clip& c, QString& err) {
         && readNum(o, "volume", c.volume, err) && readBool(o, "muted", c.muted, err)
         && readNum(o, "fadeIn", c.fadeIn, err) && readNum(o, "fadeOut", c.fadeOut, err)
         && readObj(o, "tf", tf, err)
-        && readNum(tf, "x", c.tf.x, err) && readNum(tf, "y", c.tf.y, err)
-        && readNum(tf, "scale", c.tf.scale, err) && readNum(tf, "rotation", c.tf.rotation, err)
-        && readNum(tf, "opacity", c.tf.opacity, err)
-        && readNum(tf, "cropL", c.tf.cropL, err) && readNum(tf, "cropT", c.tf.cropT, err)
-        && readNum(tf, "cropR", c.tf.cropR, err) && readNum(tf, "cropB", c.tf.cropB, err)
+        && readTf(tf, c.tf, err)
+        && readKeys(o, c.keys, err)
         && readObj(o, "color", color, err)
         && readNum(color, "brightness", c.color.brightness, err)
         && readNum(color, "contrast", c.color.contrast, err)

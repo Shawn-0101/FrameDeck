@@ -198,9 +198,11 @@ void AudioMixer::mix(double t, float* out, int frames) {
         d->src.resize(size_t(m) * 2);
         e.r->read(ts, d->src.data(), m);
 
+        // keyframed volume: values at both ends of this clip's part of the window, linear in between
+        const double v0 = c.volumeAt(t + double(i0) / kAudioRate), v1 = c.volumeAt(t + double(i1) / kAudioRate);
         for (int i = 0; i < n; ++i) {
             double tt = t + double(i0 + i) / kAudioRate;
-            double g = c.volume;
+            double g = v0 + (v1 - v0) * i / n;
             if (c.fadeIn > 0) g *= std::clamp((tt - c.start) / c.fadeIn, 0.0, 1.0);
             if (c.fadeOut > 0) g *= std::clamp((c.end() - tt) / c.fadeOut, 0.0, 1.0);
             float* o = out + size_t(i0 + i) * 2;
