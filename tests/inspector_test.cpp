@@ -335,6 +335,27 @@ int main(int argc, char** argv) {
     in.showClip(-1);
     CHECK(!in.findChild<QComboBox*>("animIn"));
 
+    // reduce noise (Audio) and Reverse (Speed): one undo step per gesture, none for images / text
+    {
+        in.showClip(0);
+        const int n0 = commits;
+        FIND(dn, QSlider, "denoiseSlider");
+        emit dn->sliderPressed(); dn->setValue(30); dn->setValue(70); emit dn->sliderReleased();
+        NEAR(tl.clips[0].denoise, 0.7);
+        CHECK(commits == n0 + 1 && last.clips[0].denoise == 0);
+        FIND(rv, QCheckBox, "reversed");
+        rv->setChecked(true);
+        CHECK(tl.clips[0].reversed && commits == n0 + 2 && !last.clips[0].reversed);
+        in.findChild<QPushButton*>("resetAudio")->click();
+        CHECK(tl.clips[0].denoise == 0 && tl.clips[0].reversed && commits == n0 + 3);   // Reverse belongs to Speed
+        in.showClip(3);                                    // audio clip has both
+        CHECK(in.findChild<QSlider*>("denoiseSlider") && in.findChild<QCheckBox*>("reversed"));
+        in.showClip(2);
+        CHECK(!in.findChild<QCheckBox*>("reversed") && !in.findChild<QSlider*>("denoiseSlider"));
+        in.showClip(4);
+        CHECK(!in.findChild<QCheckBox*>("reversed") && !in.findChild<QSlider*>("denoiseSlider"));
+    }
+
     if (fails) return 1;
     std::puts("inspector_test OK");
     return 0;

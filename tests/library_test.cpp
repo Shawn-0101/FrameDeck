@@ -1,4 +1,5 @@
 #include "library.h"
+#include "audio.h"
 #include "media.h"
 #include <QCoreApplication>
 #include <QDir>
@@ -127,6 +128,106 @@ int main(int argc, char** argv) {
         const QFileInfoList bins2 = QDir(c3.path() + "/waves").entryInfoList({"*.bin"}, QDir::Files);
         CHECK(bins2.size() == 2);
         for (int i = 0; i < bins2.size() && i < stamps.size(); ++i) CHECK(bins2[i].lastModified() == stamps[i]);
+    }
+    // reversed clips: the copy plays the source range backwards (frames and audio), also when joined from segments
+    {
+        const QString d = dataDir() + "/tmp/";
+        auto make = [&](const QStringList& a) {
+            QProcess p;
+            p.start(ffmpegPath(), QStringList{"-y", "-v", "error"} + a);
+            return p.waitForFinished(60000) && p.exitCode() == 0;
+        };
+        // moving picture + audio ramp 0 -> 0.9 over the whole clip, MJPEG + PCM so frames are exact
+        auto clipFile = [&](const QString& name, int secs) {
+            const QString f = d + name;
+            return make({"-f", "lavfi", "-i", QString("testsrc2=size=160x120:rate=30:duration=%1").arg(secs),
+                         "-f", "lavfi", "-i", QString("aevalsrc=0.9*t/%1:s=48000:d=%1").arg(secs),
+                         "-c:v", "mjpeg", "-q:v", "2", "-c:a", "pcm_s16le", f}) ? f : QString();
+        };
+        auto diff = [](const QImage& a, const QImage& b) {     // mean absolute difference per channel, 0..255
+            if (a.isNull() || a.size() != b.size()) return 255.0;
+            const QImage x = a.convertToFormat(QImage::Format_RGB32), y = b.convertToFormat(QImage::Format_RGB32);
+            double s = 0;
+            for (int r = 0; r < x.height(); ++r)
+                for (int c = 0; c < x.width(); ++c) {
+                    const QRgb p = x.pixel(c, r), q = y.pixel(c, r);
+                    s += std::abs(qRed(p) - qRed(q)) + std::abs(qGreen(p) - qGreen(q)) + std::abs(qBlue(p) - qBlue(q));
+                }
+            return s / (3.0 * x.width() * x.height());
+        };
+        const int sizes[] = {3, 12};                           // 12 s: two segments joined
+        for (int secs : sizes) {
+            const QString src = clipFile(QString("rev_src%1.mkv").arg(secs), secs);
+            CHECK(!src.isEmpty());
+            QTemporaryDir c4(dataDir() + "/tmp/libtest-XXXXXX");
+            MediaLibrary lib(c4.path());
+            Clip c = Clip::media(ClipKind::Video, src, secs, 0, 0);
+            c.reversed = true;
+            QEventLoop loop;
+            int ready = 0;
+            double lastP = 0;
+            QObject::connect(&lib, &MediaLibrary::reverseProgress, [&] {
+                const auto st = lib.reverseStatus();
+                CHECK(st.total == 1 && st.progress >= lastP && st.progress <= 1);
+                lastP = st.progress;
+            });
+            QObject::connect(&lib, &MediaLibrary::reverseReady, [&] { ++ready; loop.quit(); });
+            QTimer::singleShot(60000, &loop, &QEventLoop::quit);
+            CHECK(lib.reverseState(c) == ReverseState::None);
+            lib.reverse(c);
+            lib.reverse(c);                                     // the same range again starts no second job
+            CHECK(lib.reverseState(c) == ReverseState::Pending && lib.reverseStatus().total == 1);
+            QElapsedTimer clock;
+            clock.start();
+            loop.exec();
+            std::printf("  reversed %d s clip in %.1f s\n", secs, clock.elapsed() / 1000.0);
+            CHECK(ready == 1 && lib.reverseState(c) == ReverseState::Ready && lib.reverseStatus().done == 1);
+            const QString rf = lib.reversedFile(c);
+            CHECK(QFile::exists(rf) && rf.startsWith(c4.path() + "/reversed/"));
+            CHECK(QDir(c4.path() + "/reversed").entryList({"*.part.*"}, QDir::Files).isEmpty());
+
+            VideoReader fwd(src), rev(rf);
+            CHECK(rev.ok() && std::abs(rev.duration() - secs) < 0.2);
+            const double last = secs - 1.0 / 30;                // time of the last source frame
+            const QSize box(160, 120);
+            CHECK(diff(rev.frameAt(0, box, true), fwd.frameAt(last, box, true)) < 6);
+            for (double t : {1.0, 2.0, 2.5, secs - 1.0}) {      // 2.0 / 2.5 s: right behind the segment join of the 12 s clip
+                const QImage want = fwd.frameAt(last - t, box, true), got = rev.frameAt(t, box, true);
+                CHECK(diff(got, want) < 6);
+                CHECK(diff(got, fwd.frameAt(last - t - 0.4, box, true)) > 6);   // and not some other frame
+            }
+            AudioReader ra(rf);
+            CHECK(ra.ok());
+            std::vector<float> a(4800 * 2);
+            auto level = [&](double t) { ra.read(t, a.data(), 4800); return double(a[4800]); };   // sample at the middle of 0.1 s
+            for (double t : {0.0, 1.0, secs / 2.0, secs - 0.5}) {
+                const double expect = 0.9 * (1 - (t + 0.05) / secs);                              // the ramp, backwards
+                CHECK(std::abs(level(t) - expect) < 0.04);
+            }
+            // a second library finds the file: no job, Ready at once
+            MediaLibrary again(c4.path());
+            again.reverse(c);
+            CHECK(again.reverseState(c) == ReverseState::Ready);
+            // other range = other file
+            Clip trimmed = c;
+            trimmed.out = secs - 1;
+            CHECK(reversedPath(trimmed, c4.path()) != rf && !QFile::exists(reversedPath(trimmed, c4.path())));
+            // the model: playing a reversed clip reads its copy from the start
+            CHECK(std::abs(c.srcAt(0.5) - 0.5) < 1e-9 && std::abs(c.origAt(0.5) - (secs - 0.5)) < 1e-9);
+        }
+        // a file that cannot be read fails cleanly
+        {
+            MediaLibrary lib(dataDir() + "/tmp/libtest-none");
+            Clip c = Clip::media(ClipKind::Video, d + "does_not_exist.mkv", 2, 0, 0);
+            c.reversed = true;
+            QEventLoop loop;
+            QObject::connect(&lib, &MediaLibrary::reverseProgress, [&] { if (lib.reverseState(c) == ReverseState::Failed) loop.quit(); });
+            QTimer::singleShot(20000, &loop, &QEventLoop::quit);
+            lib.reverse(c);
+            loop.exec();
+            CHECK(lib.reverseState(c) == ReverseState::Failed);
+        }
+        QDir(dataDir() + "/tmp/libtest-none").removeRecursively();
     }
     if (failures) return 1;
     std::puts("library_test OK");

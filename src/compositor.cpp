@@ -36,6 +36,7 @@ void ReaderPool::setFast(bool on) { d->fast = on; }
 
 QImage ReaderPool::frame(const QString& path, double srcT, QSize box, bool exact) {
     const QString file = d->map.value(path, path);
+    if (file == path && path.contains('|')) return {};   // a reversed-copy key (Clip::reverseKey) that is not in the map yet; '|' is not valid in a Windows path
     static const QStringList kImages{"png", "jpg", "jpeg", "bmp", "webp", "gif"};
     if (kImages.contains(QFileInfo(file).suffix().toLower())) {
         if (d->imgPath != file) { d->img = QImage(file); d->imgPath = file; }
@@ -369,7 +370,11 @@ void drawLayer(Canvas& c, const Clip& clip, double t, double opacity = 1, QPoint
     const double keepW = std::max(0.05, 1 - tf.cropL - tf.cropR), keepH = std::max(0.05, 1 - tf.cropT - tf.cropB);
     const double s = std::min(1.0, tf.scale);   // never decode bigger than the output needs
     const QSize box(std::max(2, int(c.size.width() * s / keepW)), std::max(2, int(c.size.height() * s / keepH)));
-    QImage img = c.src.frame(clip.path, std::clamp(clip.srcAt(t), clip.in, std::max(clip.in, clip.out)), box, c.exact);
+    const bool rev = clip.reversed && !clip.still;
+    QImage img;
+    if (rev) img = c.src.frame(clip.reverseKey(), std::clamp(clip.srcAt(t), 0.0, clip.out - clip.in), box, c.exact);
+    if (img.isNull())   // not reversed, or its copy is not ready yet: forward
+        img = c.src.frame(clip.path, std::clamp(rev ? clip.in + (t - clip.start) * clip.speed : clip.srcAt(t), clip.in, std::max(clip.in, clip.out)), box, c.exact);
     if (img.isNull()) return;
     const QRect r = QRect(qRound(tf.cropL * img.width()), qRound(tf.cropT * img.height()),
                           qRound(keepW * img.width()), qRound(keepH * img.height())).intersected(img.rect());

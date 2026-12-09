@@ -413,7 +413,7 @@ void TimelineView::paintEvent(QPaintEvent*) {
             p.setPen(theme::withAlpha(theme::t0, 190));
             const double span = c.speed / pps;                       // source seconds per pixel
             for (int x = xa; x < xb && !pk.empty(); ++x) {
-                const double s = c.in + (xToT(x) - sx) * c.speed;
+                const double s = c.reversed ? c.out - (xToT(x) - sx) * c.speed - span : c.in + (xToT(x) - sx) * c.speed;
                 const int i0 = std::max(0, int(s * 100)), i1 = std::min(int(pk.size()) - 1, int((s + span) * 100));
                 float m = 0;
                 for (int k = i0; k <= i1; k += std::max(1, (i1 - i0) / 8)) m = std::max(m, pk[k]);   // at most ~9 reads per pixel
@@ -455,6 +455,10 @@ void TimelineView::paintEvent(QPaintEvent*) {
         }
         QStringList tags;                             // badges, top right
         if (!c.still && c.speed != 1) tags << QString::number(c.speed, 'g', 3) + "x";
+        if (c.reversed && !c.still) {
+            const ReverseState rs = lib->reverseState(c);
+            tags << (rs == ReverseState::Ready ? "↺" : rs == ReverseState::Failed ? "↺ failed" : "↺ Reversing…");
+        }
         if (!c.fx.isIdentity() || !c.color.isIdentity()) tags << "fx";
         p.setFont(small);
         int bx = r.right() - 4;
@@ -701,15 +705,16 @@ void TimelineView::mouseMoveEvent(QMouseEvent* e) {
         }
     } else if (drag == TrimL) {
         Clip& c = tl->clips[prim];
-        double lo = std::max(0.0, orig.start - orig.in);
+        // a reversed clip shows the end of its range first: its left edge trims `out`
+        double lo = std::max(0.0, orig.reversed ? orig.start - (orig.srcDur - orig.out) : orig.start - orig.in);
         double s = std::clamp(snap(t), lo, std::max(lo, orig.end() - 0.1));
-        c.in = orig.in + (s - orig.start);
+        if (orig.reversed) c.out = orig.out - (s - orig.start); else c.in = orig.in + (s - orig.start);
         c.start = s;
     } else if (drag == TrimR) {
         Clip& c = tl->clips[prim];
         double lo = orig.start + 0.1;
-        double e2 = std::clamp(snap(t), lo, std::max(lo, orig.start + (orig.srcDur - orig.in)));
-        c.out = orig.in + (e2 - orig.start);
+        double e2 = std::clamp(snap(t), lo, std::max(lo, orig.start + (orig.reversed ? orig.out : orig.srcDur - orig.in)));
+        if (orig.reversed) c.in = orig.out - (e2 - orig.start); else c.out = orig.in + (e2 - orig.start);
     }
     changed = true;
     update();

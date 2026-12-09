@@ -76,6 +76,8 @@ QJsonObject clipJson(const Clip& c) {
     j["muted"] = c.muted;
     j["fadeIn"] = c.fadeIn;
     j["fadeOut"] = c.fadeOut;
+    j["denoise"] = c.denoise;
+    j["reversed"] = c.reversed;
 
     j["tf"] = tfJson(c.tf);
     QJsonArray keys;
@@ -267,6 +269,7 @@ bool parseClip(const QJsonObject& o, Clip& c, QString& err) {
         && readBool(o, "still", c.still, err)
         && readNum(o, "volume", c.volume, err) && readBool(o, "muted", c.muted, err)
         && readNum(o, "fadeIn", c.fadeIn, err) && readNum(o, "fadeOut", c.fadeOut, err)
+        && readNum(o, "denoise", c.denoise, err) && readBool(o, "reversed", c.reversed, err)
         && readObj(o, "tf", tf, err)
         && readTf(tf, c.tf, err)
         && readKeys(o, c.keys, err)
@@ -363,6 +366,7 @@ bool parseTimeline(const QJsonObject& o, Timeline& t, QString& err) {
             err = QString("clips[%1]: clip kind does not match the kind of track %2").arg(i).arg(c.track);
             return false;
         }
+        if (!(c.denoise >= 0 && c.denoise <= 1)) { err = QString("clips[%1]: denoise must be 0..1").arg(i); return false; }
         if (!(c.speed > 0)) { err = QString("clips[%1]: speed must be greater than 0").arg(i); return false; }
         if (c.out < c.in) { err = QString("clips[%1]: out is before in").arg(i); return false; }
     }

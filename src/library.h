@@ -8,6 +8,7 @@
 #include <QThreadPool>
 #include <atomic>
 #include <condition_variable>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <vector>
@@ -28,6 +29,18 @@ std::optional<ClipKind> mediaKindOf(const QString& path);
 
 // File dialog filter for the import dialog, built from mediaExts().
 QString mediaFilter();
+
+// Reversed copy of the clip's source range [in, out]: cache/reversed/<key>.mkv (MJPEG all-intra + PCM, source size).
+// cacheDir empty = dataDir()/cache.
+QString reversedPath(const Clip& c, const QString& cacheDir = {});
+// Makes that file with ffmpeg.exe at low priority, in segments of at most 10 s so memory stays bounded.
+// Blocks; progress gets 0..1. Returns true at once when the file exists, and waits when another thread is making it.
+bool makeReversed(const Clip& c, const QString& cacheDir, const std::atomic<bool>& cancel,
+                  const std::function<void(double)>& progress, QString* error);
+// reverseKey() -> file, for the reversed clips of tl whose file exists (the ReaderPool path map).
+QHash<QString, QString> reversedMap(const Timeline& tl);
+
+enum class ReverseState { None, Pending, Ready, Failed };
 
 struct Media {
     QString path;
@@ -66,7 +79,17 @@ public:
     double proxySecondsLeft() const;              // -1 while the speed is unknown
     void setFocus(const QStringList& paths);      // these proxies run first, in this order (GUI thread)
 
+    // Reversed clips: reverse() starts the background job once per range (GUI thread; no-op for other clips).
+    // Until it is Ready the preview plays the clip forward.
+    void reverse(const Clip& c);
+    ReverseState reverseState(const Clip& c) const { return revState.value(c.reverseKey(), ReverseState::None); }
+    QString reversedFile(const Clip& c) const { return reversedPath(c, cacheDir); }
+    struct ReverseStatus { int total = 0, done = 0; double progress = 0; };   // progress: finished jobs count 1 each
+    ReverseStatus reverseStatus() const;
+
 signals:
+    void reverseProgress();                       // state or progress changed (also Failed)
+    void reverseReady();
     void mediaReady(int index);
     void waveReady(int index);
     void proxyReady(int index);
@@ -82,7 +105,7 @@ private:
 
     std::vector<Media> items;                     // GUI thread only
     QHash<QString, int> byPath;
-    QThreadPool thumbPool, wavePool;
+    QThreadPool thumbPool, wavePool, revPool;
     std::vector<QThread*> workers;                // [0] GPU queue, [1] CPU queue
     std::atomic<bool> cancel{false};
     QString cacheDir;
@@ -93,4 +116,6 @@ private:
     std::condition_variable cv;
     std::vector<Job> pending;                     // import order
     QHash<QString, int> rank;                     // focus order
+    QHash<QString, ReverseState> revState;        // by Clip::reverseKey(), GUI thread
+    QHash<QString, double> revProg;               // progress 0..1 of each job started this session
 };

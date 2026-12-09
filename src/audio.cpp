@@ -1,4 +1,5 @@
 #include "audio.h"
+#include "library.h"
 #include <QAudioFormat>
 #include <QAudioSink>
 #include <QElapsedTimer>
@@ -17,6 +18,9 @@
 
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavfilter/avfilter.h>
+#include <libavfilter/buffersink.h>
+#include <libavfilter/buffersrc.h>
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/opt.h>
@@ -161,13 +165,89 @@ int AudioReader::read(double t, float* out, int frames) {
     return fromFile;
 }
 
+// ---------------------------------------------------------------- Denoiser
+
+namespace {
+// libavfilter afftdn on a stereo float stream, one per clip. A graph keeps state between chunks, so it is
+// rebuilt only when the strength changes or the source position jumps (seek).
+struct Denoiser {
+    // afftdn hands out its output in blocks of about 600 frames and delays it by about 1200 frames (measured; audio_test
+    // checks that a click keeps its place). The stream starts with kPrime frames of silence so the output never runs
+    // short, and the mixer reads the source kLead frames ahead to make up for the whole delay.
+    static constexpr int kPrime = 1024, kDelay = 1200, kLead = kPrime + kDelay;
+    std::unique_ptr<AVFilterGraph, void (*)(AVFilterGraph*)> g{nullptr, [](AVFilterGraph* p) { avfilter_graph_free(&p); }};
+    AVFilterContext *src = nullptr, *sink = nullptr;
+    double amount = -1, next = 0;     // strength the graph was built for; source time of the next chunk
+    int64_t pts = 0;
+    std::vector<float> fifo;          // filtered samples not yet handed out
+
+    bool build(double a) {
+        amount = a; pts = 0; fifo.clear();
+        g.reset(avfilter_graph_alloc());
+        if (!g) return false;
+        AVFilterInOut* out = avfilter_inout_alloc();
+        AVFilterInOut* in = avfilter_inout_alloc();
+        const QByteArray args = QString("sample_rate=%1:sample_fmt=flt:channel_layout=stereo:time_base=1/%1").arg(kAudioRate).toLatin1();
+        const QByteArray desc = QString("afftdn=nr=%1:nf=-40,aformat=sample_fmts=flt:channel_layouts=stereo").arg(6 + 24 * a).toLatin1();
+        bool ok = out && in
+            && avfilter_graph_create_filter(&src, avfilter_get_by_name("abuffer"), "in", args.constData(), nullptr, g.get()) >= 0
+            && avfilter_graph_create_filter(&sink, avfilter_get_by_name("abuffersink"), "out", nullptr, nullptr, g.get()) >= 0;
+        if (ok) {
+            out->name = av_strdup("in");  out->filter_ctx = src;  out->pad_idx = 0; out->next = nullptr;
+            in->name = av_strdup("out");  in->filter_ctx = sink;  in->pad_idx = 0; in->next = nullptr;
+            ok = avfilter_graph_parse_ptr(g.get(), desc.constData(), &in, &out, nullptr) >= 0 && avfilter_graph_config(g.get(), nullptr) >= 0;
+        }
+        avfilter_inout_free(&in);
+        avfilter_inout_free(&out);
+        if (!ok) g.reset();
+        return ok;
+    }
+
+    void push(const float* data, int n) {
+        AVFrame* f = av_frame_alloc();
+        AVFrame* o = av_frame_alloc();
+        f->format = AV_SAMPLE_FMT_FLT; f->nb_samples = n; f->sample_rate = kAudioRate; f->pts = pts; pts += n;
+        av_channel_layout_default(&f->ch_layout, 2);
+        if (av_frame_get_buffer(f, 0) >= 0) {
+            std::memcpy(f->data[0], data, size_t(n) * 2 * sizeof(float));
+            if (av_buffersrc_add_frame(src, f) >= 0)
+                while (av_buffersink_get_frame(sink, o) >= 0) {
+                    const float* p = reinterpret_cast<const float*>(o->data[0]);
+                    fifo.insert(fifo.end(), p, p + size_t(o->nb_samples) * 2);
+                    av_frame_unref(o);
+                }
+        }
+        av_frame_free(&f);
+        av_frame_free(&o);
+    }
+
+    // Filters `n` stereo frames in place; `data` must be the source from ts + kLead / kAudioRate on (see kLead).
+    // If the graph is missing or fails, the audio stays unfiltered.
+    void run(double ts, double a, float* data, int n) {
+        if (!g || a != amount || std::abs(ts - next) * kAudioRate > 16) {
+            if (build(a)) push(std::vector<float>(size_t(kPrime) * 2).data(), kPrime);
+        }
+        next = ts + double(n) / kAudioRate;
+        if (!g) return;
+        push(data, n);
+        const size_t take = std::min(fifo.size(), size_t(n) * 2);
+        std::memcpy(data, fifo.data(), take * sizeof(float));
+        fifo.erase(fifo.begin(), fifo.begin() + take);
+    }
+};
+}  // namespace
+
 // ---------------------------------------------------------------- AudioMixer
 
 struct AudioMixer::Impl {
     using Clock = std::chrono::steady_clock;
     struct Entry { std::unique_ptr<AudioReader> r; Clock::time_point used; };
+    struct Clean { Denoiser dn; Clock::time_point used; };
+    struct Rev { QString file; bool ready = false; Clock::time_point checked; };   // the reversed copy of one clip range
     std::shared_ptr<const Timeline> tl;
     std::map<QString, Entry> readers;
+    std::map<QString, Clean> clean;
+    std::map<QString, Rev> rev;
     std::vector<float> src;
 };
 
@@ -188,15 +268,33 @@ void AudioMixer::mix(double t, float* out, int frames) {
         int n = i1 - i0;
         if (n <= 0) continue;
 
-        auto& e = d->readers[c.path];
-        if (!e.r) e.r = std::make_unique<AudioReader>(c.path);
+        // A reversed clip plays its reversed copy once that file exists (the library makes it); until then it plays forward.
+        bool rv = false;
+        const QString* file = &c.path;
+        if (c.reversed) {
+            Impl::Rev& r = d->rev[c.reverseKey()];
+            if (!r.ready && now - r.checked > std::chrono::milliseconds(500)) {
+                r.checked = now;
+                if (r.file.isEmpty()) r.file = reversedPath(c);
+                r.ready = QFile::exists(r.file);
+            }
+            if ((rv = r.ready)) file = &r.file;
+        }
+        auto& e = d->readers[*file];
+        if (!e.r) e.r = std::make_unique<AudioReader>(*file);
         e.used = now;
         if (!e.r->ok()) continue;
 
-        double ts = c.srcAt(t + double(i0) / kAudioRate);
+        const double tt0 = t + double(i0) / kAudioRate;
+        const double ts = c.reversed && !rv ? c.in + (tt0 - c.start) * c.speed : c.srcAt(tt0);
         int m = c.speed == 1 ? n : std::max(1, int(std::llround(n * c.speed)));
         d->src.resize(size_t(m) * 2);
-        e.r->read(ts, d->src.data(), m);
+        e.r->read(c.denoise > 0 ? ts + double(Denoiser::kLead) / kAudioRate : ts, d->src.data(), m);
+        if (c.denoise > 0) {
+            auto& cl = d->clean[c.path + '|' + QString::number(c.start, 'f', 4) + '|' + QString::number(c.track)];
+            cl.used = now;
+            cl.dn.run(ts, c.denoise, d->src.data(), m);
+        }
 
         // keyframed volume: values at both ends of this clip's part of the window, linear in between
         const double v0 = c.volumeAt(t + double(i0) / kAudioRate), v1 = c.volumeAt(t + double(i1) / kAudioRate);
@@ -221,6 +319,8 @@ void AudioMixer::mix(double t, float* out, int frames) {
     for (size_t i = 0; i < size_t(frames) * 2; ++i) out[i] = std::clamp(out[i], -1.f, 1.f);
     for (auto it = d->readers.begin(); it != d->readers.end();)
         it = now - it->second.used > std::chrono::seconds(30) ? d->readers.erase(it) : std::next(it);
+    for (auto it = d->clean.begin(); it != d->clean.end();)
+        it = now - it->second.used > std::chrono::seconds(30) ? d->clean.erase(it) : std::next(it);
 }
 
 // ---------------------------------------------------------------- AudioPlayer

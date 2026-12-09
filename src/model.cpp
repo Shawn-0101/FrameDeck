@@ -140,6 +140,10 @@ bool Timeline::split(int index, double t) {
     if (a.still) {                       // same frame, the length is divided
         a.out = a.in + (t - a.start);
         b.out = b.in + (b.end() - t);
+    } else if (a.reversed) {             // the first half plays the end of the source range
+        const double cut = a.origAt(t);
+        a.in = cut;
+        b.out = cut;
     } else {
         double cut = a.srcAt(t);
         a.out = cut;
@@ -202,7 +206,8 @@ bool Timeline::freezeFrame(int index, double t, double len) {
     if (index < 0 || index >= int(clips.size()) || clips[index].kind != ClipKind::Video || clips[index].still ||
         tracks[clips[index].track].locked) return false;
     Clip frame = clips[index];
-    frame.in = frame.srcAt(t);
+    frame.in = frame.origAt(t);
+    frame.reversed = false;
     if (!split(index, t)) return false;
     frame.out = frame.in + len;
     frame.start = t;

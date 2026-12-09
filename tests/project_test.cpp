@@ -47,7 +47,7 @@ bool same(const Keyframe& a, const Keyframe& b) {
 
 bool same(const Clip& a, const Clip& b) {
     FIELD(kind); FIELD(path); FIELD(in); FIELD(out); FIELD(start); FIELD(track); FIELD(srcDur);
-    FIELD(speed); FIELD(still); FIELD(volume); FIELD(muted); FIELD(fadeIn); FIELD(fadeOut);
+    FIELD(speed); FIELD(still); FIELD(volume); FIELD(muted); FIELD(fadeIn); FIELD(fadeOut); FIELD(denoise); FIELD(reversed);
     if (!same(a.tf, b.tf) || !same(a.color, b.color) || !same(a.fx, b.fx)) return false;
     FIELD(transition); FIELD(transitionDur); FIELD(text);
     FIELD(anim.in); FIELD(anim.inDur); FIELD(anim.out); FIELD(anim.outDur);
@@ -93,7 +93,7 @@ Timeline sample() {
     // Video on the main track with every transform, colour and audio setting changed.
     Clip a = Clip::media(ClipKind::Video, QString::fromUtf8(u8"D:/media/Song \u266A 01.mp4"), 12.5, 0.75, 0);
     a.in = 1.25; a.out = 9.5; a.speed = 1.5;
-    a.volume = 0.5; a.muted = true; a.fadeIn = 0.3; a.fadeOut = 0.7;
+    a.volume = 0.5; a.muted = true; a.fadeIn = 0.3; a.fadeOut = 0.7; a.denoise = 0.65; a.reversed = true;
     a.tf.x = 0.1; a.tf.y = -0.2; a.tf.scale = 1.5; a.tf.rotation = 33.5; a.tf.opacity = 0.8;
     a.tf.cropL = 0.05; a.tf.cropT = 0.1; a.tf.cropR = 0.15; a.tf.cropB = 0.2;
     a.color.brightness = 0.25; a.color.contrast = 1.3; a.color.saturation = 0.6; a.color.temperature = -0.4;
@@ -211,6 +211,7 @@ int main() {
     CHECK(p.clips[0].fill == Fill::None && p.clips[0].blend == Blend::Normal && p.clips[0].mask.shape == MaskShape::None && p.clips[0].mask.cx == 0.2);   // unknown names: default
     CHECK(json.value("clips").toArray().at(0).toObject().value("blend").toString() == QLatin1String("difference"));
     CHECK(c.fx.isIdentity() && c.fx.keyColor == QColor(0, 255, 0) && c.fx.lutStrength == 1);   // old file: no "fx"
+    CHECK(c.denoise == 0 && !c.reversed);                                                       // old file: no "denoise" / "reversed"
     std::puts("  missing fields keep defaults");
 
     // Rejected loads: error text set, target unchanged.
@@ -223,6 +224,7 @@ int main() {
     CHECK(rejected("unknown clip kind", "{\"version\":1,\"clips\":[{\"kind\":\"movie\"}]}"));
     CHECK(rejected("unknown transition", "{\"version\":1,\"clips\":[{\"transition\":\"spin\"}]}"));
     CHECK(rejected("speed 0", "{\"version\":1,\"clips\":[{\"speed\":0}]}"));
+    CHECK(rejected("denoise above 1", "{\"version\":1,\"clips\":[{\"denoise\":1.5}]}"));
     CHECK(rejected("out before in", "{\"version\":1,\"clips\":[{\"in\":5,\"out\":2}]}"));
     CHECK(rejected("wrong version", "{\"version\":2}"));
     CHECK(rejected("missing version", "{}"));

@@ -169,6 +169,68 @@ int main(int argc, char** argv) {
         NEAR(crossings(all, 0, 48000), 1760, 30);
     }
 
+    // ---- denoise: 1 kHz sine + white noise; the noise band (second difference: sine nearly gone) must get clearly quieter
+    {
+        constexpr int click = 100000;   // sample index of the click in the second file
+        auto writeWav = [&](const QString& path, bool withClick) {
+            QFile f(path);
+            if (!f.open(QIODevice::WriteOnly)) return false;
+            const int n = 3 * 48000;
+            QByteArray h(44, 0);
+            auto p32 = [&](int at, uint32_t v) { std::memcpy(h.data() + at, &v, 4); };
+            auto p16 = [&](int at, uint16_t v) { std::memcpy(h.data() + at, &v, 2); };
+            std::memcpy(h.data(), "RIFF", 4); p32(4, 36 + n * 4); std::memcpy(h.data() + 8, "WAVEfmt ", 8);
+            p32(16, 16); p16(20, 1); p16(22, 2); p32(24, 48000); p32(28, 192000); p16(32, 4); p16(34, 16);
+            std::memcpy(h.data() + 36, "data", 4); p32(40, n * 4);
+            f.write(h);
+            std::vector<int16_t> pcm(size_t(n) * 2);
+            uint32_t seed = 12345;
+            for (int i = 0; i < n; ++i) {
+                seed = seed * 1664525u + 1013904223u;
+                const double noise = (double(seed >> 8) / double(1 << 24) - 0.5) * 0.04;   // uniform +-0.02, about -39 dBFS
+                const double v = withClick ? (i == click ? 0.8 : 0) : 0.3 * std::sin(2 * M_PI * 1000 * i / 48000.0);
+                pcm[size_t(i) * 2] = pcm[size_t(i) * 2 + 1] = int16_t((v + noise) * 32767);
+            }
+            f.write(reinterpret_cast<const char*>(pcm.data()), qint64(pcm.size()) * 2);
+            return true;
+        };
+        const QString nwav = dir.filePath("noisy.wav"), cwav = dir.filePath("click.wav");
+        CHECK(writeWav(nwav, false) && writeWav(cwav, true));
+        auto render = [&](const QString& file, double dn, int chunk) {
+            Clip c = Clip::media(ClipKind::Audio, file, 3, 0, 3);
+            c.denoise = dn;
+            AudioMixer m; m.setTimeline(tlWith({c}));
+            std::vector<float> all(size_t(3 * 48000) * 2);
+            for (int i = 0; i + chunk <= 3 * 48000; i += chunk) m.mix(double(i) / kAudioRate, all.data() + size_t(i) * 2, chunk);
+            return all;
+        };
+        auto noiseBand = [](const std::vector<float>& v) {            // RMS of the second difference, 1 s .. 3 s
+            double e = 0;
+            for (int i = 48000 + 2; i < 3 * 48000; ++i) { const double d = v[i * 2] - 2.0 * v[(i - 1) * 2] + v[(i - 2) * 2]; e += d * d; }
+            return std::sqrt(e / (2 * 48000 - 2));
+        };
+        const std::vector<float> off = render(nwav, 0, 1024), on = render(nwav, 1, 1024), onBig = render(nwav, 1, 12000);
+        std::printf("  noise band: off %.5f, on %.5f; sine rms off %.4f, on %.4f\n", noiseBand(off), noiseBand(on),
+                    rms(off, 48000, 96000), rms(on, 48000, 96000));
+        CHECK(noiseBand(on) < 0.5 * noiseBand(off));
+        NEAR(rms(on, 48000, 96000), rms(off, 48000, 96000), 0.3 * rms(off, 48000, 96000));      // the sine stays
+        CHECK(noiseBand(onBig) < 0.5 * noiseBand(off));                                           // other chunk sizes work too
+        // no time shift: a click comes out where it went in, for any chunk size
+        for (int chunk : {1024, 700, 12000}) {
+            const std::vector<float> v = render(cwav, 1, chunk);
+            int at = 0;
+            for (int i = 0; i < 3 * 48000; ++i) if (std::fabs(v[size_t(i) * 2]) > std::fabs(v[size_t(at) * 2])) at = i;
+            std::printf("  click at %d (expected %d), peak %.3f, chunk %d\n", at, click, double(std::fabs(v[size_t(at) * 2])), chunk);
+            CHECK(std::abs(at - click) <= 1 && std::fabs(v[size_t(at) * 2]) > 0.2);
+        }
+        // a seek rebuilds the filter and the stream carries on (no silence, no crash)
+        Clip c1 = Clip::media(ClipKind::Audio, nwav, 3, 0, 3); c1.denoise = 0.5;
+        AudioMixer m; m.setTimeline(tlWith({c1}));
+        std::vector<float> a(4096 * 2), b(4096 * 2);
+        m.mix(0.5, a.data(), 4096); m.mix(2.0, b.data(), 4096);
+        CHECK(rms(b, 2048, 4096) > 0.1);
+    }
+
     // ---- renderAudioWav
     {
         auto tl = tlWith({w});

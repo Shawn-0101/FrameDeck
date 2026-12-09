@@ -10,8 +10,13 @@
 #include <QFile>
 #include <QThread>
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cmath>
+#include <set>
+#include <thread>
+#define NOMINMAX
+#include <windows.h>
 
 static QString cacheKey(const QString& path) {
     QFileInfo fi(path);
@@ -42,10 +47,13 @@ MediaLibrary::MediaLibrary(QString cacheFolder, QObject* parent) : QObject(paren
     QDir().mkpath(cacheDir + "/thumbs");
     QDir().mkpath(cacheDir + "/proxies");
     QDir().mkpath(cacheDir + "/waves");
-    // A crash or forced close leaves half-written proxies behind; they are never valid.
-    for (const QFileInfo& f : QDir(cacheDir + "/proxies").entryInfoList({"*.part.mkv"}, QDir::Files))
-        QFile::remove(f.absoluteFilePath());
+    QDir().mkpath(cacheDir + "/reversed");
+    // A crash or forced close leaves half-written proxies and reversed copies behind; they are never valid.
+    for (const QString& sub : {"/proxies", "/reversed"})
+        for (const QFileInfo& f : QDir(cacheDir + sub).entryInfoList({"*.part.*"}, QDir::Files))
+            QFile::remove(f.absoluteFilePath());
     wavePool.setMaxThreadCount(1);
+    revPool.setMaxThreadCount(1);
     thumbPool.setMaxThreadCount(2);   // an 8K decoder is heavy on RAM
     for (bool gpu : {true, false}) {  // one job per queue; one GPU decoder at a time
         workers.push_back(QThread::create([this, gpu] { worker(gpu); }));
@@ -61,8 +69,10 @@ MediaLibrary::~MediaLibrary() {
     cv.notify_all();
     thumbPool.clear();
     wavePool.clear();
+    revPool.clear();
     thumbPool.waitForDone();
     wavePool.waitForDone();
+    revPool.waitForDone();
     for (QThread* t : workers) { t->wait(); delete t; }
 }
 
@@ -238,6 +248,35 @@ void MediaLibrary::worker(bool gpu) {
     }
 }
 
+// Runs ffmpeg.exe (args include "-progress pipe:1") and calls onTime(seconds of output so far) about 4 times a second.
+// False when it fails or `cancel` is set; then *error gets the tail of its messages.
+static bool runFfmpeg(const QStringList& args, const std::atomic<bool>& cancel, const std::function<void(double)>& onTime,
+                      bool lowPriority, QString* error) {
+    QProcess p;
+    if (lowPriority) p.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments* a) { a->flags |= BELOW_NORMAL_PRIORITY_CLASS; });
+    p.start(ffmpegPath(), args);
+    bool ok = p.waitForStarted();
+    QElapsedTimer sent;
+    sent.start();
+    while (ok && p.state() != QProcess::NotRunning) {
+        if (cancel) { p.kill(); p.waitForFinished(); return false; }
+        p.waitForReadyRead(100);
+        while (p.canReadLine()) {
+            const QByteArray line = p.readLine();
+            bool num = false;
+            const qint64 us = line.startsWith("out_time_us=") ? line.mid(12).trimmed().toLongLong(&num) : 0;
+            if (num && sent.elapsed() >= 250) {        // at most ~4 reports per second
+                sent.restart();
+                onTime(us / 1e6);
+            }
+        }
+    }
+    ok = ok && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
+    if (!ok && error) *error = p.error() == QProcess::FailedToStart ? "cannot start " + ffmpegPath()
+                                                                      : QString::fromLocal8Bit(p.readAllStandardError()).right(400).trimmed();
+    return ok;
+}
+
 void MediaLibrary::runJob(const Job& j) {
     auto post = [this, idx = j.idx, file = j.proxyFile](ProxyState s, double p) {
         QMetaObject::invokeMethod(this, [=] { update(idx, s, p, file); });
@@ -249,25 +288,118 @@ void MediaLibrary::runJob(const Job& j) {
     args << "-i" << j.path << "-map" << "0:v:0"
          << "-vf" << "scale=-2:360:flags=fast_bilinear" << "-c:v" << "mjpeg" << "-q:v" << "5"
          << "-an" << part;
-    QProcess p;
-    p.start(ffmpegPath(), args);
-    bool ok = p.waitForStarted();
-    QElapsedTimer sent;
-    sent.start();
-    while (ok && p.state() != QProcess::NotRunning) {
-        if (cancel) { p.kill(); p.waitForFinished(); QFile::remove(part); return; }
-        p.waitForReadyRead(100);
-        while (p.canReadLine()) {
-            const QByteArray line = p.readLine();
-            bool num = false;
-            const qint64 us = line.startsWith("out_time_us=") ? line.mid(12).trimmed().toLongLong(&num) : 0;
-            if (num && sent.elapsed() >= 250) {        // at most ~4 reports per second
-                sent.restart();
-                post(ProxyState::Running, std::clamp(us / 1e6 / j.dur, 0.0, 1.0));
-            }
-        }
-    }
-    ok = ok && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0 && QFile::rename(part, j.proxyFile);
+    bool ok = runFfmpeg(args, cancel, [&](double s) { post(ProxyState::Running, std::clamp(s / j.dur, 0.0, 1.0)); }, false, nullptr);
+    if (cancel) { QFile::remove(part); return; }
+    ok = ok && QFile::rename(part, j.proxyFile);
     if (!ok) QFile::remove(part);
     post(ok ? ProxyState::Ready : ProxyState::Failed, ok ? 1 : 0);
+}
+
+// ---------------------------------------------------------------- reversed clips
+
+QString reversedPath(const Clip& c, const QString& cacheDir) {
+    const QByteArray id = (cacheKey(c.path) + '|' + c.reverseKey()).toUtf8();
+    return (cacheDir.isEmpty() ? dataDir() + "/cache" : cacheDir) + "/reversed/" +
+           QCryptographicHash::hash(id, QCryptographicHash::Sha1).toHex().left(24) + ".mkv";
+}
+
+bool makeReversed(const Clip& c, const QString& cacheDir, const std::atomic<bool>& cancel,
+                  const std::function<void(double)>& progress, QString* error) {
+    auto fail = [&](const QString& e) { if (error) *error = e; return false; };
+    const QString out = reversedPath(c, cacheDir);
+    if (QFile::exists(out)) return true;
+    const double len = c.out - c.in;
+    if (!(len > 0) || !QFileInfo::exists(c.path)) return fail("the source range is empty or the file is missing");
+
+    // One maker per file: the export waits while the library is already making the same copy.
+    static std::mutex mx;
+    static std::set<QString> busy;
+    for (;;) {
+        { std::lock_guard lk(mx); if (busy.insert(out).second) break; }
+        if (cancel) return fail("cancelled");
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    struct Release { const QString& k; ~Release() { std::lock_guard lk(mx); busy.erase(k); } } release{out};
+    if (QFile::exists(out)) return true;
+
+    QDir().mkpath(QFileInfo(out).absolutePath());
+    const bool video = c.kind == ClipKind::Video;
+    // `-vf reverse` holds a whole segment of decoded frames: 10 s of 1080p is about 1 GB, so taller sources get shorter segments.
+    double seg = 60;                                   // audio only: cheap
+    if (video) {
+        const double h = std::max(1, VideoReader(c.path).height());
+        seg = std::clamp(10 * (1080 / h) * (1080 / h), 1.0, 10.0);
+    }
+    const int n = int(std::ceil(len / seg - 1e-9));
+    QStringList parts;                                 // last segment first: that is how the reversed clip starts
+    QString list;
+    auto cleanup = [&] { for (const QString& f : parts) QFile::remove(f); QFile::remove(out + ".part.txt"); QFile::remove(out + ".part.mkv"); };
+    for (int k = n - 1; k >= 0; --k) {
+        const double a = c.in + k * seg, l = std::min(seg, c.out - a);
+        const QString part = QString("%1.%2.part.mkv").arg(out).arg(k);
+        QStringList args{"-y", "-v", "error", "-progress", "pipe:1", "-nostats", "-ss", QString::number(a, 'f', 4),
+                         "-t", QString::number(l, 'f', 4), "-i", c.path};
+        if (video) args << "-map" << "0:v:0" << "-vf" << "reverse" << "-c:v" << "mjpeg" << "-q:v" << "3";
+        args << "-map" << "0:a:0?" << "-af" << "areverse" << "-c:a" << "pcm_s16le" << part;
+        parts << part;
+        list += "file '" + QDir::fromNativeSeparators(part).replace('\'', "'\\''") + "'\n";
+        const int done = n - 1 - k;
+        QString err;
+        if (!runFfmpeg(args, cancel, [&](double s) { if (progress) progress((done + std::clamp(s / l, 0.0, 1.0)) / n); }, true, &err)) {
+            cleanup();
+            return fail(cancel ? "cancelled" : "ffmpeg failed: " + err);
+        }
+    }
+    bool ok;
+    QString err;
+    if (n == 1) ok = QFile::rename(parts[0], out);
+    else {
+        QFile lf(out + ".part.txt");
+        ok = lf.open(QIODevice::WriteOnly) && lf.write(list.toUtf8()) > 0;
+        lf.close();
+        ok = ok && runFfmpeg({"-y", "-v", "error", "-progress", "pipe:1", "-nostats", "-f", "concat", "-safe", "0", "-i", lf.fileName(),
+                             "-c", "copy", out + ".part.mkv"}, cancel, [](double) {}, true, &err)
+                && QFile::rename(out + ".part.mkv", out);
+    }
+    cleanup();
+    return ok ? true : fail(cancel ? "cancelled" : "could not join the segments: " + err);
+}
+
+QHash<QString, QString> reversedMap(const Timeline& tl) {
+    QHash<QString, QString> m;
+    for (const Clip& c : tl.clips)
+        if (c.reversed && !c.still && !c.path.isEmpty())
+            if (const QString f = reversedPath(c); QFile::exists(f)) m.insert(c.reverseKey(), f);
+    return m;
+}
+
+void MediaLibrary::reverse(const Clip& c) {
+    if (!c.reversed || c.still || c.path.isEmpty()) return;
+    const QString key = c.reverseKey();
+    if (revState.contains(key)) return;
+    if (QFile::exists(reversedFile(c))) { revState.insert(key, ReverseState::Ready); emit reverseReady(); return; }
+    revState.insert(key, ReverseState::Pending);
+    revProg.insert(key, 0);
+    emit reverseProgress();
+    revPool.start([this, c, key] {
+        if (cancel) return;
+        QString err;
+        const bool ok = makeReversed(c, cacheDir, cancel, [this, key](double p) {
+            QMetaObject::invokeMethod(this, [=] { revProg[key] = p; emit reverseProgress(); });
+        }, &err);
+        if (cancel) return;
+        QMetaObject::invokeMethod(this, [=] {
+            revState[key] = ok ? ReverseState::Ready : ReverseState::Failed;
+            revProg[key] = 1;
+            emit reverseProgress();
+            if (ok) emit reverseReady();
+        });
+    });
+}
+
+MediaLibrary::ReverseStatus MediaLibrary::reverseStatus() const {
+    ReverseStatus s;
+    s.total = int(revProg.size());
+    for (auto it = revProg.cbegin(); it != revProg.cend(); ++it) { s.done += it.value() >= 1; s.progress += it.value(); }
+    return s;
 }

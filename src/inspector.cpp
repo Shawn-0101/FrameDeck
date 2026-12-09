@@ -576,6 +576,8 @@ void Inspector::showClip(int index) {
         g->addWidget(new QLabel("Playback speed"), r, 0);
         g->addWidget(b, r, 1, 1, 2);
         g->addWidget(msg, r + 1, 0, 1, 3);
+        auto* rev = addCheck(g, "Reverse", "reversed", c.reversed);
+        connect(rev, &QCheckBox::toggled, this, [this](bool on) { edit([&] { clip().reversed = on; }); });
         connect(b, &QDoubleSpinBox::valueChanged, this, [this, b, msg](double s) {
             if (setSpeed(s)) { msg->clear(); return; }
             QSignalBlocker bl(b);
@@ -587,13 +589,14 @@ void Inspector::showClip(int index) {
     if (c.kind == ClipKind::Video || audio) {
         auto* g = section(v, "Audio", resetWith([this] {
             Clip& k = clip();
-            volTarget(true) = 1; k.muted = false; k.fadeIn = k.fadeOut = 0;
+            volTarget(true) = 1; k.muted = false; k.fadeIn = k.fadeOut = 0; k.denoise = 0;
         }), true);
         slider(g, "Volume", "volume", [this](bool w) -> double& { return volTarget(w); }, 0, 200, 1, 100, " %");
         auto* m = addCheck(g, "Mute", "muted", c.muted);
         connect(m, &QCheckBox::toggled, this, [this](bool on) { edit([&] { clip().muted = on; }); });
         slider(g, "Fade in", "fadeIn", REF(clip().fadeIn), 0, 10, 0.1, 1, " s");
         slider(g, "Fade out", "fadeOut", REF(clip().fadeOut), 0, 10, 0.1, 1, " s");
+        slider(g, "Reduce noise", "denoise", REF(clip().denoise), 0, 100, 1, 100, " %");
     }
 
     if (c.visual() && tl->prevAdjacent(idx) >= 0) {

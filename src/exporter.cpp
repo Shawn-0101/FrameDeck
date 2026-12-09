@@ -1,6 +1,7 @@
 #include "exporter.h"
 #include "audio.h"
 #include "compositor.h"
+#include "library.h"
 #include "media.h"
 #include <QFile>
 #include <QFileInfo>
@@ -22,6 +23,13 @@ QString exportTimeline(const Timeline& tl, const ExportSettings& s,
     const double dur = tl.duration();
     const int frames = int(std::ceil(dur * s.fps));
     if (frames <= 0) return "The timeline is empty";
+
+    // Reversed clips need their reversed copy (the library may have made it already): make what is missing.
+    for (const Clip& c : tl.clips) {
+        QString err;
+        if (c.reversed && !c.still && !c.path.isEmpty() && !makeReversed(c, {}, cancel, [](double) {}, &err))
+            return cancel ? "Cancelled" : "Cannot reverse " + QFileInfo(c.path).fileName() + ": " + err;
+    }
 
     QTemporaryDir tmp;
     if (!tmp.isValid()) return "Cannot create a temporary folder";
@@ -50,7 +58,7 @@ QString exportTimeline(const Timeline& tl, const ExportSettings& s,
     };
     auto cancelled = [&]() { stop(""); return QString("Cancelled"); };
 
-    ReaderPool pool(6, true);   // originals only, never proxies
+    ReaderPool pool(6, true, reversedMap(tl));   // originals only, never proxies (the reversed copies are full size)
     for (int i = 0; i < frames; ++i) {
         if (cancel) return cancelled();
         const QImage img = renderFrame(tl, i / s.fps, {s.width, s.height}, pool, true);

@@ -99,6 +99,11 @@ struct Clip {
     double volume = 1;       // audio of this clip (Video or Audio), 0..2
     bool muted = false;
     double fadeIn = 0, fadeOut = 0;   // audio fades, seconds
+    double denoise = 0;      // noise reduction of the clip's audio, 0..1, 0 = off
+
+    // Plays [in, out] of the source backwards, from a reversed copy of that range (made by MediaLibrary::reverse).
+    // srcAt() is then the time in that copy, not in the source.
+    bool reversed = false;
 
     Transform tf;
     ColorAdjust color;
@@ -137,7 +142,11 @@ struct Clip {
 
     double length() const { return still ? out - in : (out - in) / speed; }
     double end() const { return start + length(); }
-    double srcAt(double t) const { return still ? in : in + (t - start) * speed; }
+    double srcAt(double t) const { return still ? in : reversed ? (t - start) * speed : in + (t - start) * speed; }
+    // Source time shown at t (the original file, also when reversed).
+    double origAt(double t) const { return reversed && !still ? out - (t - start) * speed : srcAt(t); }
+    // Names the reversed copy: the ReaderPool path map key and the cache file are made from it.
+    QString reverseKey() const { return path + "|rev|" + QString::number(in, 'f', 3) + "|" + QString::number(out, 'f', 3); }
     bool visual() const { return kind != ClipKind::Audio; }
 };
 

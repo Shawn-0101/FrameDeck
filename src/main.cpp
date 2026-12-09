@@ -324,13 +324,14 @@ public:
             timeline->update();
         });
         connect(&lib, &MediaLibrary::proxyProgress, this, [this](int i) { showProxy(i); });
-        connect(&lib, &MediaLibrary::proxyReady, this, [this] {
-            QHash<QString, QString> map;
-            for (int i = 0; i < lib.count(); ++i)
-                if (!lib.at(i).proxy.isEmpty()) map.insert(lib.at(i).path, lib.at(i).proxy);
-            renderer.setPathMap(map);
-            requestFrame(true);
+        connect(&lib, &MediaLibrary::reverseProgress, this, [this] {
+            for (const Clip& c : tl.clips)
+                if (lib.reverseState(c) == ReverseState::Failed) warnOnce("reverse:" + c.reverseKey(), "Could not reverse " + QFileInfo(c.path).fileName());
+            showProxy(-1);
+            timeline->update();                      // the "Reversing…" badges
         });
+        connect(&lib, &MediaLibrary::proxyReady, this, [this] { requestFrame(true); });   // requestFrame updates the path map
+        connect(&lib, &MediaLibrary::reverseReady, this, [this] { requestFrame(true); });
         connect(bin, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* it) {
             appendToMain(it->data(Qt::UserRole).toInt());
         });
@@ -481,13 +482,17 @@ private:
         requestFrame(true);
     }
 
-    // Bin badge and the "Optimizing media" area of the status bar.
+    // Bin badge and the "Optimizing media" area of the status bar (proxies and reversed copies). idx -1: only a reversal changed.
     void showProxy(int idx) {
-        const Media& m = lib.at(idx);
-        items[idx]->setIcon(MediaPanel::binIcon(m));
-        if (m.proxyState == ProxyState::Failed) warnOnce("proxy:" + m.path, "Preview copy failed for " + QFileInfo(m.path).fileName());
-        double sum = 0;
-        int pending = 0;
+        if (idx >= 0) {
+            const Media& m = lib.at(idx);
+            items[idx]->setIcon(MediaPanel::binIcon(m));
+            if (m.proxyState == ProxyState::Failed) warnOnce("proxy:" + m.path, "Preview copy failed for " + QFileInfo(m.path).fileName());
+        }
+        const MediaLibrary::ReverseStatus rv = lib.reverseStatus();
+        double sum = rv.progress;
+        int pending = rv.total - rv.done;
+        const int total = lib.proxiesNeeded() + rv.total;
         const Media* cur = nullptr;
         for (int i = 0; i < lib.count(); ++i) {
             const Media& x = lib.at(i);
@@ -499,11 +504,14 @@ private:
         }
         proxyBox->setVisible(pending > 0);
         if (!pending) return;
-        proxyBar->setValue(int(1000 * sum / lib.proxiesNeeded()));
-        const double left = lib.proxySecondsLeft();
-        QString t = QString("Optimizing media %1/%2").arg(lib.proxiesDone()).arg(lib.proxiesNeeded());
+        proxyBar->setValue(int(1000 * sum / total));
+        QString t = QString("Optimizing media %1/%2").arg(lib.proxiesDone() + rv.done).arg(total);
         if (cur) t += QString(" · %1 %2%").arg(QFileInfo(cur->path).fileName()).arg(int(cur->proxyProgress * 100));
-        t += left < 0 ? " · estimating time…" : QString(" · about %1 min left").arg(std::max(1, int(std::ceil(left / 60))));
+        else if (rv.done < rv.total) t += " · reversing";
+        if (cur || pending > rv.total - rv.done) {   // proxies still to do: they have a time estimate
+            const double left = lib.proxySecondsLeft();
+            t += left < 0 ? " · estimating time…" : QString(" · about %1 min left").arg(std::max(1, int(std::ceil(left / 60))));
+        }
         proxyText->setText(t);
     }
 
@@ -742,7 +750,20 @@ private:
         requestFrame(true);
     }
 
+    // Starts the reversed copies the timeline needs and tells the preview thread which proxies and copies exist.
+    void syncPathMap() {
+        QHash<QString, QString> map;
+        for (int i = 0; i < lib.count(); ++i)
+            if (!lib.at(i).proxy.isEmpty()) map.insert(lib.at(i).path, lib.at(i).proxy);
+        for (const Clip& c : tl.clips) {
+            lib.reverse(c);
+            if (c.reversed && lib.reverseState(c) == ReverseState::Ready) map.insert(c.reverseKey(), lib.reversedFile(c));
+        }
+        if (map != pathMap) renderer.setPathMap(pathMap = map);
+    }
+
     void requestFrame(bool exact) {
+        syncPathMap();
         auto snap = std::make_shared<Timeline>(tl);   // cheap: clip strings are shared, not copied
         if (playing) audio.setTimeline(snap);
         // canvas aspect, fitted into the preview's pixel size, then scaled by the quality setting
@@ -799,6 +820,7 @@ private:
     std::vector<QListWidgetItem*> items;
     std::deque<int> appendQueue;
     std::vector<Timeline> undo, redo;
+    QHash<QString, QString> pathMap;                 // what the preview thread was last told
     QTimer timer;
     bool playing = false;
     double playhead = 0, decodeMs = 0, quality = 1;
@@ -828,7 +850,7 @@ int main(int argc, char** argv) {
         bool ok = false;
         const double at = args[3].toDouble(&ok);
         if (!ok || at < 0 || size.width() < 2 || size.height() < 2) { fprintf(stderr, "bad time or size\n"); return 2; }
-        ReaderPool pool(4, true);
+        ReaderPool pool(4, true, reversedMap(t));
         if (renderFrame(t, at, size, pool, true).save(args[4])) return 0;
         fprintf(stderr, "cannot write %s\n", qPrintable(args[4]));
         return 1;
