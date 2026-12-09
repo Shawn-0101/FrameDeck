@@ -1,0 +1,107 @@
+#pragma once
+#include "model.h"
+#include <QHash>
+#include <QPixmap>
+#include <QWidget>
+#include <functional>
+
+class MediaLibrary;
+
+// Multi-track timeline with a fixed header column. Paints only the clips inside the visible range.
+// Every edit command calls commit(before) once and emits edited().
+class TimelineView : public QWidget {
+    Q_OBJECT
+public:
+    static constexpr int R = 26;     // ruler height
+    static constexpr int H = 56;     // track height
+    static constexpr int HDR = 90;   // header column width
+
+    TimelineView(Timeline* tl, MediaLibrary* lib, QWidget* parent = nullptr);
+
+    void setPlayhead(double t, bool follow);
+    double playhead() const { return ph; }
+    int selected() const { return sel; }                       // primary clip (inspector), -1 = none
+    const std::vector<int>& selection() const { return selv; } // sorted clip indexes
+    void setSelected(int i) { setSel(i < 0 ? std::vector<int>{} : std::vector<int>{i}); }
+    void zoomToFit();
+    void zoomIn() { zoomAt(1.25, HDR + (width() - HDR) / 2.0); }
+    void zoomOut() { zoomAt(0.8, HDR + (width() - HDR) / 2.0); }
+    void setSnap(bool on) { snapOn = on; }
+    bool snapping() const { return snapOn; }
+
+    double tToX(double t) const { return HDR + t * pps - scroll; }
+    double xToT(double x) const { return (x - HDR + scroll) / pps; }
+    int rowY(int track) const;
+    QRect headerButton(int track, int k) const;   // k: 0 mute, 1 hide, 2 lock
+
+    // Edit commands (one undo step each).
+    void toggleTrack(int track, int k);
+    void addTrack(TrackKind kind);
+    bool deleteTrack(int track);                  // only an empty track other than Main
+    void deleteSelected();
+    void rippleDeleteSelected();
+    void copySelected();
+    void paste();
+    void duplicateSelected();
+    void addMarker();
+    void selectAll();
+    // Adds a clip at c.start on c.track when the kind fits and the track is unlocked; a taken slot
+    // moves it to the track end. No commit: the caller owns the undo step.
+    bool addClip(Clip c);
+
+    std::function<void(Timeline before)> commit;   // undo snapshot after an edit
+
+signals:
+    void seekRequested(double t, bool exact);
+    void edited();
+    void selectionChanged(int index);   // click, delete, undo; -1 = nothing
+    void filesDropped(const QStringList& paths);   // files/folders from Explorer
+
+protected:
+    void paintEvent(QPaintEvent*) override;
+    void mousePressEvent(QMouseEvent*) override;
+    void mouseMoveEvent(QMouseEvent*) override;
+    void mouseReleaseEvent(QMouseEvent*) override;
+    void wheelEvent(QWheelEvent*) override;
+    void dragEnterEvent(QDragEnterEvent*) override;
+    void dragMoveEvent(QDragMoveEvent*) override;
+    void dropEvent(QDropEvent*) override;
+
+private:
+    std::vector<int> order() const;               // track indexes, top row first
+    QString trackName(int track) const;
+    QRect addButton(int k) const;                 // 0 video, 1 audio
+    int trackAtY(int y) const;                    // -1 = not on a track row
+    int markerAt(double x) const;
+    double snap(double t) const;
+    void scrubTo(double x, bool exact);
+    void zoomAt(double factor, double x);
+    void setSel(std::vector<int> v, int primary = -1);
+    std::vector<int> editable() const;            // selection without stale or locked clips
+    void finish(Timeline& before);                // commit + notify
+    void headerClick(QPointF pos);
+    void headerMenu(QMouseEvent* e);
+    QPixmap thumbFor(const QString& path, int h);
+
+    Timeline* tl;
+    MediaLibrary* lib;
+    double pps = 40;      // pixels per second
+    double scroll = 0;    // pixels
+    double ph = 0;        // playhead, seconds
+    int sel = -1;
+    std::vector<int> selv;
+    bool snapOn = true;
+    enum Drag { None, Scrub, Move, TrimL, TrimR, Band } drag = None;
+    std::vector<int> dragIds;      // clips being moved / trimmed
+    std::vector<Clip> origs;       // their state at the press
+    int prim = -1;                 // the pressed clip
+    Clip orig;
+    Timeline before;
+    double grabOff = 0;
+    bool changed = false;
+    QRect band;                    // rubber band, widget pixels
+    QPoint bandFrom;
+    std::vector<int> bandBase;     // selection kept by Ctrl+drag
+    std::vector<Clip> clipboard;   // starts relative to the earliest copied clip
+    QHash<QString, QPixmap> thumbs;
+};

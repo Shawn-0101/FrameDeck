@@ -1,0 +1,194 @@
+#include "inspector.h"
+#include "media.h"
+#include <QtWidgets>
+#include <cmath>
+#include <cstdio>
+
+static int fails = 0;
+#define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++fails; } } while (0)
+#define NEAR(a, b) CHECK(std::abs((a) - (b)) < 1e-6)
+#define FIND(var, Type, name) auto* var = in.findChild<Type*>(name); if (!var) { std::printf("FAIL line %d: no widget %s\n", __LINE__, name); return 1; }
+
+int main(int argc, char** argv) {
+    qputenv("QT_QPA_PLATFORM", "offscreen");
+    QApplication app(argc, argv);
+    useDataTemp();
+
+    Timeline tl;
+    tl.clips.push_back(Clip::media(ClipKind::Video, "a.mp4", 10, 0, 0));    // 0
+    tl.clips.push_back(Clip::media(ClipKind::Video, "b.mp4", 10, 10, 0));   // 1, touches 0
+    tl.clips.push_back(Clip::media(ClipKind::Image, "i.png", 5, 0, 1));     // 2
+    tl.clips.push_back(Clip::media(ClipKind::Audio, "s.wav", 10, 0, 3));    // 3
+    Clip t; t.kind = ClipKind::Text; t.still = true; t.out = 3; t.track = 2;
+    tl.clips.push_back(t);                                                  // 4
+
+    Inspector in(&tl);
+    int commits = 0, changes = 0;
+    Timeline last;
+    in.commit = [&](Timeline b) { ++commits; last = std::move(b); };
+    QObject::connect(&in, &Inspector::changed, [&] { ++changes; });
+
+    // video clip: spin box edit
+    in.showClip(0);
+    CHECK(commits == 0);
+    FIND(xSpin, QDoubleSpinBox, "xSpin");
+    xSpin->setValue(10);
+    NEAR(tl.clips[0].tf.x, 0.1);
+    CHECK(changes == 1 && commits == 1);
+    NEAR(last.clips[0].tf.x, 0);
+
+    // slider drag: live changes, one commit on release
+    FIND(op, QSlider, "opacitySlider");
+    emit op->sliderPressed();
+    op->setValue(50);
+    op->setValue(60);
+    CHECK(changes == 3 && commits == 1);
+    NEAR(tl.clips[0].tf.opacity, 0.6);
+    emit op->sliderReleased();
+    CHECK(commits == 2);
+    NEAR(last.clips[0].tf.opacity, 1);
+
+    // colour preset, crop, mute
+    FIND(look, QComboBox, "colorPreset");
+    look->setCurrentIndex(1);
+    NEAR(tl.clips[0].color.saturation, 0);
+    CHECK(commits == 3);
+    in.showClip(0);
+    FIND(cropL, QDoubleSpinBox, "cropLSpin");
+    cropL->setValue(20);
+    NEAR(tl.clips[0].tf.cropL, 0.2);
+    FIND(mute, QCheckBox, "muted");
+    mute->setChecked(true);
+    CHECK(tl.clips[0].muted && commits == 5);
+
+    // speed: overlap refused, valid change accepted
+    FIND(sp, QDoubleSpinBox, "speedSpin");
+    sp->setValue(0.5);                                   // 20 s long, next clip starts at 10 s
+    NEAR(tl.clips[0].speed, 1);
+    NEAR(sp->value(), 1);
+    CHECK(commits == 5);
+    CHECK(!in.findChild<QLabel*>("speedMsg")->text().isEmpty());
+    sp->setValue(2);
+    NEAR(tl.clips[0].length(), 5);
+    CHECK(commits == 6);
+
+    // reset restores defaults
+    in.findChild<QPushButton*>("resetTransform")->click();
+    NEAR(tl.clips[0].tf.x, 0);
+    NEAR(tl.clips[0].tf.opacity, 1);
+    CHECK(commits == 7);
+    NEAR(last.clips[0].tf.x, 0.1);
+    CHECK(tl.clips[0].tf.cropL > 0.19);                  // crop has its own reset
+
+    // transition only with a neighbour (undo the speed-up so the clips touch again)
+    tl.clips[0].speed = 1;
+    in.showClip(0);
+    CHECK(!in.findChild<QComboBox*>("transitionType"));
+    in.showClip(1);
+    FIND(tt, QComboBox, "transitionType");
+    tt->setCurrentIndex(1);
+    CHECK(tl.clips[1].transition == Transition::Crossfade && commits == 8);
+
+    // image: no speed, no audio
+    in.showClip(2);
+    CHECK(!in.findChild<QDoubleSpinBox*>("speedSpin") && !in.findChild<QDoubleSpinBox*>("volumeSpin"));
+    FIND(sc, QDoubleSpinBox, "scaleSpin");
+    sc->setValue(150);
+    NEAR(tl.clips[2].tf.scale, 1.5);
+    CHECK(commits == 9);
+
+    // audio clip
+    in.showClip(3);
+    CHECK(!in.findChild<QDoubleSpinBox*>("xSpin"));
+    FIND(vol, QDoubleSpinBox, "volumeSpin");
+    vol->setValue(50);
+    NEAR(tl.clips[3].volume, 0.5);
+    FIND(fi, QDoubleSpinBox, "fadeInSpin");
+    fi->setValue(1.5);
+    NEAR(tl.clips[3].fadeIn, 1.5);
+    CHECK(in.findChild<QDoubleSpinBox*>("speedSpin") && commits == 11);
+
+    // text clip: typing is one undo step, committed on focus out
+    in.showClip(4);
+    FIND(te, QPlainTextEdit, "text");
+    te->setPlainText("hello");
+    CHECK(tl.clips[4].text == "hello" && commits == 11);
+    QFocusEvent fo(QEvent::FocusOut);
+    QApplication::sendEvent(te, &fo);
+    CHECK(commits == 12 && last.clips[4].text.isEmpty());
+    FIND(bold, QCheckBox, "bold");
+    bold->setChecked(false);
+    CHECK(!tl.clips[4].style.bold && commits == 13);
+    FIND(ts, QDoubleSpinBox, "textSizeSpin");
+    ts->setValue(10);
+    NEAR(tl.clips[4].style.size, 0.1);
+    CHECK(in.findChild<QDoubleSpinBox*>("xSpin"));        // text has Transform
+
+    // selecting never commits
+    const int before = commits;
+    in.showClip(0); in.showClip(1); in.showClip(-1);
+    CHECK(commits == before);
+
+    // project
+    FIND(cv, QComboBox, "canvasPreset");
+    cv->setCurrentIndex(1);
+    CHECK(tl.width == 1080 && tl.height == 1920 && commits == before + 1);
+    CHECK(last.width == 1920);
+    FIND(fps, QComboBox, "fps");
+    fps->setCurrentIndex(4);
+    NEAR(tl.fps, 60);
+    in.findChild<QPushButton*>("resetProject")->click();
+    CHECK(tl.width == 1920 && tl.height == 1080 && tl.fps == 30);
+
+    // effects
+    in.showClip(0);
+    FIND(blurSpin, QDoubleSpinBox, "blurSpin");
+    const int c0 = commits;
+    blurSpin->setValue(40);
+    NEAR(tl.clips[0].fx.blur, 0.4);
+    CHECK(commits == c0 + 1);
+    NEAR(last.clips[0].fx.blur, 0);
+    FIND(shp, QSlider, "sharpenSlider");
+    emit shp->sliderPressed();
+    shp->setValue(30);
+    shp->setValue(50);
+    CHECK(commits == c0 + 1);
+    emit shp->sliderReleased();
+    NEAR(tl.clips[0].fx.sharpen, 0.5);
+    CHECK(commits == c0 + 2);
+    FIND(vg, QDoubleSpinBox, "vignetteSpin");
+    vg->setValue(25);
+    NEAR(tl.clips[0].fx.vignette, 0.25);
+    FIND(ck, QCheckBox, "chromaKey");
+    ck->setChecked(true);
+    CHECK(tl.clips[0].fx.chromaKey && commits == c0 + 4);
+    in.findChild<QPushButton*>("pickBlue")->click();
+    CHECK(tl.clips[0].fx.keyColor == QColor(0, 0, 255) && commits == c0 + 5);
+    in.findChild<QPushButton*>("pickGreen")->click();
+    CHECK(tl.clips[0].fx.keyColor == QColor(0, 255, 0));
+    FIND(ks, QDoubleSpinBox, "keySimilaritySpin");
+    ks->setValue(50);
+    NEAR(tl.clips[0].fx.keySimilarity, 0.5);
+    FIND(kb, QDoubleSpinBox, "keyBlendSpin");
+    kb->setValue(20);
+    NEAR(tl.clips[0].fx.keyBlend, 0.2);
+    CHECK(in.findChild<QPushButton*>("keyColor") && in.findChild<QPushButton*>("lutChoose"));
+    tl.clips[0].fx.lut = "x.cube";
+    in.showClip(0);
+    FIND(ls, QDoubleSpinBox, "lutStrengthSpin");
+    ls->setValue(50);
+    NEAR(tl.clips[0].fx.lutStrength, 0.5);
+    const int c1 = commits;
+    in.findChild<QPushButton*>("lutClear")->click();
+    CHECK(tl.clips[0].fx.lut.isEmpty() && commits == c1 + 1);
+    in.findChild<QPushButton*>("resetEffects")->click();
+    CHECK(tl.clips[0].fx.isIdentity() && tl.clips[0].fx.lutStrength == 1 && commits == c1 + 2);
+    CHECK(tl.clips[0].color.saturation == 0);            // colour untouched by the effects reset
+    in.showClip(3);
+    CHECK(!in.findChild<QDoubleSpinBox*>("blurSpin"));   // audio: no effects
+    in.showClip(0);
+
+    if (fails) return 1;
+    std::puts("inspector_test OK");
+    return 0;
+}

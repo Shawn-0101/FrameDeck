@@ -1,0 +1,216 @@
+#include "media.h"
+#include "../src/project.h"
+#include <QColor>
+#include <QFile>
+#include <QIODevice>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QString>
+#include <QTemporaryDir>
+#include <cstdio>
+
+#define CHECK(x) do { if (!(x)) { std::printf("FAIL line %d: %s\n", __LINE__, #x); return 1; } } while (0)
+#define CHECK_ERR(x) do { if (!(x)) { std::printf("FAIL line %d: %s (%s)\n", __LINE__, #x, qPrintable(err)); return 1; } } while (0)
+#define FIELD(f) do { if (!(a.f == b.f)) return differs(#f); } while (0)
+
+namespace {
+
+bool differs(const char* what) { std::printf("  differs: %s\n", what); return false; }
+
+bool same(const Transform& a, const Transform& b) {
+    FIELD(x); FIELD(y); FIELD(scale); FIELD(rotation); FIELD(opacity);
+    FIELD(cropL); FIELD(cropT); FIELD(cropR); FIELD(cropB);
+    return true;
+}
+
+bool same(const ColorAdjust& a, const ColorAdjust& b) {
+    FIELD(brightness); FIELD(contrast); FIELD(saturation); FIELD(temperature);
+    return true;
+}
+
+bool same(const Effects& a, const Effects& b) {
+    FIELD(blur); FIELD(sharpen); FIELD(vignette); FIELD(chromaKey); FIELD(keyColor);
+    FIELD(keySimilarity); FIELD(keyBlend); FIELD(lut); FIELD(lutStrength);
+    return true;
+}
+
+bool same(const TextStyle& a, const TextStyle& b) {
+    FIELD(font); FIELD(size); FIELD(color); FIELD(bold); FIELD(outline); FIELD(outlineWidth); FIELD(box);
+    return true;
+}
+
+bool same(const Clip& a, const Clip& b) {
+    FIELD(kind); FIELD(path); FIELD(in); FIELD(out); FIELD(start); FIELD(track); FIELD(srcDur);
+    FIELD(speed); FIELD(still); FIELD(volume); FIELD(muted); FIELD(fadeIn); FIELD(fadeOut);
+    if (!same(a.tf, b.tf) || !same(a.color, b.color) || !same(a.fx, b.fx)) return false;
+    FIELD(transition); FIELD(transitionDur); FIELD(text);
+    return same(a.style, b.style);
+}
+
+bool same(const Track& a, const Track& b) {
+    FIELD(kind); FIELD(muted); FIELD(hidden); FIELD(locked);
+    return true;
+}
+
+bool same(const Timeline& a, const Timeline& b) {
+    FIELD(width); FIELD(height); FIELD(fps); FIELD(background); FIELD(markers);
+    if (a.tracks.size() != b.tracks.size()) return differs("tracks.size");
+    for (std::size_t i = 0; i < a.tracks.size(); ++i)
+        if (!same(a.tracks[i], b.tracks[i])) { std::printf("  at track %zu\n", i); return false; }
+    if (a.clips.size() != b.clips.size()) return differs("clips.size");
+    for (std::size_t i = 0; i < a.clips.size(); ++i)
+        if (!same(a.clips[i], b.clips[i])) { std::printf("  at clip %zu\n", i); return false; }
+    return true;
+}
+
+// Every field of model.h set to a non-default value.
+Timeline sample() {
+    Timeline t;
+    t.width = 1280;
+    t.height = 720;
+    t.fps = 29.97;
+    t.background = QColor(12, 34, 56, 200);
+    t.markers = {1.5, 4.25, 12.125};
+    t.tracks = {{TrackKind::Visual, true, false, false},
+                {TrackKind::Visual, false, true, false},
+                {TrackKind::Visual, false, false, true},
+                {TrackKind::Audio, false, false, true},
+                {TrackKind::Audio, false, true, false}};
+
+    // Video on the main track with every transform, colour and audio setting changed.
+    Clip a = Clip::media(ClipKind::Video, QString::fromUtf8(u8"D:/media/Song \u266A 01.mp4"), 12.5, 0.75, 0);
+    a.in = 1.25; a.out = 9.5; a.speed = 1.5;
+    a.volume = 0.5; a.muted = true; a.fadeIn = 0.3; a.fadeOut = 0.7;
+    a.tf.x = 0.1; a.tf.y = -0.2; a.tf.scale = 1.5; a.tf.rotation = 33.5; a.tf.opacity = 0.8;
+    a.tf.cropL = 0.05; a.tf.cropT = 0.1; a.tf.cropR = 0.15; a.tf.cropB = 0.2;
+    a.color.brightness = 0.25; a.color.contrast = 1.3; a.color.saturation = 0.6; a.color.temperature = -0.4;
+    a.fx.blur = 0.35; a.fx.sharpen = 0.45; a.fx.vignette = 0.55; a.fx.chromaKey = true;
+    a.fx.keyColor = QColor(10, 20, 250); a.fx.keySimilarity = 0.42; a.fx.keyBlend = 0.17;
+    a.fx.lut = QString::fromUtf8(u8"D:/luts/film \u00E9.cube"); a.fx.lutStrength = 0.65;
+    a.transition = Transition::Crossfade; a.transitionDur = 0.75;
+    a.style.font = "Arial"; a.style.size = 0.1; a.style.color = QColor(255, 200, 0, 128);
+    a.style.bold = false; a.style.outline = QColor(10, 20, 30, 40); a.style.outlineWidth = 0.01;
+    a.style.box = QColor(1, 2, 3, 4);
+
+    // Image freeze frame on track 1 with a fade-to-black transition.
+    Clip b = Clip::media(ClipKind::Image, QString::fromUtf8(u8"D:/media/cover \u00E9.png"), 0, 10, 1);
+    b.in = 2; b.out = 7; b.transition = Transition::FadeBlack; b.transitionDur = 1.5;
+    b.tf.rotation = -90; b.tf.opacity = 0.5; b.tf.scale = 0.6;
+    b.color.saturation = 0; b.color.contrast = 0.5;
+
+    // Audio clip, slowed down, with fades and volume above 1.
+    Clip c = Clip::media(ClipKind::Audio, QString::fromUtf8(u8"D:/media/score.mp3"), 60, 4, 3);
+    c.in = 3; c.out = 30; c.speed = 0.5; c.volume = 1.8; c.fadeIn = 2; c.fadeOut = 1.25;
+
+    // Text clip with newline and unicode, full style, wipe transition.
+    Clip d;
+    d.kind = ClipKind::Text;
+    d.start = 12; d.in = 0; d.out = 4; d.still = true; d.track = 2;
+    d.text = QString::fromUtf8(u8"Song \u266A 2026\nsecond line");
+    d.transition = Transition::WipeLeft; d.transitionDur = 0.25;
+    d.style.font = "Georgia"; d.style.size = 0.12; d.style.color = QColor(255, 0, 128, 255);
+    d.style.bold = false; d.style.outline = QColor(0, 255, 0, 200); d.style.outlineWidth = 0.02;
+    d.style.box = QColor(5, 5, 5, 160);
+
+    // Freeze frame of video on track 0, default transition (None).
+    Clip e = Clip::media(ClipKind::Video, "D:/media/clip02.mp4", 8, 20, 0);
+    e.still = true; e.in = 3; e.out = 5;
+
+    // Video on the overlay track, slide transition, double speed, temperature and offset.
+    Clip f = Clip::media(ClipKind::Video, "D:/media/overlay.mov", 9, 22, 1);
+    f.speed = 2; f.transition = Transition::SlideLeft; f.transitionDur = 2;
+    f.color.temperature = 1; f.tf.x = -0.25; f.muted = true;
+
+    t.clips = {a, b, c, d, e, f};
+    return t;
+}
+
+QJsonObject parse(const char* text) { return QJsonDocument::fromJson(QByteArray(text)).object(); }
+
+// A rejected load must report an error and leave the target Timeline exactly as it was.
+bool rejected(const char* label, const char* json) {
+    Timeline tl = sample();
+    const Timeline before = sample();
+    QString err;
+    if (fromJson(parse(json), tl, &err) || err.isEmpty() || !same(tl, before)) {
+        std::printf("  %s: not rejected cleanly (error: %s)\n", label, qPrintable(err));
+        return false;
+    }
+    std::printf("  rejected %s: %s\n", label, qPrintable(err));
+    return true;
+}
+
+} // namespace
+
+int main() {
+    useDataTemp();
+    const Timeline full = sample();
+    const QJsonObject json = toJson(full);
+    CHECK(json.value("version").toInt() == 1);
+    CHECK(json.value("background").toString() == QLatin1String("#c80c2238"));
+    CHECK(json.value("clips").toArray().at(0).toObject().value("transition").toString() == QLatin1String("crossfade"));
+
+    QTemporaryDir dir;
+    CHECK(dir.isValid());
+    QString err;
+    const QString path = dir.filePath("sample.fdproj");
+    CHECK_ERR(saveProject(full, path, &err));
+    Timeline loaded;
+    CHECK_ERR(loadProject(path, loaded, &err));
+    CHECK(same(loaded, full));
+    std::puts("  full save/load identical");
+
+    // Only the version: every field keeps its model.h default.
+    CHECK_ERR(fromJson(parse("{\"version\":1}"), loaded, &err));
+    CHECK(same(loaded, Timeline()));
+    std::puts("  {version:1} gives default timeline");
+
+    // Missing fields keep defaults; present fields are read.
+    Timeline p;
+    CHECK_ERR(fromJson(parse("{\"version\":1,\"width\":800,\"clips\":[{\"kind\":\"text\",\"text\":\"hi\",\"track\":0,\"tf\":{\"x\":0.5}}]}"), p, &err));
+    CHECK(p.width == 800 && p.height == 1080 && p.fps == 30);
+    CHECK(p.tracks.size() == 5 && p.markers.empty());
+    CHECK(p.clips.size() == 1);
+    const Clip& c = p.clips[0];
+    CHECK(c.kind == ClipKind::Text && c.text == QLatin1String("hi"));
+    CHECK(c.tf.x == 0.5 && c.tf.scale == 1 && c.speed == 1);
+    CHECK(c.transition == Transition::None && c.style.font == QLatin1String("Segoe UI"));
+    CHECK(c.fx.isIdentity() && c.fx.keyColor == QColor(0, 255, 0) && c.fx.lutStrength == 1);   // old file: no "fx"
+    std::puts("  missing fields keep defaults");
+
+    // Rejected loads: error text set, target unchanged.
+    CHECK(rejected("track index out of range", "{\"version\":1,\"clips\":[{\"track\":9}]}"));
+    CHECK(rejected("video clip on an audio track", "{\"version\":1,\"clips\":[{\"track\":3}]}"));
+    CHECK(rejected("fps 0", "{\"version\":1,\"fps\":0}"));
+    CHECK(rejected("canvas 0x0", "{\"version\":1,\"width\":0,\"height\":0}"));
+    CHECK(rejected("audio clip on a visual track", "{\"version\":1,\"clips\":[{\"kind\":\"audio\",\"track\":0}]}"));
+    CHECK(rejected("track index after tracks replaced", "{\"version\":1,\"tracks\":[{\"kind\":\"visual\"}],\"clips\":[{\"track\":1}]}"));
+    CHECK(rejected("unknown clip kind", "{\"version\":1,\"clips\":[{\"kind\":\"movie\"}]}"));
+    CHECK(rejected("unknown transition", "{\"version\":1,\"clips\":[{\"transition\":\"spin\"}]}"));
+    CHECK(rejected("speed 0", "{\"version\":1,\"clips\":[{\"speed\":0}]}"));
+    CHECK(rejected("out before in", "{\"version\":1,\"clips\":[{\"in\":5,\"out\":2}]}"));
+    CHECK(rejected("wrong version", "{\"version\":2}"));
+    CHECK(rejected("missing version", "{}"));
+
+    // Not JSON, and a missing file.
+    const QString bad = dir.filePath("bad.fdproj");
+    QFile f(bad);
+    CHECK(f.open(QIODevice::WriteOnly));
+    f.write("this is not json {");
+    f.close();
+    Timeline tl = sample();
+    const Timeline before = sample();
+    err.clear();
+    CHECK(!loadProject(bad, tl, &err));
+    CHECK(err.contains("offset"));
+    CHECK(same(tl, before));
+    err.clear();
+    CHECK(!loadProject(dir.filePath("missing.fdproj"), tl, &err));
+    CHECK(!err.isEmpty());
+    CHECK(same(tl, before));
+    std::puts("  non-JSON and missing file rejected");
+
+    std::puts("project_test OK");
+    return 0;
+}

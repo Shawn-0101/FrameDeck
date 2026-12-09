@@ -1,0 +1,111 @@
+#include "../src/model.h"
+#include <cstdio>
+
+#define CHECK(x) do { if (!(x)) { std::printf("FAIL line %d: %s\n", __LINE__, #x); return 1; } } while (0)
+
+int main() {
+    Timeline tl;
+    tl.clips.push_back(Clip::media(ClipKind::Video, "a", 10, 0, 0));   // main 0..10
+    tl.clips.push_back(Clip::media(ClipKind::Video, "b", 8, 10, 0));   // main 10..18
+    CHECK(tl.duration() == 18);
+    CHECK(tl.trackEnd(0) == 18 && tl.trackEnd(1) == 0);
+    CHECK(tl.prevAdjacent(1) == 0 && tl.prevAdjacent(0) == -1);
+
+    // split, normal clip
+    CHECK(tl.split(0, 4));
+    CHECK(tl.clips.size() == 3);
+    CHECK(tl.clips[0].out == 4 && tl.clips[2].in == 4 && tl.clips[2].start == 4);
+    CHECK(!tl.split(0, 0.05));                         // too close to the edge
+
+    // speed: 2x clip of 10 s source lasts 5 s; split keeps source mapping
+    Clip f = Clip::media(ClipKind::Video, "f", 10, 30, 0);
+    f.speed = 2;
+    tl.clips.push_back(f);
+    CHECK(tl.clips[3].length() == 5 && tl.clips[3].srcAt(31) == 2);
+    CHECK(tl.split(3, 32));
+    CHECK(tl.clips[3].out == 4 && tl.clips[4].in == 4 && tl.clips[4].length() == 3);
+
+    // still (image / freeze frame)
+    Clip img = Clip::media(ClipKind::Image, "i.png", 0, 40, 0);
+    CHECK(img.still && img.length() == 5 && img.srcAt(43) == 0);
+    tl.clips.push_back(img);
+    CHECK(tl.split(5, 42));
+    CHECK(tl.clips[5].length() == 2 && tl.clips[6].length() == 3 && tl.clips[6].start == 42);
+
+    // stacking: overlay on track 1 covers main; hidden track does not
+    tl.clips.push_back(Clip::media(ClipKind::Video, "c", 3, 5, 1));   // 5..8
+    int c = int(tl.clips.size()) - 1;
+    CHECK(tl.topClipAt(6) == c);
+    CHECK(tl.visualStackAt(6).size() == 2 && tl.visualStackAt(6)[0] == 2);
+    tl.tracks[1].hidden = true;
+    CHECK(tl.topClipAt(6) == 2);
+    tl.tracks[1].hidden = false;
+    tl.clips.push_back(Clip::media(ClipKind::Audio, "m.mp3", 60, 0, 3));
+    CHECK(tl.topClipAt(1) == 0);                       // audio never in the picture
+
+    CHECK(tl.overlaps(0, 3, 5, -1));
+    CHECK(!tl.overlaps(0, 18, 19, -1));
+    CHECK(!tl.overlaps(0, 0, 4, 0));                   // ignores itself
+
+    // ripple delete pulls later clips on the same track only
+    Timeline r;
+    r.clips.push_back(Clip::media(ClipKind::Video, "a", 4, 0, 0));
+    r.clips.push_back(Clip::media(ClipKind::Video, "b", 4, 4, 0));
+    r.clips.push_back(Clip::media(ClipKind::Video, "c", 4, 6, 1));
+    r.rippleDelete(0);
+    CHECK(r.clips.size() == 2 && r.clips[0].start == 0 && r.clips[1].start == 6);
+
+    // freeze frame: split at 4, 2 s still of source frame 4, later clips on that track move right, other tracks not
+    Timeline z;
+    z.clips.push_back(Clip::media(ClipKind::Video, "a", 10, 0, 0));
+    z.clips.push_back(Clip::media(ClipKind::Video, "b", 5, 10, 0));
+    z.clips.push_back(Clip::media(ClipKind::Video, "o", 5, 12, 1));
+    CHECK(z.freezeFrame(0, 4));
+    CHECK(z.clips.size() == 5);
+    CHECK(z.clips[0].end() == 4 && z.clips[3].start == 6 && z.clips[3].in == 4 && z.clips[1].start == 12);
+    CHECK(z.clips[2].start == 12);
+    const Clip& fz = z.clips[4];
+    CHECK(fz.still && fz.in == 4 && fz.length() == 2 && fz.start == 4 && fz.track == 0 && fz.path == "a" && fz.muted);
+    CHECK(z.duration() == 17);
+    Timeline sp;                                       // 2x clip: frame at timeline 1 is source 2
+    Clip fast = Clip::media(ClipKind::Video, "f", 10, 0, 0);
+    fast.speed = 2;
+    sp.clips.push_back(fast);
+    CHECK(sp.freezeFrame(0, 1, 3) && sp.clips.back().in == 2 && sp.clips.back().length() == 3);
+    CHECK(!sp.freezeFrame(0, 0.02) && sp.clips.size() == 3);   // too close to the edge, nothing changed
+    sp.tracks[0].locked = true;
+    CHECK(!sp.freezeFrame(0, 0.5) && sp.clips.size() == 3);
+
+    // detach audio
+    Timeline d;
+    Clip v = Clip::media(ClipKind::Video, "v", 8, 3, 0);
+    v.in = 1; v.speed = 2; v.volume = 0.5; v.fadeIn = 0.3; v.fadeOut = 0.4;
+    d.clips.push_back(v);
+    int ai = d.detachAudio(0);
+    CHECK(ai == 1 && d.clips[0].muted && !d.clips[1].muted);
+    const Clip& au = d.clips[ai];
+    CHECK(au.kind == ClipKind::Audio && au.track == 3 && au.path == "v" && au.in == 1 && au.out == 8);
+    CHECK(au.start == 3 && au.speed == 2 && au.volume == 0.5 && au.fadeIn == 0.3 && au.fadeOut == 0.4);
+    d.clips.push_back(v);                              // same range on an overlay: audio track 3 is taken
+    d.clips.back().track = 1;
+    CHECK(d.detachAudio(2) == 3 && d.clips[3].track == 4);
+    d.clips.push_back(v);
+    d.clips.back().track = 2;
+    CHECK(d.detachAudio(4) == 5 && d.clips[5].track == 5 && d.trackCount() == 6 && d.tracks[5].kind == TrackKind::Audio);
+    d.tracks[0].locked = true;
+    CHECK(d.detachAudio(0) == -1 && d.clips.size() == 6);
+
+    // add text: first free visual track above Main, a new track when all are busy, locked tracks skipped
+    Timeline x;
+    x.clips.push_back(Clip::media(ClipKind::Video, "a", 20, 0, 0));
+    int ti = x.addText(2);
+    CHECK(ti == 1 && x.clips[ti].track == 1 && x.clips[ti].kind == ClipKind::Text && x.clips[ti].length() == 3);
+    CHECK(x.clips[ti].text == "Your text" && x.clips[ti].start == 2);
+    CHECK(x.clips[x.addText(4)].track == 2);           // 4..7 overlaps 2..5 on track 1
+    CHECK(x.clips[x.addText(4)].track == 5 && x.tracks[5].kind == TrackKind::Visual && x.trackCount() == 6);
+    x.tracks[1].locked = true;
+    CHECK(x.clips[x.addText(10)].track == 2);
+
+    std::puts("model_test OK");
+    return 0;
+}

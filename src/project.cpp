@@ -1,0 +1,343 @@
+#include "project.h"
+
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonParseError>
+#include <QSaveFile>
+#include <cmath>
+#include <cstddef>
+#include <utility>
+
+namespace {
+
+const std::pair<const char*, ClipKind> kClipKinds[] = {
+    {"video", ClipKind::Video}, {"image", ClipKind::Image}, {"audio", ClipKind::Audio}, {"text", ClipKind::Text}};
+const std::pair<const char*, TrackKind> kTrackKinds[] = {{"visual", TrackKind::Visual}, {"audio", TrackKind::Audio}};
+const std::pair<const char*, Transition> kTransitions[] = {
+    {"none", Transition::None}, {"crossfade", Transition::Crossfade}, {"fadeBlack", Transition::FadeBlack},
+    {"wipeLeft", Transition::WipeLeft}, {"slideLeft", Transition::SlideLeft}};
+
+template <typename E, std::size_t N>
+QString enumName(E v, const std::pair<const char*, E> (&table)[N]) {
+    for (const auto& p : table)
+        if (p.second == v) return QString::fromLatin1(p.first);
+    return {};
+}
+
+template <typename E, std::size_t N>
+bool parseEnum(const QString& s, const std::pair<const char*, E> (&table)[N], E& out) {
+    for (const auto& p : table)
+        if (s == QLatin1String(p.first)) { out = p.second; return true; }
+    return false;
+}
+
+QString argb(const QColor& c) { return c.name(QColor::HexArgb); }
+
+QJsonObject clipJson(const Clip& c) {
+    QJsonObject j;
+    j["kind"] = enumName(c.kind, kClipKinds);
+    j["path"] = c.path;
+    j["in"] = c.in;
+    j["out"] = c.out;
+    j["start"] = c.start;
+    j["track"] = c.track;
+    j["srcDur"] = c.srcDur;
+    j["speed"] = c.speed;
+    j["still"] = c.still;
+    j["volume"] = c.volume;
+    j["muted"] = c.muted;
+    j["fadeIn"] = c.fadeIn;
+    j["fadeOut"] = c.fadeOut;
+
+    QJsonObject tf;
+    tf["x"] = c.tf.x;
+    tf["y"] = c.tf.y;
+    tf["scale"] = c.tf.scale;
+    tf["rotation"] = c.tf.rotation;
+    tf["opacity"] = c.tf.opacity;
+    tf["cropL"] = c.tf.cropL;
+    tf["cropT"] = c.tf.cropT;
+    tf["cropR"] = c.tf.cropR;
+    tf["cropB"] = c.tf.cropB;
+    j["tf"] = tf;
+
+    QJsonObject color;
+    color["brightness"] = c.color.brightness;
+    color["contrast"] = c.color.contrast;
+    color["saturation"] = c.color.saturation;
+    color["temperature"] = c.color.temperature;
+    j["color"] = color;
+
+    QJsonObject fx;
+    fx["blur"] = c.fx.blur;
+    fx["sharpen"] = c.fx.sharpen;
+    fx["vignette"] = c.fx.vignette;
+    fx["chromaKey"] = c.fx.chromaKey;
+    fx["keyColor"] = argb(c.fx.keyColor);
+    fx["keySimilarity"] = c.fx.keySimilarity;
+    fx["keyBlend"] = c.fx.keyBlend;
+    fx["lut"] = c.fx.lut;
+    fx["lutStrength"] = c.fx.lutStrength;
+    j["fx"] = fx;
+
+    j["transition"] = enumName(c.transition, kTransitions);
+    j["transitionDur"] = c.transitionDur;
+    j["text"] = c.text;
+
+    QJsonObject style;
+    style["font"] = c.style.font;
+    style["size"] = c.style.size;
+    style["color"] = argb(c.style.color);
+    style["bold"] = c.style.bold;
+    style["outline"] = argb(c.style.outline);
+    style["outlineWidth"] = c.style.outlineWidth;
+    style["box"] = argb(c.style.box);
+    j["style"] = style;
+    return j;
+}
+
+// Each reader leaves its target alone when the key is absent, so defaults survive.
+// On a wrong JSON type it sets err and returns false.
+bool readNum(const QJsonObject& o, const char* key, double& v, QString& err) {
+    const QJsonValue x = o.value(key);
+    if (x.isUndefined()) return true;
+    if (!x.isDouble()) { err = QString("'%1' must be a number").arg(key); return false; }
+    v = x.toDouble();
+    return true;
+}
+
+bool readInt(const QJsonObject& o, const char* key, int& v, QString& err) {
+    double d = v;
+    if (!readNum(o, key, d, err)) return false;
+    if (d != std::trunc(d)) { err = QString("'%1' must be a whole number").arg(key); return false; }
+    v = int(d);
+    return true;
+}
+
+bool readBool(const QJsonObject& o, const char* key, bool& v, QString& err) {
+    const QJsonValue x = o.value(key);
+    if (x.isUndefined()) return true;
+    if (!x.isBool()) { err = QString("'%1' must be true or false").arg(key); return false; }
+    v = x.toBool();
+    return true;
+}
+
+bool readStr(const QJsonObject& o, const char* key, QString& v, QString& err) {
+    const QJsonValue x = o.value(key);
+    if (x.isUndefined()) return true;
+    if (!x.isString()) { err = QString("'%1' must be a string").arg(key); return false; }
+    v = x.toString();
+    return true;
+}
+
+bool readColor(const QJsonObject& o, const char* key, QColor& v, QString& err) {
+    const QJsonValue x = o.value(key);
+    if (x.isUndefined()) return true;
+    const QColor c(x.toString());
+    if (!x.isString() || !c.isValid()) { err = QString("'%1' must be a #AARRGGBB colour").arg(key); return false; }
+    v = c;
+    return true;
+}
+
+bool readObj(const QJsonObject& o, const char* key, QJsonObject& out, QString& err) {
+    const QJsonValue x = o.value(key);
+    if (x.isUndefined()) return true;
+    if (!x.isObject()) { err = QString("'%1' must be an object").arg(key); return false; }
+    out = x.toObject();
+    return true;
+}
+
+template <typename E, std::size_t N>
+bool readEnum(const QJsonObject& o, const char* key, E& v, const std::pair<const char*, E> (&table)[N], QString& err) {
+    const QJsonValue x = o.value(key);
+    if (x.isUndefined()) return true;
+    if (!x.isString() || !parseEnum(x.toString(), table, v)) {
+        err = QString("'%1' has unknown value %2").arg(key).arg(x.toVariant().toString());
+        return false;
+    }
+    return true;
+}
+
+bool parseTrack(const QJsonObject& o, Track& t, QString& err) {
+    return readEnum(o, "kind", t.kind, kTrackKinds, err) && readBool(o, "muted", t.muted, err)
+        && readBool(o, "hidden", t.hidden, err) && readBool(o, "locked", t.locked, err);
+}
+
+bool parseClip(const QJsonObject& o, Clip& c, QString& err) {
+    QJsonObject tf, color, fx, style;
+    return readEnum(o, "kind", c.kind, kClipKinds, err)
+        && readStr(o, "path", c.path, err)
+        && readNum(o, "in", c.in, err) && readNum(o, "out", c.out, err)
+        && readNum(o, "start", c.start, err) && readInt(o, "track", c.track, err)
+        && readNum(o, "srcDur", c.srcDur, err) && readNum(o, "speed", c.speed, err)
+        && readBool(o, "still", c.still, err)
+        && readNum(o, "volume", c.volume, err) && readBool(o, "muted", c.muted, err)
+        && readNum(o, "fadeIn", c.fadeIn, err) && readNum(o, "fadeOut", c.fadeOut, err)
+        && readObj(o, "tf", tf, err)
+        && readNum(tf, "x", c.tf.x, err) && readNum(tf, "y", c.tf.y, err)
+        && readNum(tf, "scale", c.tf.scale, err) && readNum(tf, "rotation", c.tf.rotation, err)
+        && readNum(tf, "opacity", c.tf.opacity, err)
+        && readNum(tf, "cropL", c.tf.cropL, err) && readNum(tf, "cropT", c.tf.cropT, err)
+        && readNum(tf, "cropR", c.tf.cropR, err) && readNum(tf, "cropB", c.tf.cropB, err)
+        && readObj(o, "color", color, err)
+        && readNum(color, "brightness", c.color.brightness, err)
+        && readNum(color, "contrast", c.color.contrast, err)
+        && readNum(color, "saturation", c.color.saturation, err)
+        && readNum(color, "temperature", c.color.temperature, err)
+        && readObj(o, "fx", fx, err)
+        && readNum(fx, "blur", c.fx.blur, err) && readNum(fx, "sharpen", c.fx.sharpen, err)
+        && readNum(fx, "vignette", c.fx.vignette, err) && readBool(fx, "chromaKey", c.fx.chromaKey, err)
+        && readColor(fx, "keyColor", c.fx.keyColor, err)
+        && readNum(fx, "keySimilarity", c.fx.keySimilarity, err) && readNum(fx, "keyBlend", c.fx.keyBlend, err)
+        && readStr(fx, "lut", c.fx.lut, err) && readNum(fx, "lutStrength", c.fx.lutStrength, err)
+        && readEnum(o, "transition", c.transition, kTransitions, err)
+        && readNum(o, "transitionDur", c.transitionDur, err)
+        && readStr(o, "text", c.text, err)
+        && readObj(o, "style", style, err)
+        && readStr(style, "font", c.style.font, err)
+        && readNum(style, "size", c.style.size, err)
+        && readColor(style, "color", c.style.color, err)
+        && readBool(style, "bold", c.style.bold, err)
+        && readColor(style, "outline", c.style.outline, err)
+        && readNum(style, "outlineWidth", c.style.outlineWidth, err)
+        && readColor(style, "box", c.style.box, err);
+}
+
+// Parses into a temporary Timeline, so a failure never touches the caller's data.
+bool parseTimeline(const QJsonObject& o, Timeline& t, QString& err) {
+    const QJsonValue version = o.value("version");
+    if (!version.isDouble() || version.toDouble() != 1) { err = "'version' must be 1"; return false; }
+    if (!readInt(o, "width", t.width, err) || !readInt(o, "height", t.height, err)
+        || !readNum(o, "fps", t.fps, err) || !readColor(o, "background", t.background, err))
+        return false;
+    if (t.width < 2 || t.height < 2 || t.width > 16384 || t.height > 16384) { err = "canvas size must be 2..16384 pixels"; return false; }
+    if (!(t.fps > 0 && t.fps <= 240)) { err = "fps must be between 0 and 240"; return false; }
+
+    if (o.contains("markers")) {
+        const QJsonValue m = o.value("markers");
+        if (!m.isArray()) { err = "'markers' must be an array"; return false; }
+        t.markers.clear();
+        const QJsonArray arr = m.toArray();
+        for (const QJsonValue& v : arr) {
+            if (!v.isDouble()) { err = "'markers' must contain numbers"; return false; }
+            t.markers.push_back(v.toDouble());
+        }
+    }
+
+    if (o.contains("tracks")) {
+        const QJsonValue v = o.value("tracks");
+        if (!v.isArray()) { err = "'tracks' must be an array"; return false; }
+        t.tracks.clear();
+        const QJsonArray arr = v.toArray();
+        for (const QJsonValue& item : arr) {
+            if (!item.isObject()) { err = "each track must be an object"; return false; }
+            Track tr;
+            if (!parseTrack(item.toObject(), tr, err)) return false;
+            t.tracks.push_back(tr);
+        }
+    }
+
+    if (o.contains("clips")) {
+        const QJsonValue v = o.value("clips");
+        if (!v.isArray()) { err = "'clips' must be an array"; return false; }
+        t.clips.clear();
+        const QJsonArray arr = v.toArray();
+        for (int i = 0; i < arr.size(); ++i) {
+            if (!arr[i].isObject()) { err = QString("clips[%1] must be an object").arg(i); return false; }
+            Clip c;
+            if (!parseClip(arr[i].toObject(), c, err)) { err = QString("clips[%1]: %2").arg(i).arg(err); return false; }
+            t.clips.push_back(c);
+        }
+    }
+
+    for (int i = 0; i < int(t.clips.size()); ++i) {
+        const Clip& c = t.clips[i];
+        if (c.track < 0 || c.track >= t.trackCount()) {
+            err = QString("clips[%1]: track %2 is not a track index (0..%3)").arg(i).arg(c.track).arg(t.trackCount() - 1);
+            return false;
+        }
+        if ((t.tracks[c.track].kind == TrackKind::Audio) != (c.kind == ClipKind::Audio)) {
+            err = QString("clips[%1]: clip kind does not match the kind of track %2").arg(i).arg(c.track);
+            return false;
+        }
+        if (!(c.speed > 0)) { err = QString("clips[%1]: speed must be greater than 0").arg(i); return false; }
+        if (c.out < c.in) { err = QString("clips[%1]: out is before in").arg(i); return false; }
+    }
+    return true;
+}
+
+} // namespace
+
+QJsonObject toJson(const Timeline& tl) {
+    QJsonObject o;
+    o["version"] = 1;
+    o["width"] = tl.width;
+    o["height"] = tl.height;
+    o["fps"] = tl.fps;
+    o["background"] = argb(tl.background);
+
+    QJsonArray markers;
+    for (double m : tl.markers) markers.append(m);
+    o["markers"] = markers;
+
+    QJsonArray tracks;
+    for (const Track& t : tl.tracks) {
+        QJsonObject j;
+        j["kind"] = enumName(t.kind, kTrackKinds);
+        j["muted"] = t.muted;
+        j["hidden"] = t.hidden;
+        j["locked"] = t.locked;
+        tracks.append(j);
+    }
+    o["tracks"] = tracks;
+
+    QJsonArray clips;
+    for (const Clip& c : tl.clips) clips.append(clipJson(c));
+    o["clips"] = clips;
+    return o;
+}
+
+bool fromJson(const QJsonObject& o, Timeline& tl, QString* error) {
+    Timeline t;
+    QString err;
+    if (!parseTimeline(o, t, err)) {
+        if (error) *error = err;
+        return false;
+    }
+    tl = t;
+    return true;
+}
+
+bool saveProject(const Timeline& tl, const QString& path, QString* error) {
+    QSaveFile f(path);
+    if (!f.open(QIODevice::WriteOnly)) {
+        if (error) *error = QString("cannot write %1: %2").arg(path, f.errorString());
+        return false;
+    }
+    const QByteArray bytes = QJsonDocument(toJson(tl)).toJson(QJsonDocument::Indented);
+    if (f.write(bytes) != bytes.size() || !f.commit()) {
+        if (error) *error = QString("cannot save %1: %2").arg(path, f.errorString());
+        return false;
+    }
+    return true;
+}
+
+bool loadProject(const QString& path, Timeline& tl, QString* error) {
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        if (error) *error = QString("cannot read %1: %2").arg(path, f.errorString());
+        return false;
+    }
+    QJsonParseError pe;
+    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &pe);
+    if (pe.error != QJsonParseError::NoError) {
+        if (error) *error = QString("%1: JSON parse error at offset %2: %3").arg(path).arg(pe.offset).arg(pe.errorString());
+        return false;
+    }
+    if (!doc.isObject()) {
+        if (error) *error = QString("%1: top level is not a JSON object").arg(path);
+        return false;
+    }
+    return fromJson(doc.object(), tl, error);
+}

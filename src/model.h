@@ -1,0 +1,123 @@
+#pragma once
+#include <QColor>
+#include <QString>
+#include <vector>
+
+// The project data. Everything the preview shows and the export renders comes from here.
+// Times are seconds. Canvas positions are fractions of the canvas size.
+
+enum class ClipKind { Video, Image, Audio, Text };
+enum class TrackKind { Visual, Audio };
+enum class Transition { None, Crossfade, FadeBlack, WipeLeft, SlideLeft };
+
+// Identity = media fitted inside the canvas (keep aspect) and centred.
+struct Transform {
+    double x = 0, y = 0;                              // centre offset, fraction of canvas width / height
+    double scale = 1, rotation = 0, opacity = 1;      // rotation in degrees, clockwise
+    double cropL = 0, cropT = 0, cropR = 0, cropB = 0; // fraction of the source cut off each side
+};
+
+struct ColorAdjust {
+    double brightness = 0;   // -1..1, 0 = none
+    double contrast = 1;     // 0..2
+    double saturation = 1;   // 0..2, 0 = grey
+    double temperature = 0;  // -1 (cool) .. 1 (warm)
+    bool isIdentity() const { return brightness == 0 && contrast == 1 && saturation == 1 && temperature == 0; }
+};
+
+// Filters applied after colour adjust, with FFmpeg libavfilter. Sizes are relative to the canvas, so the
+// small preview and the full-size export look the same.
+struct Effects {
+    double blur = 0;                    // 0..1, 1 = radius of 2 % of the canvas height
+    double sharpen = 0;                 // 0..1
+    double vignette = 0;                // 0..1
+    bool chromaKey = false;             // green screen: pixels near keyColor become transparent
+    QColor keyColor = QColor(0, 255, 0);
+    double keySimilarity = 0.3;         // 0..1, how far from keyColor still counts as key
+    double keyBlend = 0.1;              // 0..1, soft edge
+    QString lut;                        // .cube colour preset file, empty = none
+    double lutStrength = 1;             // 0..1, mix with the original
+    bool isIdentity() const { return blur == 0 && sharpen == 0 && vignette == 0 && !chromaKey && lut.isEmpty(); }
+};
+
+struct TextStyle {
+    QString font = "Segoe UI";
+    double size = 0.08;                 // fraction of canvas height
+    QColor color = Qt::white;
+    bool bold = true;
+    QColor outline = Qt::black;
+    double outlineWidth = 0.004;        // fraction of canvas height, 0 = none
+    QColor box = QColor(0, 0, 0, 0);    // background box, alpha 0 = none
+};
+
+struct Clip {
+    ClipKind kind = ClipKind::Video;
+    QString path;            // media file (empty for Text)
+    double in = 0, out = 0;  // source range; for still clips out-in is the length and `in` is the frame shown
+    double start = 0;        // position on the timeline
+    int track = 0;           // index into Timeline::tracks
+    double srcDur = 0;       // source length (trim limit); 0 = unlimited (images, text)
+    double speed = 1;        // Video / Audio; audio pitch follows the speed
+    bool still = false;      // freeze frame, image or text: show source time `in` for out-in seconds
+
+    double volume = 1;       // audio of this clip (Video or Audio), 0..2
+    bool muted = false;
+    double fadeIn = 0, fadeOut = 0;   // audio fades, seconds
+
+    Transform tf;
+    ColorAdjust color;
+    Effects fx;
+
+    // Transition into this clip from the clip that ends at `start` on the same track,
+    // centred on the cut (each side holds its edge frame if it has no media beyond the cut).
+    Transition transition = Transition::None;
+    double transitionDur = 0.5;
+
+    QString text;            // Text clips
+    TextStyle style;
+
+    // Whole source file placed at `start`. Images get 5 s, unlimited trim.
+    static Clip media(ClipKind kind, const QString& path, double dur, double start, int track) {
+        Clip c;
+        c.kind = kind; c.path = path; c.start = start; c.track = track;
+        if (kind == ClipKind::Image) { c.still = true; c.out = 5; }
+        else { c.out = dur; c.srcDur = dur; }
+        return c;
+    }
+
+    double length() const { return still ? out - in : (out - in) / speed; }
+    double end() const { return start + length(); }
+    double srcAt(double t) const { return still ? in : in + (t - start) * speed; }
+    bool visual() const { return kind != ClipKind::Audio; }
+};
+
+struct Track {
+    TrackKind kind = TrackKind::Visual;
+    bool muted = false, hidden = false, locked = false;
+};
+
+struct Timeline {
+    std::vector<Clip> clips;
+    std::vector<Track> tracks{{TrackKind::Visual}, {TrackKind::Visual}, {TrackKind::Visual},
+                              {TrackKind::Audio}, {TrackKind::Audio}};   // 0 = main video track
+    int width = 1920, height = 1080;    // canvas = export size
+    double fps = 30;
+    QColor background = Qt::black;
+    std::vector<double> markers;
+
+    int trackCount() const { return int(tracks.size()); }
+    double duration() const;
+    double trackEnd(int track) const;
+    int firstTrack(TrackKind kind) const;             // -1 if none
+    int clipAt(int track, double t) const;            // -1 if none
+    int topClipAt(double t) const;                    // highest visible visual track wins
+    std::vector<int> visualStackAt(double t) const;   // visual clips covering t, bottom track first
+    int prevAdjacent(int index) const;                // clip on the same track ending at clips[index].start, or -1
+    bool overlaps(int track, double start, double end, int ignore) const;
+    bool split(int index, double t);
+    void rippleDelete(int index);                     // remove and pull later clips on that track left
+    // Each returns -1 / false and changes nothing when the clip's track is locked (or the clip does not fit).
+    int addText(double t);                            // 3 s text on the first free visual track above Main; returns its index
+    bool freezeFrame(int index, double t, double len = 2);   // split at t, insert a `len` s still of that frame, push later clips right
+    int detachAudio(int index);                       // audio copy on the first free audio track, video muted; returns the new clip index
+};

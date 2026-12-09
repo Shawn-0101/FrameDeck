@@ -1,0 +1,44 @@
+cmake_minimum_required(VERSION 3.21)
+project(FrameDeck LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_AUTOMOC ON)
+
+find_package(Qt6 REQUIRED COMPONENTS Widgets Concurrent Multimedia Test)
+
+# Data folder for deps/, cache/ (proxies, thumbnails), tmp/ and testmedia/. Default: the folder above the sources.
+get_filename_component(_fd_parent "${CMAKE_SOURCE_DIR}/.." ABSOLUTE)
+set(FD_DATA_DIR "${_fd_parent}" CACHE PATH "FrameDeck data folder (deps, cache, tmp, testmedia)")
+set(FFMPEG_DIR "${FD_DATA_DIR}/deps/ffmpeg-8.1" CACHE PATH "FFmpeg shared dev build")
+
+# Everything except the window: shared by the app and the tests.
+add_library(fdcore STATIC
+    src/model.cpp src/media.cpp src/library.cpp src/audio.cpp src/compositor.cpp
+    src/exporter.cpp src/project.cpp src/playback.cpp)
+target_include_directories(fdcore PUBLIC ${FFMPEG_DIR}/include src)
+target_compile_definitions(fdcore PUBLIC FD_DATA_DIR="${FD_DATA_DIR}")
+target_link_directories(fdcore PUBLIC ${FFMPEG_DIR}/lib)
+target_link_libraries(fdcore PUBLIC Qt6::Gui Qt6::Concurrent Qt6::Multimedia avformat avcodec avfilter avutil swscale swresample)
+
+# FFmpeg DLLs + ffmpeg.exe (proxies, export) next to every exe; all targets share one build folder.
+file(GLOB FFMPEG_RUNTIME "${FFMPEG_DIR}/bin/*.dll" "${FFMPEG_DIR}/bin/ffmpeg.exe")
+add_custom_command(TARGET fdcore POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${FFMPEG_RUNTIME} ${CMAKE_BINARY_DIR})
+
+add_executable(FrameDeck WIN32 src/main.cpp src/dialogs.cpp src/timeline.cpp src/inspector.cpp)
+target_link_libraries(FrameDeck PRIVATE fdcore Qt6::Widgets)
+
+foreach(t model_test pipeline_test audio_test compositor_test project_test library_test)
+    add_executable(${t} tests/${t}.cpp)
+    target_link_libraries(${t} PRIVATE fdcore)
+endforeach()
+
+add_executable(inspector_test tests/inspector_test.cpp src/inspector.cpp)
+target_link_libraries(inspector_test PRIVATE fdcore Qt6::Widgets)
+
+add_executable(timeline_test tests/timeline_test.cpp src/timeline.cpp)
+target_link_libraries(timeline_test PRIVATE fdcore Qt6::Widgets Qt6::Test)
+
+add_executable(app_test tests/app_test.cpp src/dialogs.cpp)
+target_link_libraries(app_test PRIVATE fdcore Qt6::Widgets Qt6::Test)

@@ -1,0 +1,711 @@
+#include "audio.h"
+#include "dialogs.h"
+#include "library.h"
+#include "media.h"
+#include "model.h"
+#include "playback.h"
+#include "inspector.h"
+#include "project.h"
+#include "timeline.h"
+#include <QtWidgets>
+#include <algorithm>
+#include <cmath>
+#include <deque>
+#define NOMINMAX
+#include <windows.h>
+
+// Frames are decoded at this widget's pixel size (pixelBox), so paintEvent draws them 1:1.
+// Letting Qt shrink a bigger frame instead aliases thin highlights into white specks.
+class PreviewWidget : public QWidget {
+public:
+    using QWidget::QWidget;
+    QImage img;
+    std::function<void()> onResize;
+    QSize pixelBox() const { return size() * devicePixelRatioF(); }
+protected:
+    void resizeEvent(QResizeEvent*) override { if (onResize) onResize(); }
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.fillRect(rect(), Qt::black);
+        if (img.isNull()) return;
+        p.setRenderHint(QPainter::SmoothPixmapTransform);   // only matters for a frame from before a resize
+        QSize s = img.size().scaled(size(), Qt::KeepAspectRatio);
+        p.drawImage(QRect(QPoint((width() - s.width()) / 2, (height() - s.height()) / 2), s), img);
+    }
+};
+
+// Media bin. Drags carry library indexes to the timeline.
+class MediaList : public QListWidget {
+public:
+    using QListWidget::QListWidget;
+protected:
+    QStringList mimeTypes() const override { return {"application/x-framedeck-media"}; }
+    QMimeData* mimeData(const QList<QListWidgetItem*>& items) const override {
+        QStringList ids;
+        for (auto* i : items) ids << QString::number(i->data(Qt::UserRole).toInt());
+        auto* md = new QMimeData;
+        md->setData("application/x-framedeck-media", ids.join(',').toUtf8());
+        return md;
+    }
+};
+
+// Video, image and audio files among the given paths; folders are searched recursively.
+static QStringList collectMedia(const QStringList& paths) {
+    QStringList out;
+    for (const QString& p : paths) {
+        QFileInfo fi(p);
+        if (fi.isDir()) {
+            QStringList found;
+            QDirIterator it(p, QDir::Files, QDirIterator::Subdirectories);
+            while (it.hasNext()) if (QString f = it.next(); mediaKindOf(f)) found << f;
+            found.sort(Qt::CaseInsensitive);
+            out << found;
+        } else if (mediaKindOf(fi.fileName())) {
+            out << fi.absoluteFilePath();
+        }
+    }
+    return out;
+}
+
+static const QString kProjectFilter = "FrameDeck project (*.fdproj)";
+
+class MainWindow : public QMainWindow {
+public:
+    MainWindow() {
+        resize(1400, 860);
+        setAcceptDrops(true);
+
+        preview = new PreviewWidget;
+        preview->setMinimumSize(480, 270);
+        preview->onResize = [this] { if (!playing) requestFrame(true); };   // re-decode at the new size
+        fullView = new PreviewWidget;                                        // F11: same frames, whole screen
+        fullView->setWindowFlag(Qt::Window);
+        fullView->onResize = preview->onResize;
+        new QShortcut(QKeySequence(Qt::Key_Escape), fullView, [this] { setFullPreview(false); });
+
+        bin = new MediaList;
+        bin->setViewMode(QListView::IconMode);
+        bin->setIconSize({128, 72});
+        bin->setGridSize({150, 110});
+        bin->setTextElideMode(Qt::ElideMiddle);      // long camera names keep their start and extension
+        bin->setResizeMode(QListView::Adjust);
+        bin->setMovement(QListView::Static);
+        bin->setUniformItemSizes(true);              // lets the view skip per-item layout
+        bin->setLayoutMode(QListView::Batched);
+        bin->setSelectionMode(QAbstractItemView::ExtendedSelection);
+        bin->setDragEnabled(true);
+        bin->setDragDropMode(QAbstractItemView::DragOnly);
+
+        timeline = new TimelineView(&tl, &lib);
+        timeline->commit = [this](Timeline b) { commit(std::move(b)); };
+
+        inspector = new Inspector(&tl);
+        inspector->commit = [this](Timeline b) { commit(std::move(b)); };
+        connect(inspector, &Inspector::changed, this, [this] { requestFrame(true); timeline->update(); });
+        connect(timeline, &TimelineView::selectionChanged, inspector, &Inspector::showClip);
+
+        auto* top = new QSplitter;
+        top->addWidget(bin);
+        top->addWidget(preview);
+        top->addWidget(inspector);
+        top->setStretchFactor(1, 2);
+        top->setStretchFactor(2, 0);
+        auto* split = new QSplitter(Qt::Vertical);
+        split->addWidget(top);
+        split->addWidget(timeline);
+        split->setStretchFactor(0, 3);
+        split->setStretchFactor(1, 2);
+        setCentralWidget(split);
+
+        timeLabel = new QLabel;
+        perfLabel = new QLabel;
+        proxyBox = new QWidget;
+        auto* pl = new QHBoxLayout(proxyBox);
+        pl->setContentsMargins(0, 0, 0, 0);
+        proxyBar = new QProgressBar;
+        proxyBar->setRange(0, 1000);
+        proxyBar->setTextVisible(false);
+        proxyBar->setFixedWidth(140);
+        proxyText = new QLabel;
+        pl->addWidget(proxyBar);
+        pl->addWidget(proxyText);
+        proxyBox->setToolTip("Large clips are converted to small preview copies so editing stays smooth. "
+                             "Export always uses the originals.");
+        proxyBox->hide();
+        statusBar()->addWidget(proxyBox);
+        statusBar()->addPermanentWidget(perfLabel);
+        statusBar()->addPermanentWidget(timeLabel);
+
+        auto* tb = addToolBar("Main");
+        tb->setMovable(false);
+        auto act = [&](const QString& name, const QKeySequence& ks, auto fn) {
+            QAction* a = tb->addAction(name);
+            a->setShortcut(ks);
+            a->setShortcutContext(Qt::ApplicationShortcut);
+            a->setToolTip(ks.isEmpty() ? name : name + "  (" + ks.toString(QKeySequence::NativeText) + ")");
+            connect(a, &QAction::triggered, this, fn);
+            return a;
+        };
+        act("New", QKeySequence("Ctrl+N"), [this] { newProject(); });
+        act("Open", QKeySequence("Ctrl+O"), [this] { openProject(); });
+        act("Save", QKeySequence("Ctrl+S"), [this] { saveProject(); });
+        act("Save As", QKeySequence("Ctrl+Shift+S"), [this] { saveProjectAs(); });
+        act("Import", QKeySequence("Ctrl+I"), [this] {
+            importFiles(QFileDialog::getOpenFileNames(this, "Import media", {}, mediaFilter()));
+        });
+        act("Play / Pause", QKeySequence("Space"), [this] { togglePlay(); });
+        act("Split", QKeySequence("S"), [this] { splitAtPlayhead(); });
+        act("Text", QKeySequence("T"), [this] { addTextAtPlayhead(); });
+        act("Freeze", {}, [this] { freezeAtPlayhead(); });
+        act("Detach audio", {}, [this] { detachSelected(); });
+        act("Delete", QKeySequence(QKeySequence::Delete), [this] { timeline->deleteSelected(); });
+        act("Ripple Delete", QKeySequence("Shift+Delete"), [this] { timeline->rippleDeleteSelected(); });
+        act("Undo", QKeySequence(QKeySequence::Undo), [this] { restore(undo, redo); });
+        act("Redo", QKeySequence("Ctrl+Y"), [this] { restore(redo, undo); });
+        act("Fit", QKeySequence("Shift+Z"), [this] { timeline->zoomToFit(); });
+        // Keyboard-only editing keys. A focused text field still gets its own keys first.
+        auto key = [&](const QKeySequence& ks, auto fn) { new QShortcut(ks, this, fn, Qt::ApplicationShortcut); };
+        key(QKeySequence("Ctrl+C"), [this] { timeline->copySelected(); });
+        key(QKeySequence("Ctrl+V"), [this] { timeline->paste(); });
+        key(QKeySequence("Ctrl+D"), [this] { timeline->duplicateSelected(); });
+        key(QKeySequence("Ctrl+A"), [this] { timeline->selectAll(); });
+        key(QKeySequence("M"), [this] { timeline->addMarker(); });
+        key(QKeySequence(Qt::Key_Plus), [this] { timeline->zoomIn(); });
+        key(QKeySequence(Qt::Key_Equal), [this] { timeline->zoomIn(); });
+        key(QKeySequence(Qt::Key_Minus), [this] { timeline->zoomOut(); });
+        key(QKeySequence(Qt::Key_Left), [this] { seekTo((std::ceil(playhead * tl.fps - 1e-6) - 1) / tl.fps); });
+        key(QKeySequence(Qt::Key_Right), [this] { seekTo((std::floor(playhead * tl.fps + 1e-6) + 1) / tl.fps); });
+        key(QKeySequence("Shift+Left"), [this] { seekTo(std::round((playhead - 1) * tl.fps) / tl.fps); });
+        key(QKeySequence("Shift+Right"), [this] { seekTo(std::round((playhead + 1) * tl.fps) / tl.fps); });
+        key(QKeySequence(Qt::Key_Home), [this] { seekTo(0); });
+        key(QKeySequence(Qt::Key_End), [this] { seekTo(tl.duration()); });
+        key(QKeySequence(Qt::Key_Up), [this] { seekTo(prevCut(tl, playhead)); });
+        key(QKeySequence(Qt::Key_Down), [this] { seekTo(nextCut(tl, playhead)); });
+        key(QKeySequence(Qt::Key_F11), [this] { setFullPreview(!fullView->isVisible()); });
+        auto* snapBox = new QCheckBox("Snap");
+        snapBox->setChecked(true);
+        snapBox->setToolTip("Snap clips to cuts, markers and the playhead  (N)");
+        tb->addWidget(snapBox);
+        connect(snapBox, &QCheckBox::toggled, this, [this](bool on) { timeline->setSnap(on); });
+        key(QKeySequence("N"), [snapBox] { snapBox->toggle(); });
+        act("Export", QKeySequence("Ctrl+E"), [this] { exportVideo(); });
+        auto* q = new QComboBox;                       // preview only; export is always full quality
+        q->addItems({"Preview: Full", "Preview: Half", "Preview: Quarter"});
+        q->setToolTip("Lower preview quality = smoother playback with many layers. Export is not affected.");
+        tb->addWidget(q);
+        connect(q, &QComboBox::currentIndexChanged, this, [this](int i) { quality = 1.0 / (1 << i); requestFrame(true); });
+
+        connect(&lib, &MediaLibrary::mediaReady, this, [this](int i) {
+            const Media& m = lib.at(i);
+            items[i]->setIcon(binIcon(m));
+            const char* kind = m.kind == ClipKind::Image ? "Image" : m.kind == ClipKind::Audio ? "Audio" : "Video";
+            items[i]->setToolTip(!m.ready ? m.path + "\n(could not read this file)"
+                                 : m.kind == ClipKind::Image ? QString("%1\n%2").arg(m.path, kind)
+                                 : QString("%1\n%2 · %3 s").arg(m.path, kind).arg(m.dur, 0, 'f', 2));
+            timeline->update();
+            drainAppendQueue();
+        });
+        connect(timeline, &TimelineView::filesDropped, this, [this](const QStringList& paths) {
+            for (int i : importFiles(collectMedia(paths))) appendQueue.push_back(i);
+            drainAppendQueue();
+        });
+        connect(&lib, &MediaLibrary::waveReady, this, [this](int i) {
+            items[i]->setIcon(binIcon(lib.at(i)));
+            timeline->update();
+        });
+        connect(&lib, &MediaLibrary::proxyProgress, this, [this](int i) { showProxy(i); });
+        connect(&lib, &MediaLibrary::proxyReady, this, [this] {
+            QHash<QString, QString> map;
+            for (int i = 0; i < lib.count(); ++i)
+                if (!lib.at(i).proxy.isEmpty()) map.insert(lib.at(i).path, lib.at(i).proxy);
+            renderer.setPathMap(map);
+            requestFrame(true);
+        });
+        connect(bin, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* it) {
+            appendToMain(it->data(Qt::UserRole).toInt());
+        });
+        connect(timeline, &TimelineView::seekRequested, this, [this](double t, bool exact) {
+            if (playing) togglePlay();
+            playhead = t;
+            requestFrame(exact);
+        });
+        connect(timeline, &TimelineView::edited, this, [this] { inspector->showClip(timeline->selected()); requestFrame(true); });
+        connect(&renderer, &PreviewRenderer::frameReady, this, [this](const QImage& img, qint64 ms) {
+            view()->img = img;
+            view()->update();
+            decodeMs = decodeMs * 0.9 + ms * 0.1;
+            ++shown;
+        });
+
+        timer.setTimerType(Qt::PreciseTimer);
+        timer.setInterval(16);
+        connect(&timer, &QTimer::timeout, this, [this] { tick(); });
+
+        auto* stats = new QTimer(this);
+        connect(stats, &QTimer::timeout, this, [this] {
+            perfLabel->setText(QString("preview %1 fps · decode %2 ms · files %3 · proxies %4/%5 · clips %6  ")
+                .arg(shown).arg(decodeMs, 0, 'f', 1).arg(lib.count()).arg(lib.proxiesDone())
+                .arg(lib.proxiesNeeded()).arg(tl.clips.size()));
+            shown = 0;
+            setProxyFocus();
+        });
+        stats->start(1000);
+
+        auto* autosave = new QTimer(this);
+        connect(autosave, &QTimer::timeout, this, [this] { if (modified) ::saveProject(tl, autosavePath(), nullptr); });
+        autosave->start(60000);
+
+        updateTitle();
+        renderer.start(QThread::LowPriority);
+        requestFrame(true);
+    }
+
+    bool skipConfirm = false;   // --snapshot quits without asking
+
+    ~MainWindow() override { audio.stop(); renderer.stop(); }
+
+    // Start-up: unsaved work from a crashed session, or delete the leftover.
+    void offerRestore() {
+        if (!QFile::exists(autosavePath())) return;
+        if (QMessageBox::question(this, "FrameDeck", "Restore unsaved work?") == QMessageBox::Yes) {
+            if (loadInto(autosavePath())) {          // loadInto deletes the autosave: write it back at once
+                projectPath.clear(); modified = true; updateTitle();
+                ::saveProject(tl, autosavePath(), nullptr);
+            }
+        } else {
+            QFile::remove(autosavePath());
+        }
+    }
+
+    std::vector<int> importFiles(const QStringList& files) {
+        std::vector<int> ids;
+        for (const QString& f : files) {
+            int i = lib.add(f);
+            ids.push_back(i);
+            if (i < int(items.size())) continue;      // already imported
+            auto* it = new QListWidgetItem(QFileInfo(f).fileName());
+            it->setData(Qt::UserRole, i);
+            it->setIcon(binIcon(lib.at(i)));
+            bin->addItem(it);
+            items.push_back(it);
+        }
+        return ids;
+    }
+
+    // --demo <folder> [repeats]: import every media file there (recursive) and place them on the main track.
+    void startDemo(const QString& dir, int repeats) {
+        std::vector<int> ids = importFiles(collectMedia({dir}));
+        for (int r = 0; r < repeats; ++r)
+            for (int i : ids) appendQueue.push_back(i);
+        drainAppendQueue();
+    }
+
+protected:
+    void closeEvent(QCloseEvent* e) override {
+        if (skipConfirm) { e->accept(); return; }
+        if (!confirmDiscard()) { e->ignore(); return; }
+        QFile::remove(autosavePath());
+        e->accept();
+    }
+    void dragEnterEvent(QDragEnterEvent* e) override { if (e->mimeData()->hasUrls()) e->acceptProposedAction(); }
+    void dropEvent(QDropEvent* e) override {
+        QStringList paths;
+        for (const QUrl& u : e->mimeData()->urls()) if (u.isLocalFile()) paths << u.toLocalFile();
+        importFiles(collectMedia(paths));            // dropped outside the timeline: media bin only
+        e->acceptProposedAction();
+    }
+
+private:
+    // Thumbnail with the proxy state as a badge across its bottom (no badge once ready).
+    static QPixmap binIcon(const Media& m) {
+        QPixmap pm(128, 72);
+        pm.fill(QColor(50, 50, 56));
+        QPainter p(&pm);
+        if (m.kind == ClipKind::Audio) {               // drawn waveform
+            p.setPen(QColor(120, 210, 140));
+            for (int x = 0; x < pm.width() && !m.peaks.empty(); ++x) {
+                const size_t a = m.peaks.size() * x / pm.width(), b = std::max(a + 1, m.peaks.size() * (x + 1) / pm.width());
+                const int h = int(std::sqrt(*std::max_element(m.peaks.begin() + a, m.peaks.begin() + b)) * 34);
+                p.drawLine(x, 36 - h, x, 36 + h);
+            }
+        } else if (!m.thumb.isNull()) {
+            QImage t = m.thumb.scaled(pm.size(), Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            p.drawImage((pm.width() - t.width()) / 2, (pm.height() - t.height()) / 2, t);
+        }
+        QString badge;
+        switch (m.proxyState) {
+            case ProxyState::Waiting: badge = "waiting"; break;
+            case ProxyState::Running: badge = QString("optimizing %1%").arg(int(m.proxyProgress * 100)); break;
+            case ProxyState::Failed: badge = "proxy failed"; break;
+            default: break;
+        }
+        if (!badge.isEmpty()) {
+            const QRect r(0, pm.height() - 18, pm.width(), 18);
+            p.fillRect(r, QColor(0, 0, 0, 180));
+            p.setPen(m.proxyState == ProxyState::Failed ? QColor(255, 120, 120) : Qt::white);
+            p.drawText(r, Qt::AlignCenter, badge);
+        }
+        return pm;
+    }
+
+    // Bin badge and the "Optimizing media" area of the status bar.
+    void showProxy(int idx) {
+        const Media& m = lib.at(idx);
+        items[idx]->setIcon(binIcon(m));
+        double sum = 0;
+        int pending = 0;
+        const Media* cur = nullptr;
+        for (int i = 0; i < lib.count(); ++i) {
+            const Media& x = lib.at(i);
+            if (x.proxyState == ProxyState::None) continue;
+            const bool busy = x.proxyState == ProxyState::Waiting || x.proxyState == ProxyState::Running;
+            pending += busy;
+            sum += x.proxyState == ProxyState::Running ? x.proxyProgress : !busy;   // Ready and Failed count as done
+            if (x.proxyState == ProxyState::Running && !cur) cur = &x;
+        }
+        proxyBox->setVisible(pending > 0);
+        if (!pending) return;
+        proxyBar->setValue(int(1000 * sum / lib.proxiesNeeded()));
+        const double left = lib.proxySecondsLeft();
+        QString t = QString("Optimizing media %1/%2").arg(lib.proxiesDone()).arg(lib.proxiesNeeded());
+        if (cur) t += QString(" · %1 %2%").arg(QFileInfo(cur->path).fileName()).arg(int(cur->proxyProgress * 100));
+        t += left < 0 ? " · estimating time…" : QString(" · about %1 min left").arg(std::max(1, int(std::ceil(left / 60))));
+        proxyText->setText(t);
+    }
+
+    // Proxies for clips from the playhead onward come first.
+    void setProxyFocus() {
+        std::vector<const Clip*> ahead;
+        for (const Clip& c : tl.clips) if (c.end() > playhead && !c.path.isEmpty()) ahead.push_back(&c);
+        std::stable_sort(ahead.begin(), ahead.end(), [](const Clip* a, const Clip* b) { return a->start < b->start; });
+        QStringList paths;
+        for (const Clip* c : ahead) if (!paths.contains(c->path)) paths << c->path;
+        lib.setFocus(paths);
+    }
+
+    // Place queued files on the main track in queue order, as soon as each one is probed.
+    void drainAppendQueue() {
+        Timeline before = tl;
+        bool added = false;
+        while (!appendQueue.empty() && lib.at(appendQueue.front()).probed) {
+            const Media& m = lib.at(appendQueue.front());
+            appendQueue.pop_front();
+            if (!m.ready) continue;                   // unreadable file: skip
+            added |= place(m);
+        }
+        if (!added) return;
+        commit(std::move(before));
+        if (appendQueue.empty()) timeline->zoomToFit();
+        timeline->update();
+        requestFrame(true);
+    }
+
+    void commit(Timeline before) {
+        undo.push_back(std::move(before));
+        redo.clear();
+        modified = true;
+        updateTitle();
+    }
+
+    static QString autosavePath() { return dataDir() + "/cache/autosave.fdproj"; }
+    void updateTitle() { setWindowTitle(::windowTitle(projectPath, modified)); }
+    void setClean() {
+        modified = false;
+        QFile::remove(autosavePath());
+        updateTitle();
+    }
+
+    // Save / Discard / Cancel when there is unsaved work; false = the user cancelled.
+    bool confirmDiscard() {
+        if (!modified) return true;
+        const auto r = QMessageBox::question(this, "FrameDeck", "Save changes to this project?",
+                                             QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel);
+        return r == QMessageBox::Discard || (r == QMessageBox::Save && saveProject());
+    }
+
+    void resetDocument(Timeline t, const QString& path) {
+        if (playing) togglePlay();
+        tl = std::move(t);
+        projectPath = path;
+        undo.clear();
+        redo.clear();
+        playhead = 0;
+        timeline->setSelected(-1);
+        timeline->setPlayhead(0, false);
+        timeline->zoomToFit();
+        timeline->update();
+        setClean();
+        requestFrame(true);
+    }
+
+    void newProject() {
+        if (confirmDiscard()) resetDocument(Timeline(), {});
+    }
+
+    // Loads a project; its media goes into the library. Missing files are listed once.
+    bool loadInto(const QString& path) {
+        Timeline t;
+        QString err;
+        if (!loadProject(path, t, &err)) { QMessageBox::warning(this, "Open project", err); return false; }
+        QStringList missing;
+        for (const Clip& c : t.clips) {
+            if (c.path.isEmpty()) continue;
+            if (QFileInfo::exists(c.path)) importFiles({c.path});
+            else if (!missing.contains(c.path)) missing << c.path;
+        }
+        resetDocument(std::move(t), path);
+        if (!missing.isEmpty()) QMessageBox::warning(this, "Missing files", "These files were not found:\n" + missing.join('\n'));
+        return true;
+    }
+
+    void openProject() {
+        const QString p = QFileDialog::getOpenFileName(this, "Open project", projectPath, kProjectFilter);
+        if (!p.isEmpty() && confirmDiscard()) loadInto(p);
+    }
+
+    bool saveProject() { return projectPath.isEmpty() ? saveProjectAs() : saveTo(projectPath); }
+
+    bool saveProjectAs() {
+        QString p = QFileDialog::getSaveFileName(this, "Save project", projectPath, kProjectFilter);
+        if (p.isEmpty()) return false;
+        if (QFileInfo(p).suffix().isEmpty()) p += ".fdproj";
+        return saveTo(p);
+    }
+
+    bool saveTo(const QString& path) {
+        QString err;
+        if (!::saveProject(tl, path, &err)) { QMessageBox::warning(this, "Save project", err); return false; }
+        projectPath = path;
+        setClean();
+        return true;
+    }
+
+    PreviewWidget* view() { return fullView->isVisible() ? fullView : preview; }
+
+    void setFullPreview(bool on) {
+        if (on) fullView->showFullScreen(); else fullView->hide();
+        requestFrame(true);
+    }
+
+    void seekTo(double t) {
+        if (playing) togglePlay();
+        playhead = std::clamp(t, 0.0, tl.duration());
+        timeline->setPlayhead(playhead, true);
+        requestFrame(true);
+    }
+
+    void restore(std::vector<Timeline>& from, std::vector<Timeline>& to) {
+        if (from.empty()) return;
+        modified = true;
+        updateTitle();
+        to.push_back(tl);
+        tl = std::move(from.back());
+        from.pop_back();
+        timeline->setSelected(-1);
+        requestFrame(true);
+    }
+
+    void appendToMain(int i) {
+        const Media& m = lib.at(i);
+        if (!m.ready) { statusBar()->showMessage("This file is still loading, or it cannot be read.", 3000); return; }
+        Timeline before = tl;
+        if (!place(m)) return;
+        commit(std::move(before));
+        timeline->update();
+        requestFrame(true);
+    }
+
+    // Appends to the end of the main track (audio: the first audio track).
+    bool place(const Media& m) {
+        const int tr = m.kind == ClipKind::Audio ? tl.firstTrack(TrackKind::Audio) : 0;
+        if (tr < 0) return false;
+        tl.clips.push_back(Clip::media(m.kind, m.path, m.dur, tl.trackEnd(tr), tr));
+        return true;
+    }
+
+    // Selected clip, else the topmost one under the playhead.
+    int clipForEdit() {
+        int i = timeline->selected();
+        return i >= 0 && playhead >= tl.clips[i].start && playhead < tl.clips[i].end() ? i : tl.topClipAt(playhead);
+    }
+
+    void addTextAtPlayhead() {
+        Timeline before = tl;
+        const int i = tl.addText(playhead);
+        commit(std::move(before));
+        timeline->setSelected(i);
+        timeline->update();
+        requestFrame(true);
+    }
+
+    void freezeAtPlayhead() {
+        const int i = clipForEdit();
+        Timeline before = tl;
+        if (i < 0 || !tl.freezeFrame(i, playhead)) return;
+        commit(std::move(before));
+        timeline->update();
+        requestFrame(true);
+    }
+
+    void detachSelected() {
+        const int i = timeline->selected();
+        Timeline before = tl;
+        const int a = i < 0 ? -1 : tl.detachAudio(i);
+        if (a < 0) return;
+        commit(std::move(before));
+        timeline->setSelected(a);
+        timeline->update();
+        requestFrame(true);
+    }
+
+    void splitAtPlayhead() {
+        const int i = clipForEdit();
+        if (i < 0 || tl.tracks[tl.clips[i].track].locked) return;
+        Timeline before = tl;
+        if (tl.split(i, playhead)) { commit(std::move(before)); inspector->showClip(timeline->selected()); timeline->update(); }
+    }
+
+    void togglePlay() {
+        playing = !playing;
+        if (playing) {
+            if (playhead >= tl.duration()) playhead = 0;
+            audio.setTimeline(std::make_shared<Timeline>(tl));
+            audio.play(playhead);
+            timer.start();
+        } else {
+            timer.stop();
+            audio.stop();
+            requestFrame(true);                        // exact frame where playback stopped
+        }
+    }
+
+    void tick() {
+        playhead = audio.position();             // the audio clock leads; video follows it
+        if (playhead >= tl.duration()) { playhead = tl.duration(); togglePlay(); }
+        timeline->setPlayhead(playhead, true);
+        requestFrame(true);
+    }
+
+    void requestFrame(bool exact) {
+        auto snap = std::make_shared<Timeline>(tl);   // cheap: clip strings are shared, not copied
+        if (playing) audio.setTimeline(snap);
+        // canvas aspect, fitted into the preview's pixel size, then scaled by the quality setting
+        QSize size = QSize(tl.width, tl.height).scaled(view()->pixelBox(), Qt::KeepAspectRatio) * quality;
+        renderer.request(snap, playhead, size.expandedTo({2, 2}), exact, playing);
+        auto fmt = [](double t) { return QString("%1:%2").arg(int(t) / 60, 2, 10, QChar('0')).arg(t - int(t) / 60 * 60, 5, 'f', 2, QChar('0')); };
+        timeLabel->setText(fmt(playhead) + " / " + fmt(tl.duration()));
+    }
+
+    void exportVideo() {
+        if (tl.clips.empty()) { QMessageBox::information(this, "Export", "The timeline is empty."); return; }
+        const QString name = (projectPath.isEmpty() ? "export" : QFileInfo(projectPath).completeBaseName()) + ".mp4";
+        // next to the project, else next to the first clip; never the process's current folder
+        QString dir = projectPath.isEmpty() ? QString() : QFileInfo(projectPath).absolutePath();
+        for (const Clip& c : tl.clips) if (dir.isEmpty() && !c.path.isEmpty()) dir = QFileInfo(c.path).absolutePath();
+        ExportDialog d(tl, QDir(dir.isEmpty() ? dataDir() : dir).absoluteFilePath(name), this);
+        if (d.exec() != QDialog::Accepted) return;
+        const ExportSettings s = d.settings();
+        if (s.path.isEmpty()) { QMessageBox::warning(this, "Export", "Choose where to save the video."); return; }
+        if (QFile::exists(s.path) && QMessageBox::question(this, "Export", s.path + " exists. Replace it?") != QMessageBox::Yes) return;
+        ExportProgress p(tl, s, this);
+        p.exec();
+        if (p.cancelled()) { statusBar()->showMessage("Export cancelled", 3000); return; }
+        if (!p.error().isEmpty()) { QMessageBox::warning(this, "Export failed", p.error()); return; }
+        QMessageBox m(QMessageBox::Information, "Export", "Saved " + s.path, QMessageBox::Ok, this);
+        auto* open = m.addButton("Open folder", QMessageBox::ActionRole);
+        m.exec();
+        if (m.clickedButton() == open) QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(s.path).absolutePath()));
+    }
+
+    Timeline tl;
+    MediaLibrary lib;
+    PreviewRenderer renderer;
+    AudioPlayer audio;
+    PreviewWidget* preview;
+    MediaList* bin;
+    TimelineView* timeline;
+    Inspector* inspector;
+    QLabel* timeLabel;
+    QLabel* perfLabel;
+    QWidget* proxyBox;
+    QProgressBar* proxyBar;
+    QLabel* proxyText;
+    PreviewWidget* fullView;
+    QString projectPath;
+    bool modified = false;
+    std::vector<QListWidgetItem*> items;
+    std::deque<int> appendQueue;
+    std::vector<Timeline> undo, redo;
+    QTimer timer;
+    bool playing = false;
+    double playhead = 0, decodeMs = 0, quality = 1;
+    int shown = 0;
+};
+
+int main(int argc, char** argv) {
+    // Put this process in a job that kills its children when it ends, so a crash never leaves ffmpeg running.
+    if (HANDLE job = CreateJobObjectW(nullptr, nullptr)) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof info);
+        AssignProcessToJobObject(job, GetCurrentProcess());   // handle stays open for the process lifetime
+    }
+    QApplication app(argc, argv);
+    installEditKeysGuard(&app);
+    useDataTemp();
+    QApplication::setApplicationName("FrameDeck");
+    QApplication::setStyle("Fusion");
+    QPalette pal;
+    pal.setColor(QPalette::Window, QColor(30, 30, 34));
+    pal.setColor(QPalette::WindowText, QColor(220, 220, 225));
+    pal.setColor(QPalette::Base, QColor(22, 22, 26));
+    pal.setColor(QPalette::Text, QColor(220, 220, 225));
+    pal.setColor(QPalette::Button, QColor(44, 44, 50));
+    pal.setColor(QPalette::ButtonText, QColor(220, 220, 225));
+    pal.setColor(QPalette::Highlight, QColor(60, 130, 200));
+    QApplication::setPalette(pal);
+
+    // Headless tools for tests:  --render <project> <t> <out.png> [width height]   --export <project> <out.mp4>
+    const QStringList args = QApplication::arguments();
+    if (args.size() >= 5 && args[1] == "--render") {
+        Timeline t; QString err;
+        if (!loadProject(args[2], t, &err)) { fprintf(stderr, "%s\n", qPrintable(err)); return 2; }
+        QSize size(args.size() >= 7 ? args[5].toInt() : t.width, args.size() >= 7 ? args[6].toInt() : t.height);
+        bool ok = false;
+        const double at = args[3].toDouble(&ok);
+        if (!ok || at < 0 || size.width() < 2 || size.height() < 2) { fprintf(stderr, "bad time or size\n"); return 2; }
+        ReaderPool pool(4, true);
+        if (renderFrame(t, at, size, pool, true).save(args[4])) return 0;
+        fprintf(stderr, "cannot write %s\n", qPrintable(args[4]));
+        return 1;
+    }
+    if (args.size() >= 4 && args[1] == "--export") {
+        Timeline t; QString err;
+        if (!loadProject(args[2], t, &err)) { fprintf(stderr, "%s\n", qPrintable(err)); return 2; }
+        ExportSettings s; s.path = args[3]; s.width = t.width; s.height = t.height; s.fps = t.fps;
+        std::atomic<bool> cancel{false};
+        err = exportTimeline(t, s, [](double) {}, cancel);
+        if (!err.isEmpty()) fprintf(stderr, "%s\n", qPrintable(err));
+        return err.isEmpty() ? 0 : 1;
+    }
+
+    MainWindow w;
+    const bool scripted = args.contains("--snapshot") || args.contains("--demo");
+    // --snapshot <out.png> <seconds>: start minimized (never takes the user's screen or focus),
+    // save a picture of the window after <seconds>, then quit. Used by tests and tester agents.
+    if (int i = int(args.indexOf("--snapshot")); i >= 0 && i + 2 < args.size()) {
+        w.resize(1600, 900);
+        w.showMinimized();
+        QTimer::singleShot(int(args[i + 2].toDouble() * 1000), &w, [&w, out = args[i + 1]] {
+            w.grab().save(out);
+            w.skipConfirm = true;
+            QApplication::quit();
+        });
+    } else {
+        w.show();
+    }
+    if (!scripted) w.offerRestore();
+    if (int i = int(args.indexOf("--demo")); i >= 0 && i + 1 < args.size())
+        w.startDemo(args[i + 1], i + 2 < args.size() ? args[i + 2].toInt() : 1);
+    return app.exec();
+}

@@ -1,0 +1,143 @@
+#include "dialogs.h"
+#include "media.h"
+#include "project.h"
+#include <QtWidgets>
+#include <QTest>
+#include <cmath>
+#include <cstdio>
+
+static int fails = 0;
+#define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++fails; } } while (0)
+#define NEAR(a, b) CHECK(std::abs((a) - (b)) < 1e-6)
+
+static Timeline clips3() {
+    Timeline tl;
+    for (int i = 0; i < 3; ++i)
+        tl.clips.push_back(Clip::media(ClipKind::Video, dataDir() + QString("/testmedia/clips/clip0%1.mp4").arg(i + 1), 2.5, i * 2.5, 0));
+    return tl;
+}
+
+int main(int argc, char** argv) {
+    qputenv("QT_QPA_PLATFORM", "offscreen");
+    QApplication app(argc, argv);
+    useDataTemp();
+
+    // sizes: keep aspect, even
+    for (int w : {1920, 1280, 1081, 720}) for (int h : {1080, 607, 1920}) {
+        Timeline tl; tl.width = w; tl.height = h;
+        for (int p = 0; p < 6; ++p) {
+            const QSize s = exportSize(tl, p);
+            CHECK(s.width() % 2 == 0 && s.height() % 2 == 0);
+            CHECK(std::abs(double(s.width()) / s.height() - double(w) / h) < 1.5 * std::max(w, h) / double(std::min(w, h)) / std::min(s.width(), s.height()));
+            if (p) CHECK(std::min(s.width(), s.height()) == (std::vector<int>{0, 2160, 1440, 1080, 720, 480})[p]);
+        }
+    }
+    Timeline hd;
+    CHECK(exportSize(hd, 0) == QSize(1920, 1080));
+    CHECK(exportSize(hd, 4) == QSize(1280, 720));
+    CHECK(exportSize(hd, 5) == QSize(854, 480));
+
+    // bitrate grows with size, fps and quality
+    CHECK(exportKbps({1920, 1080}, 30, 1) == 8000);
+    CHECK(exportKbps({3840, 2160}, 30, 1) > exportKbps({1920, 1080}, 30, 1));
+    CHECK(exportKbps({1920, 1080}, 60, 1) > exportKbps({1920, 1080}, 30, 1));
+    for (int q = 0; q < 3; ++q) CHECK(exportKbps({1280, 720}, 30, q + 1) > exportKbps({1280, 720}, 30, q));
+    CHECK(exportKbps({2, 2}, 1, 0) >= 200);
+
+    // title
+    CHECK(windowTitle("", false) == "Untitled - FrameDeck");
+    CHECK(windowTitle("E:/x/My Film.fdproj", false) == "My Film - FrameDeck");
+    CHECK(windowTitle("E:/x/My Film.fdproj", true) == "My Film* - FrameDeck");
+
+    // cuts: starts and ends on any track
+    Timeline c;
+    c.clips.push_back(Clip::media(ClipKind::Video, "a.mp4", 4, 1, 0));    // 1..5
+    c.clips.push_back(Clip::media(ClipKind::Audio, "s.wav", 2, 3, 3));    // 3..5
+    c.clips.push_back(Clip::media(ClipKind::Video, "b.mp4", 2, 7, 1));    // 7..9
+    NEAR(nextCut(c, 0), 1); NEAR(nextCut(c, 1), 3); NEAR(nextCut(c, 3), 5); NEAR(nextCut(c, 5), 7);
+    NEAR(nextCut(c, 8), 9); NEAR(nextCut(c, 9), 9); NEAR(nextCut(c, 20), 20);
+    NEAR(prevCut(c, 20), 9); NEAR(prevCut(c, 9), 7); NEAR(prevCut(c, 7), 5); NEAR(prevCut(c, 1), 0);
+    NEAR(prevCut(c, 0.5), 0); NEAR(prevCut(c, 0), 0);
+    NEAR(nextCut(Timeline(), 0), 0);
+
+    // dialog widget: read settings without exec()
+    const Timeline tl = clips3();
+    const QString out = dataDir() + "/tmp/app_test.mp4";
+    QFile::remove(out);
+    ExportDialog d(tl, out);
+    ExportSettings s = d.settings();
+    CHECK(s.path == out && s.width == 1920 && s.height == 1080 && s.fps == 30 && s.videoKbps == 16000);   // Canvas, High
+    d.findChild<QComboBox*>("preset")->setCurrentIndex(5);
+    d.findChild<QComboBox*>("quality")->setCurrentIndex(0);
+    d.findChild<QComboBox*>("fps")->setCurrentIndex(1);
+    s = d.settings();
+    CHECK(s.width == 854 && s.height == 480 && s.fps == 24 && s.videoKbps == exportKbps({854, 480}, 24, 0));
+    CHECK(d.findChild<QLabel*>("info")->text().contains("854x480") && d.findChild<QLabel*>("info")->text().contains("MB"));
+    d.findChild<QComboBox*>("fps")->setCurrentIndex(0);
+    s = d.settings();
+
+    // real export through the progress dialog
+    {
+        ExportProgress p(tl, s, nullptr);
+        p.exec();
+        CHECK(!p.cancelled() && p.error().isEmpty());
+        CHECK(QFileInfo(out).size() > 10000);
+    }
+    QFile::remove(out);
+
+    // cancel: partial file removed
+    {
+        ExportProgress p(tl, s, nullptr);
+        QTimer::singleShot(700, &p, [&p] { p.reject(); });
+        p.exec();
+        CHECK(p.cancelled());
+        CHECK(!QFile::exists(out));
+    }
+
+    // project round trip (the helpers the main window's Save / Open use)
+    Timeline t2 = clips3();
+    t2.clips[1].tf.scale = 1.5;
+    const QString proj = dataDir() + "/tmp/app_test.fdproj";
+    QString err;
+    CHECK(saveProject(t2, proj, &err));
+    Timeline back;
+    CHECK(loadProject(proj, back, &err));
+    CHECK(back.clips.size() == 3 && back.clips[1].path == t2.clips[1].path);
+    NEAR(back.clips[1].tf.scale, 1.5);
+    QFile::remove(proj);
+
+    // main.cpp binds arrows/Home/End as application-wide shortcuts (playhead). A focused number box or
+    // text field must still get those keys (inspector editing), and the shortcut must fire elsewhere.
+    {
+        installEditKeysGuard(qApp);
+        QWidget w;
+        auto* spin = new QSpinBox(&w);
+        auto* line = new QLineEdit("abc", &w);
+        auto* other = new QPushButton("x", &w);
+        auto* lay = new QVBoxLayout(&w);
+        lay->addWidget(spin); lay->addWidget(line); lay->addWidget(other);
+        int hits = 0;
+        for (Qt::Key k : {Qt::Key_Up, Qt::Key_Left, Qt::Key_Home})
+            new QShortcut(QKeySequence(k), &w, [&hits] { ++hits; }, Qt::ApplicationShortcut);
+        w.show();
+        w.activateWindow();
+        CHECK(QTest::qWaitForWindowActive(&w));
+        spin->setFocus();
+        QTest::keyClick(spin, Qt::Key_Up);
+        if (spin->value() != 1 || hits) std::printf("  spin=%d hits=%d\n", spin->value(), hits);
+        CHECK(spin->value() == 1 && hits == 0);
+        line->setFocus();
+        line->setCursorPosition(3);
+        QTest::keyClick(line, Qt::Key_Left);
+        QTest::keyClick(line, Qt::Key_Home);
+        if (line->cursorPosition() || hits) std::printf("  cursor=%d hits=%d\n", line->cursorPosition(), hits);
+        CHECK(line->cursorPosition() == 0 && hits == 0);
+        other->setFocus();
+        QTest::keyClick(other, Qt::Key_Left);
+        CHECK(hits == 1);
+    }
+
+    if (fails) return 1;
+    std::printf("app_test OK\n");
+    return 0;
+}

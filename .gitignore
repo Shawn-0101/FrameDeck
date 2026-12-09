@@ -1,0 +1,14 @@
+# build output (the build scripts put it outside this folder, but just in case)
+build*/
+*.exe
+*.dll
+
+# private working notes
+PROGRESS.md
+
+# editor / OS files
+.vscode/
+.idea/
+*.user
+Thumbs.db
+desktop.ini

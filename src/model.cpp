@@ -1,0 +1,137 @@
+#include "model.h"
+#include <algorithm>
+#include <cmath>
+
+double Timeline::duration() const {
+    double d = 0;
+    for (const Clip& c : clips) d = std::max(d, c.end());
+    return d;
+}
+
+double Timeline::trackEnd(int track) const {
+    double d = 0;
+    for (const Clip& c : clips) if (c.track == track) d = std::max(d, c.end());
+    return d;
+}
+
+int Timeline::firstTrack(TrackKind kind) const {
+    for (int tr = 0; tr < trackCount(); ++tr) if (tracks[tr].kind == kind) return tr;
+    return -1;
+}
+
+int Timeline::clipAt(int track, double t) const {
+    for (size_t i = 0; i < clips.size(); ++i) {
+        const Clip& c = clips[i];
+        if (c.track == track && t >= c.start && t < c.end()) return int(i);
+    }
+    return -1;
+}
+
+int Timeline::topClipAt(double t) const {
+    auto stack = visualStackAt(t);
+    return stack.empty() ? -1 : stack.back();
+}
+
+std::vector<int> Timeline::visualStackAt(double t) const {
+    std::vector<int> out;
+    for (int tr = 0; tr < trackCount(); ++tr) {
+        if (tracks[tr].kind != TrackKind::Visual || tracks[tr].hidden) continue;
+        if (int i = clipAt(tr, t); i >= 0 && clips[i].visual()) out.push_back(i);
+    }
+    return out;
+}
+
+int Timeline::prevAdjacent(int index) const {
+    const Clip& b = clips[index];
+    for (size_t i = 0; i < clips.size(); ++i)
+        if (int(i) != index && clips[i].track == b.track && std::abs(clips[i].end() - b.start) < 1e-6) return int(i);
+    return -1;
+}
+
+bool Timeline::overlaps(int track, double start, double end, int ignore) const {
+    for (size_t i = 0; i < clips.size(); ++i) {
+        const Clip& c = clips[i];
+        if (int(i) != ignore && c.track == track && start < c.end() - 1e-6 && end > c.start + 1e-6) return true;
+    }
+    return false;
+}
+
+bool Timeline::split(int index, double t) {
+    if (index < 0 || index >= int(clips.size())) return false;
+    Clip& a = clips[index];
+    if (t <= a.start + 0.1 || t >= a.end() - 0.1) return false;   // no pieces shorter than 0.1 s
+    Clip b = a;
+    if (a.still) {                       // same frame, the length is divided
+        a.out = a.in + (t - a.start);
+        b.out = b.in + (b.end() - t);
+    } else {
+        double cut = a.srcAt(t);
+        a.out = cut;
+        b.in = cut;
+    }
+    b.start = t;
+    b.transition = Transition::None;     // the cut between the halves is a plain cut
+    clips.push_back(b);
+    return true;
+}
+
+void Timeline::rippleDelete(int index) {
+    if (index < 0 || index >= int(clips.size())) return;
+    const Clip gone = clips[index];
+    clips.erase(clips.begin() + index);
+    for (Clip& c : clips)
+        if (c.track == gone.track && c.start >= gone.end() - 1e-6) c.start -= gone.length();
+}
+
+// First unlocked track of `kind` from index `from` that is free in [s, e); a new track is added if none.
+static int freeTrack(Timeline& tl, TrackKind kind, int from, double s, double e) {
+    for (int tr = from; tr < tl.trackCount(); ++tr)
+        if (tl.tracks[tr].kind == kind && !tl.tracks[tr].locked && !tl.overlaps(tr, s, e, -1)) return tr;
+    tl.tracks.push_back(Track{kind});
+    return tl.trackCount() - 1;
+}
+
+int Timeline::addText(double t) {
+    Clip c;
+    c.kind = ClipKind::Text;
+    c.text = "Your text";
+    c.still = true;
+    c.out = 3;
+    c.start = t;
+    c.track = freeTrack(*this, TrackKind::Visual, 1, t, t + 3);
+    clips.push_back(c);
+    return int(clips.size()) - 1;
+}
+
+bool Timeline::freezeFrame(int index, double t, double len) {
+    if (index < 0 || index >= int(clips.size()) || clips[index].kind != ClipKind::Video || clips[index].still ||
+        tracks[clips[index].track].locked) return false;
+    Clip frame = clips[index];
+    frame.in = frame.srcAt(t);
+    if (!split(index, t)) return false;
+    frame.out = frame.in + len;
+    frame.start = t;
+    frame.still = true;
+    frame.speed = 1;
+    frame.muted = true;
+    frame.fadeIn = frame.fadeOut = 0;
+    frame.transition = Transition::None;
+    for (Clip& c : clips)
+        if (c.track == frame.track && c.start >= t - 1e-6) c.start += len;
+    clips.push_back(frame);
+    return true;
+}
+
+int Timeline::detachAudio(int index) {
+    if (index < 0 || index >= int(clips.size()) || clips[index].kind != ClipKind::Video || clips[index].still ||
+        tracks[clips[index].track].locked) return -1;
+    Clip a = clips[index];
+    a.kind = ClipKind::Audio;
+    a.transition = Transition::None;
+    a.tf = Transform{};
+    a.color = ColorAdjust{};
+    a.track = freeTrack(*this, TrackKind::Audio, 0, a.start, a.end());
+    clips[index].muted = true;
+    clips.push_back(a);
+    return int(clips.size()) - 1;
+}

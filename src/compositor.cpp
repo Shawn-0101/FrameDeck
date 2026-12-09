@@ -1,0 +1,311 @@
+#include "compositor.h"
+#include "media.h"
+#include <QFileInfo>
+#include <QPainter>
+#include <QPainterPath>
+#include <QStringList>
+#include <algorithm>
+#include <cmath>
+#include <list>
+#include <memory>
+#include <QDir>
+extern "C" {
+#include <libavfilter/avfilter.h>
+#include <libavfilter/buffersink.h>
+#include <libavfilter/buffersrc.h>
+}
+
+struct ReaderPool::Impl {
+    int maxOpen;
+    bool gpu;
+    QHash<QString, QString> map;
+    std::list<std::pair<QString, std::unique_ptr<VideoReader>>> open;   // front = most recently used
+    QString imgPath;   // last still image: export asks for the same one every frame
+    QImage img;
+    bool fast = false;
+};
+
+ReaderPool::ReaderPool(int maxOpen, bool gpu, QHash<QString, QString> pathMap)
+    : d(new Impl{maxOpen, gpu, std::move(pathMap), {}, {}, {}}) {}
+ReaderPool::~ReaderPool() = default;
+void ReaderPool::setPathMap(QHash<QString, QString> pathMap) { d->map = std::move(pathMap); }
+void ReaderPool::setFast(bool on) { d->fast = on; }
+
+QImage ReaderPool::frame(const QString& path, double srcT, QSize box, bool exact) {
+    const QString file = d->map.value(path, path);
+    static const QStringList kImages{"png", "jpg", "jpeg", "bmp", "webp", "gif"};
+    if (kImages.contains(QFileInfo(file).suffix().toLower())) {
+        if (d->imgPath != file) { d->img = QImage(file); d->imgPath = file; }
+        const QImage& im = d->img;
+        return im.width() > box.width() || im.height() > box.height()
+            ? im.scaled(box, Qt::KeepAspectRatio, Qt::SmoothTransformation) : im;
+    }
+    auto it = std::find_if(d->open.begin(), d->open.end(), [&](auto& e) { return e.first == file; });
+    if (it != d->open.end()) d->open.splice(d->open.begin(), d->open, it);
+    else {
+        d->open.emplace_front(file, std::make_unique<VideoReader>(file, d->gpu));
+        while (int(d->open.size()) > d->maxOpen) d->open.pop_back();
+    }
+    VideoReader& r = *d->open.front().second;
+    r.setFast(d->fast && file == path);   // proxies are already cheap; only originals need it
+    return r.frameAt(srcT, box, exact);
+}
+
+namespace {
+
+QImage colorAdjusted(QImage img, const ColorAdjust& c) {
+    img = img.convertToFormat(QImage::Format_RGB32);
+    const double warm[3] = {0.1 * c.temperature, 0, -0.1 * c.temperature};   // R, G, B
+    uchar lut[3][256];
+    for (int ch = 0; ch < 3; ++ch)
+        for (int v = 0; v < 256; ++v)
+            lut[ch][v] = uchar(std::clamp(((v / 255.0 - 0.5) * c.contrast + 0.5 + c.brightness + warm[ch]) * 255 + 0.5, 0.0, 255.0));
+    for (int y = 0; y < img.height(); ++y) {
+        QRgb* px = reinterpret_cast<QRgb*>(img.scanLine(y));
+        for (int x = 0; x < img.width(); ++x) {
+            int r = lut[0][qRed(px[x])], g = lut[1][qGreen(px[x])], b = lut[2][qBlue(px[x])];
+            if (c.saturation != 1) {
+                double grey = 0.299 * r + 0.587 * g + 0.114 * b;
+                r = std::clamp(int(grey + (r - grey) * c.saturation + 0.5), 0, 255);
+                g = std::clamp(int(grey + (g - grey) * c.saturation + 0.5), 0, 255);
+                b = std::clamp(int(grey + (b - grey) * c.saturation + 0.5), 0, 255);
+            }
+            px[x] = qRgb(r, g, b);
+        }
+    }
+    return img;
+}
+
+// One libavfilter chain, BGRA in and out. Building one is slow (LUT files are parsed), so each thread
+// keeps its last few: renderFrame runs on the preview and the export thread at the same time.
+struct Graph {
+    QString key;
+    std::unique_ptr<AVFilterGraph, void (*)(AVFilterGraph*)> g{nullptr, [](AVFilterGraph* p) { avfilter_graph_free(&p); }};
+    AVFilterContext *src = nullptr, *sink = nullptr;
+    int64_t pts = 0;
+};
+
+bool buildGraph(Graph& gr, const QString& desc, QSize size) {
+    gr.g.reset(avfilter_graph_alloc());
+    AVFilterGraph* g = gr.g.get();
+    if (!g) return false;
+    g->nb_threads = 2;
+    const QByteArray args = QString("video_size=%1x%2:pix_fmt=%3:time_base=1/30:pixel_aspect=1/1")
+                                .arg(size.width()).arg(size.height()).arg(int(AV_PIX_FMT_BGRA)).toLatin1();
+    if (avfilter_graph_create_filter(&gr.src, avfilter_get_by_name("buffer"), "in", args.constData(), nullptr, g) < 0
+        || avfilter_graph_create_filter(&gr.sink, avfilter_get_by_name("buffersink"), "out", nullptr, nullptr, g) < 0)
+        return false;
+    AVFilterInOut* out = avfilter_inout_alloc();
+    AVFilterInOut* in = avfilter_inout_alloc();
+    if (!out || !in) { avfilter_inout_free(&out); avfilter_inout_free(&in); return false; }
+    out->name = av_strdup("in");  out->filter_ctx = gr.src;  out->pad_idx = 0; out->next = nullptr;
+    in->name = av_strdup("out");  in->filter_ctx = gr.sink;  in->pad_idx = 0; in->next = nullptr;
+    const QByteArray d = (desc + ",format=pix_fmts=bgra").toUtf8();
+    const bool ok = avfilter_graph_parse_ptr(g, d.constData(), &in, &out, nullptr) >= 0 && avfilter_graph_config(g, nullptr) >= 0;
+    avfilter_inout_free(&in);
+    avfilter_inout_free(&out);
+    return ok;
+}
+
+// Runs a Format_ARGB32 image through the filter chain `desc`; a null image means the chain could not be built.
+QImage runGraph(const QImage& img, const QString& desc) {
+    thread_local std::list<Graph> cache;
+    const QString key = desc + QString("@%1x%2").arg(img.width()).arg(img.height());
+    auto it = std::find_if(cache.begin(), cache.end(), [&](const Graph& e) { return e.key == key; });
+    if (it != cache.end()) cache.splice(cache.begin(), cache, it);
+    else {
+        cache.emplace_front();
+        cache.front().key = key;
+        if (!buildGraph(cache.front(), desc, img.size())) { cache.pop_front(); return {}; }
+        if (cache.size() > 8) cache.pop_back();
+    }
+    Graph& gr = cache.front();
+    AVFrame* f = av_frame_alloc();
+    AVFrame* o = av_frame_alloc();
+    QImage res;
+    f->format = AV_PIX_FMT_BGRA; f->width = img.width(); f->height = img.height();
+    f->data[0] = const_cast<uint8_t*>(img.constBits()); f->linesize[0] = int(img.bytesPerLine());
+    f->pts = gr.pts++;
+    // KEEP_REF: the frame is not refcounted, so the graph copies the pixels instead of keeping our pointer.
+    if (av_buffersrc_add_frame_flags(gr.src, f, AV_BUFFERSRC_FLAG_KEEP_REF) >= 0 && av_buffersink_get_frame(gr.sink, o) >= 0
+        && o->width == img.width() && o->height == img.height()) {
+        res = QImage(img.size(), QImage::Format_ARGB32);
+        for (int y = 0; y < img.height(); ++y) memcpy(res.scanLine(y), o->data[0] + y * o->linesize[0], size_t(img.width()) * 4);
+    }
+    av_frame_free(&f);
+    av_frame_free(&o);
+    return res;
+}
+
+// `sigma` is the blur radius in pixels of this image. A failing filter or LUT file leaves that step out.
+QImage applyFx(QImage img, const Effects& fx, double sigma) {
+    img = img.convertToFormat(QImage::Format_ARGB32);
+    const auto num = [](double v) { return QString::number(v, 'f', 4); };
+
+    if (!fx.lut.isEmpty() && QFileInfo(fx.lut).isFile()) {
+        // Two escape levels: single quotes for the filter graph, backslash for the ':' in the option list.
+        const QString path = QDir::fromNativeSeparators(fx.lut).replace('\'', "'\\''").replace(':', "\\:");
+        const QImage lutted = runGraph(img, "lut3d=file='" + path + "'");
+        const double s = std::clamp(fx.lutStrength, 0.0, 1.0);
+        if (!lutted.isNull() && s >= 1) img = lutted;
+        else if (!lutted.isNull()) {   // mix with the original
+            for (int y = 0; y < img.height(); ++y) {
+                QRgb* a = reinterpret_cast<QRgb*>(img.scanLine(y));
+                const QRgb* b = reinterpret_cast<const QRgb*>(lutted.constScanLine(y));
+                for (int x = 0; x < img.width(); ++x)
+                    a[x] = qRgba(int(qRed(a[x]) + (qRed(b[x]) - qRed(a[x])) * s + 0.5), int(qGreen(a[x]) + (qGreen(b[x]) - qGreen(a[x])) * s + 0.5),
+                                 int(qBlue(a[x]) + (qBlue(b[x]) - qBlue(a[x])) * s + 0.5), qAlpha(a[x]));
+            }
+        }
+    }
+
+    QStringList f;
+    if (fx.blur > 0) f << "gblur=sigma=" + num(std::max(0.1, sigma));
+    if (fx.sharpen > 0) f << "unsharp=luma_msize_x=5:luma_msize_y=5:luma_amount=" + num(2 * fx.sharpen);
+    // vignette has no alpha plane, so the key is made on its own and its alpha is copied over afterwards
+    if (fx.vignette > 0) f << "vignette=angle=" + num(std::clamp(fx.vignette, 0.0, 1.0));   // lens angle in radians: larger = darker corners;
+    QImage out = img;
+    if (!f.isEmpty()) {
+        const QImage r = runGraph(img, f.join(','));
+        if (!r.isNull()) out = r;
+    }
+    if (fx.chromaKey) {
+        const QImage k = runGraph(img, QString("colorkey=color=0x%1:similarity=%2:blend=%3")
+                                           .arg(fx.keyColor.rgb() & 0xffffff, 6, 16, QChar('0'))
+                                           .arg(num(std::clamp(fx.keySimilarity, 0.001, 1.0))).arg(num(std::clamp(fx.keyBlend, 0.0, 1.0))));
+        if (!k.isNull()) {
+            out.detach();
+            for (int y = 0; y < out.height(); ++y) {
+                QRgb* a = reinterpret_cast<QRgb*>(out.scanLine(y));
+                const QRgb* b = reinterpret_cast<const QRgb*>(k.constScanLine(y));
+                for (int x = 0; x < out.width(); ++x) a[x] = (a[x] & 0x00ffffff) | (b[x] & 0xff000000);
+            }
+        }
+    }
+    return out.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+}
+
+struct Canvas {
+    const Timeline& tl;
+    QSize size;
+    FrameSource& src;
+    bool exact;
+    QPainter& p;
+};
+
+// Moves the origin to the clip centre and applies Transform + opacity (the caller already saved the painter).
+void placeClip(Canvas& c, const Transform& tf, double opacity, QPointF shift) {
+    c.p.translate(shift);
+    c.p.translate(c.size.width() / 2.0 + tf.x * c.size.width(), c.size.height() / 2.0 + tf.y * c.size.height());
+    c.p.rotate(tf.rotation);
+    c.p.scale(tf.scale, tf.scale);
+    c.p.setOpacity(std::clamp(tf.opacity * opacity, 0.0, 1.0));
+}
+
+void drawText(Canvas& c, const Clip& clip, double opacity, QPointF shift) {
+    const double H = c.size.height();
+    QFont f(clip.style.font);
+    f.setPixelSize(std::max(1, int(clip.style.size * H + 0.5)));
+    f.setBold(clip.style.bold);
+    const QFontMetricsF fm(f);
+    const QStringList lines = clip.text.split('\n');
+    double w = 0;
+    for (const QString& l : lines) w = std::max(w, fm.horizontalAdvance(l));
+    const double h = lines.size() * fm.lineSpacing();
+    QPainterPath path;
+    double y = -h / 2;
+    for (const QString& l : lines) { path.addText(-fm.horizontalAdvance(l) / 2, y + fm.ascent(), f, l); y += fm.lineSpacing(); }
+
+    c.p.save();
+    placeClip(c, clip.tf, opacity, shift);
+    if (clip.style.box.alpha() > 0) {
+        const double pad = 0.3 * f.pixelSize();
+        c.p.fillRect(QRectF(-w / 2 - pad, -h / 2 - pad, w + 2 * pad, h + 2 * pad), clip.style.box);
+    }
+    if (clip.style.outlineWidth > 0)
+        c.p.strokePath(path, QPen(clip.style.outline, clip.style.outlineWidth * H, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    c.p.fillPath(path, clip.style.color);
+    c.p.restore();
+}
+
+// Draws one clip at timeline time t. A clip that is outside its range shows its edge frame.
+void drawLayer(Canvas& c, const Clip& clip, double t, double opacity = 1, QPointF shift = {}) {
+    if (clip.kind == ClipKind::Text) return drawText(c, clip, opacity, shift);
+    const Transform& tf = clip.tf;
+    const double keepW = std::max(0.05, 1 - tf.cropL - tf.cropR), keepH = std::max(0.05, 1 - tf.cropT - tf.cropB);
+    const double s = std::min(1.0, tf.scale);   // never decode bigger than the output needs
+    const QSize box(std::max(2, int(c.size.width() * s / keepW)), std::max(2, int(c.size.height() * s / keepH)));
+    QImage img = c.src.frame(clip.path, std::clamp(clip.srcAt(t), clip.in, std::max(clip.in, clip.out)), box, c.exact);
+    if (img.isNull()) return;
+    const QRect r = QRect(qRound(tf.cropL * img.width()), qRound(tf.cropT * img.height()),
+                          qRound(keepW * img.width()), qRound(keepH * img.height())).intersected(img.rect());
+    if (r.isEmpty()) return;
+    if (r != img.rect()) img = img.copy(r);
+    if (!clip.color.isIdentity()) img = colorAdjusted(img, clip.color);
+    const QSizeF fit = QSizeF(img.size()).scaled(c.size, Qt::KeepAspectRatio);
+    if (!clip.fx.isIdentity())   // blur radius is a share of the canvas height, so preview == export
+        img = applyFx(img, clip.fx, clip.fx.blur * 0.02 * c.size.height() * img.height() / fit.height());
+
+    c.p.save();
+    placeClip(c, tf, opacity, shift);
+    c.p.drawImage(QRectF(-fit.width() / 2, -fit.height() / 2, fit.width(), fit.height()), img);
+    c.p.restore();
+}
+
+double transitionLen(const Clip& A, const Clip& B) { return std::min({B.transitionDur, A.length(), B.length()}); }
+
+// The transition (outgoing a, incoming b) on clip i's track whose window contains t, or false.
+// A clip can be in two: the one into it and the one out of it, so the window decides.
+// One pass over the clips (same track only): this runs for every layer of every frame.
+bool transitionPair(const Timeline& tl, int i, double t, int& a, int& b) {
+    const Clip& c = tl.clips[i];
+    auto inWindow = [&](const Clip& A, const Clip& B) {
+        const double d = transitionLen(A, B);
+        return d > 0 && t >= B.start - d / 2 && t < B.start + d / 2;
+    };
+    for (int j = 0; j < int(tl.clips.size()); ++j) {
+        const Clip& o = tl.clips[j];
+        if (j == i || o.track != c.track) continue;
+        if (c.transition != Transition::None && std::abs(o.end() - c.start) < 1e-6 && inWindow(o, c)) { a = j; b = i; return true; }
+        if (o.transition != Transition::None && std::abs(c.end() - o.start) < 1e-6 && inWindow(c, o)) { a = i; b = j; return true; }
+    }
+    return false;
+}
+
+}  // namespace
+
+QImage renderFrame(const Timeline& tl, double t, QSize size, FrameSource& src, bool exact) {
+    QImage img(size, QImage::Format_RGB32);
+    img.fill(tl.background);
+    QPainter p(&img);
+    p.setRenderHints(QPainter::SmoothPixmapTransform | QPainter::Antialiasing | QPainter::TextAntialiasing);
+    Canvas c{tl, size, src, exact, p};
+    const double W = size.width(), H = size.height();
+
+    for (int i : tl.visualStackAt(t)) {
+        int ia, ib;
+        if (transitionPair(tl, i, t, ia, ib)) {
+            const Clip &A = tl.clips[ia], &B = tl.clips[ib];
+            const double d = transitionLen(A, B), T = B.start;
+            {
+                const double q = std::clamp((t - (T - d / 2)) / d, 0.0, 1.0);
+                switch (B.transition) {
+                case Transition::Crossfade: drawLayer(c, A, t); drawLayer(c, B, t, q); break;
+                case Transition::FadeBlack:   // through full black, also over lower tracks
+                    drawLayer(c, q < 0.5 ? A : B, t);
+                    p.fillRect(QRectF(0, 0, W, H), QColor(0, 0, 0, int(255 * (1 - std::abs(2 * q - 1)))));
+                    break;
+                case Transition::WipeLeft:
+                    drawLayer(c, A, t);
+                    p.save(); p.setClipRect(QRectF(0, 0, W * q, H)); drawLayer(c, B, t); p.restore();
+                    break;
+                case Transition::SlideLeft: drawLayer(c, A, t, 1, {-q * W, 0}); drawLayer(c, B, t, 1, {(1 - q) * W, 0}); break;
+                case Transition::None: break;
+                }
+                continue;
+            }
+        }
+        drawLayer(c, tl.clips[i], t);
+    }
+    return img;
+}

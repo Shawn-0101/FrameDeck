@@ -1,0 +1,128 @@
+#include "media.h"
+#include <algorithm>
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/hwcontext.h>
+#include <libswscale/swscale.h>
+}
+
+VideoReader::VideoReader(const QString& path, bool gpu) {
+    QByteArray p = path.toUtf8();
+    if (avformat_open_input(&fmt, p.constData(), nullptr, nullptr) < 0) return;
+    if (avformat_find_stream_info(fmt, nullptr) < 0) return;
+    const AVCodec* codec = nullptr;
+    int s = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
+    if (s < 0 || !codec) return;
+    dec = avcodec_alloc_context3(codec);
+    if (!dec || avcodec_parameters_to_context(dec, fmt->streams[s]->codecpar) < 0) return;
+    dec->thread_count = 0;                       // let FFmpeg pick
+    // FFmpeg falls back to software by itself if the GPU cannot decode this stream (e.g. 8K H.264 on Intel).
+    if (gpu && av_hwdevice_ctx_create(&dec->hw_device_ctx, AV_HWDEVICE_TYPE_D3D11VA, nullptr, nullptr, 0) < 0)
+        dec->hw_device_ctx = nullptr;
+    if (avcodec_open2(dec, codec, nullptr) < 0) return;
+    frm = av_frame_alloc();
+    cpuFrm = av_frame_alloc();
+    pkt = av_packet_alloc();
+    if (!frm || !cpuFrm || !pkt) return;
+    codecName = codec->name;
+    h = fmt->streams[s]->codecpar->height;
+
+    AVStream* st = fmt->streams[s];
+    tb = av_q2d(st->time_base);
+    t0 = st->start_time == AV_NOPTS_VALUE ? 0 : st->start_time * tb;
+    dur = fmt->duration > 0 ? fmt->duration / double(AV_TIME_BASE) : st->duration * tb;
+    if (st->avg_frame_rate.num > 0) frameDur = 1.0 / av_q2d(st->avg_frame_rate);
+    audio = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0) >= 0;
+    vs = s;
+}
+
+VideoReader::~VideoReader() {
+    sws_freeContext(sws);
+    av_packet_free(&pkt);
+    av_frame_free(&frm);
+    av_frame_free(&cpuFrm);
+    avcodec_free_context(&dec);
+    avformat_close_input(&fmt);
+}
+
+bool VideoReader::decodeOne() {
+    for (;;) {
+        // receive into cpuFrm (scratch), so a failed call at end of file never wipes the last good frame
+        av_frame_unref(cpuFrm);
+        int r = avcodec_receive_frame(dec, cpuFrm);
+        if (r == 0) {
+            av_frame_unref(frm);
+            av_frame_move_ref(frm, cpuFrm);
+            if (frm->best_effort_timestamp != AV_NOPTS_VALUE) lastPts = frm->best_effort_timestamp * tb - t0;
+            else lastPts += frameDur;
+            return true;
+        }
+        if (r != AVERROR(EAGAIN)) return false;       // EOF or error
+        if (av_read_frame(fmt, pkt) < 0) {
+            avcodec_send_packet(dec, nullptr);        // drain the last frames
+            continue;
+        }
+        if (pkt->stream_index == vs) avcodec_send_packet(dec, pkt);
+        av_packet_unref(pkt);
+    }
+}
+
+QImage VideoReader::frameAt(double t, QSize box, bool exact) {
+    if (!ok()) return {};
+    const double eps = frameDur / 2;
+    bool hasFrame = lastPts >= 0;
+    // Target a little ahead of what we have (playback, slow scrub): keep decoding, no seek.
+    bool forward = hasFrame && t >= lastPts - eps && t - lastPts < 1.0;
+    if (!forward) {
+        av_seek_frame(fmt, vs, int64_t((t + t0) / tb), AVSEEK_FLAG_BACKWARD);
+        avcodec_flush_buffers(dec);
+        lastPts = -1;
+        if (!decodeOne()) return {};
+        if (!exact) return toImage(box);
+    }
+    while (lastPts < t - eps)
+        if (!decodeOne()) break;
+    return lastPts >= 0 ? toImage(box) : QImage();
+}
+
+QImage VideoReader::toImage(QSize box) {
+    if (frm->format < 0 || frm->width <= 0) return {};   // nothing decoded
+    AVFrame* f = frm;
+    if (frm->hw_frames_ctx) {                    // GPU frame: copy to system memory first
+        av_frame_unref(cpuFrm);
+        if (av_hwframe_transfer_data(cpuFrm, frm, 0) < 0) return {};
+        f = cpuFrm;
+    }
+    QSize src(f->width, f->height);
+    QSize dst = src.scaled(box, Qt::KeepAspectRatio);
+    if (dst.isEmpty()) return {};
+    // MJPEG proxies are "yuvj" (full range): pass the plain format plus the range explicitly.
+    AVPixelFormat pf = AVPixelFormat(f->format);
+    bool full = f->color_range == AVCOL_RANGE_JPEG;
+    switch (pf) {
+        case AV_PIX_FMT_YUVJ420P: pf = AV_PIX_FMT_YUV420P; full = true; break;
+        case AV_PIX_FMT_YUVJ422P: pf = AV_PIX_FMT_YUV422P; full = true; break;
+        case AV_PIX_FMT_YUVJ444P: pf = AV_PIX_FMT_YUV444P; full = true; break;
+        default: break;
+    }
+    sws = sws_getCachedContext(sws, src.width(), src.height(), pf, dst.width(), dst.height(), AV_PIX_FMT_RGB32,
+                               SWS_BILINEAR, nullptr, nullptr, nullptr);
+    if (!sws) return {};
+    // AVCOL_SPC_* values match SWS_CS_*; untagged video: guess from size (HD = BT.709)
+    int cs = f->colorspace != AVCOL_SPC_UNSPECIFIED ? int(f->colorspace) : src.height() > 576 ? SWS_CS_ITU709 : SWS_CS_ITU601;
+    const int* coefs = sws_getCoefficients(cs);
+    sws_setColorspaceDetails(sws, coefs, full ? 1 : 0, coefs, 1, 0, 1 << 16, 1 << 16);
+    QImage img(dst, QImage::Format_RGB32);
+    uint8_t* data[4] = {img.bits(), nullptr, nullptr, nullptr};
+    int lines[4] = {int(img.bytesPerLine()), 0, 0, 0};
+    sws_scale(sws, f->data, f->linesize, 0, src.height(), data, lines);
+    return img;
+}
+
+void VideoReader::setFast(bool on) {
+    if (!dec) return;
+    dec->skip_loop_filter = on ? AVDISCARD_ALL : AVDISCARD_DEFAULT;
+    dec->skip_frame = on ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+}

@@ -1,0 +1,240 @@
+#include "../src/compositor.h"
+#include "../src/exporter.h"
+#include "../src/media.h"
+#include <QDir>
+#include <QFile>
+#include <QGuiApplication>
+#include <QPainter>
+#include <QTemporaryDir>
+#include <cstdio>
+#include <cstdlib>
+#include <chrono>
+
+#define CHECK(x) do { if (!(x)) { std::printf("FAIL line %d: %s\n", __LINE__, #x); return 1; } } while (0)
+
+// Solid colours chosen by path, so pixel checks are exact. "four3" is 4:3, "split" is red | blue halves.
+struct Fake : FrameSource {
+    QImage frame(const QString& path, double, QSize, bool) override {
+        QImage im(path == "four3" ? QSize(400, 300) : path == "big" ? QSize(1920, 1080) : QSize(160, 90), QImage::Format_RGB32);
+        QColor col = path == "red" ? QColor(255, 0, 0) : path == "blue" ? QColor(0, 0, 255) : path == "white" ? QColor(255, 255, 255)
+                   : path == "grey" ? QColor(100, 100, 100) : path == "orange" ? QColor(200, 100, 50) : QColor(0, 255, 0);
+        im.fill(col);
+        if (path == "edge" || path == "big") {   // sharp vertical edge
+            im.fill(Qt::black);
+            QPainter(&im).fillRect(im.width() / 2, 0, im.width() / 2, im.height(), Qt::white);
+        }
+        if (path == "split") for (int y = 0; y < 90; ++y) for (int x = 80; x < 160; ++x) im.setPixelColor(x, y, Qt::blue);
+        if (path == "split") for (int y = 0; y < 90; ++y) for (int x = 0; x < 80; ++x) im.setPixelColor(x, y, Qt::red);
+        return im;
+    }
+};
+
+static bool near(QRgb c, int r, int g, int b, int tol = 3) {
+    return abs(qRed(c) - r) <= tol && abs(qGreen(c) - g) <= tol && abs(qBlue(c) - b) <= tol;
+}
+
+static Timeline canvas() {
+    Timeline tl;
+    tl.width = 1600; tl.height = 900;
+    tl.background = QColor(10, 20, 30);
+    return tl;
+}
+static Clip vid(const QString& p, double len, double start, int track) { return Clip::media(ClipKind::Video, p, len, start, track); }
+static QImage draw(const Timeline& tl, double t = 0.5) { Fake f; return renderFrame(tl, t, {160, 90}, f, true); }
+
+int main(int argc, char** argv) {
+    useDataTemp();
+    qputenv("QT_QPA_PLATFORM", "offscreen");
+    QGuiApplication app(argc, argv);
+    const QString clips = dataDir() + "/testmedia/clips/";
+
+    Timeline tl = canvas();
+    QImage im = draw(tl);
+    CHECK(im.size() == QSize(160, 90) && near(im.pixel(80, 45), 10, 20, 30, 0));   // background only
+
+    tl.clips = {vid("red", 2, 0, 0)};
+    im = draw(tl);
+    CHECK(near(im.pixel(1, 1), 255, 0, 0, 0) && near(im.pixel(158, 88), 255, 0, 0, 0));   // fills 16:9
+
+    tl.clips = {vid("four3", 2, 0, 0)};
+    im = draw(tl);
+    CHECK(near(im.pixel(5, 45), 10, 20, 30, 0) && near(im.pixel(80, 45), 0, 255, 0, 0));   // letterbox
+
+    tl.clips = {vid("red", 2, 0, 0), vid("blue", 2, 0, 1)};
+    tl.clips[1].tf.scale = 0.5;
+    im = draw(tl);
+    CHECK(near(im.pixel(80, 45), 0, 0, 255) && near(im.pixel(20, 45), 255, 0, 0) && near(im.pixel(80, 5), 255, 0, 0));
+
+    tl.clips[1].tf.opacity = 0.5; tl.clips[1].tf.scale = 1;
+    im = draw(tl);
+    CHECK(near(im.pixel(80, 45), 128, 0, 128));
+
+    tl.tracks[1].hidden = true;
+    im = draw(tl);
+    CHECK(near(im.pixel(80, 45), 255, 0, 0, 0));   // hidden track not drawn
+
+    tl.clips = {vid("split", 2, 0, 0)};
+    tl.clips[0].tf.cropL = 0.5;
+    im = draw(tl);
+    CHECK(near(im.pixel(80, 45), 0, 0, 255) && near(im.pixel(30, 45), 10, 20, 30, 0));   // only the blue half, 80x90
+
+    tl.clips = {vid("grey", 2, 0, 0)};
+    tl.clips[0].color.brightness = 0.5;
+    im = draw(tl);
+    CHECK(qRed(im.pixel(80, 45)) > 200);
+    tl.clips[0].color = {};
+    tl.clips[0].path = "orange"; tl.clips[0].color.saturation = 0;
+    im = draw(tl);
+    CHECK(qRed(im.pixel(80, 45)) == qGreen(im.pixel(80, 45)) && qGreen(im.pixel(80, 45)) == qBlue(im.pixel(80, 45)));
+
+    Clip txt; txt.kind = ClipKind::Text; txt.still = true; txt.out = 2; txt.text = "HELLO\nWORLD"; txt.track = 0;
+    tl.clips = {txt};
+    im = draw(tl);
+    bool drawn = false;
+    for (int y = 25; y < 65; ++y) for (int x = 40; x < 120; ++x) drawn |= im.pixel(x, y) != qRgb(10, 20, 30);
+    CHECK(drawn);
+
+    // transitions: red 0..2, blue 2..4, window [1.5, 2.5], t = 2 gives p = 0.5
+    tl.clips = {vid("red", 2, 0, 0), vid("blue", 2, 2, 0)};
+    tl.clips[1].transition = Transition::Crossfade; tl.clips[1].transitionDur = 1;
+    im = draw(tl, 2.0);
+    CHECK(near(im.pixel(80, 45), 128, 0, 128));
+    im = draw(tl, 1.0);
+    CHECK(near(im.pixel(80, 45), 255, 0, 0, 0));   // outside the window
+    tl.clips[1].transition = Transition::WipeLeft;
+    im = draw(tl, 2.0);
+    CHECK(near(im.pixel(20, 45), 0, 0, 255, 0) && near(im.pixel(140, 45), 255, 0, 0, 0));
+
+    // a clip with transitions on both sides: the first half of the outgoing one must be drawn too
+    // red 0..2, blue 2..4 (crossfade in), white 4..6 (crossfade in); t = 3.75 is p = 0.25 into white
+    tl.clips = {vid("red", 2, 0, 0), vid("blue", 2, 2, 0), vid("white", 2, 4, 0)};
+    tl.clips[1].transition = tl.clips[2].transition = Transition::Crossfade;
+    tl.clips[1].transitionDur = tl.clips[2].transitionDur = 1;
+    im = draw(tl, 3.75);
+    CHECK(near(im.pixel(80, 45), 64, 64, 255));
+
+    // effects (libavfilter)
+    {
+        const auto fxClip = [&](const QString& p) { tl.clips = {vid(p, 2, 0, 0)}; return &tl.clips[0].fx; };
+        const auto cube = [&](const char* name, const QString& body) {
+            const QString f = dataDir() + "/tmp/" + name;
+            QFile file(f);
+            if (file.open(QIODevice::WriteOnly)) file.write(body.toLatin1());
+            return f;
+        };
+        const char* corners[8] = {"0 0 0", "1 0 0", "0 1 0", "1 1 0", "0 0 1", "1 0 1", "0 1 1", "1 1 1"};   // red varies fastest
+        const char* inverted[8] = {"1 1 1", "0 1 1", "1 0 1", "0 0 1", "1 1 0", "0 1 0", "1 0 0", "0 0 0"};
+        const auto cubeText = [&](const char* const* rows) {
+            QString s = "LUT_3D_SIZE 2\n";
+            for (int i = 0; i < 8; ++i) s += QString(rows[i]) + "\n";
+            return s;
+        };
+
+        Effects* fx = fxClip("edge");
+        CHECK(near(draw(tl).pixel(79, 45), 0, 0, 0, 0) && near(draw(tl).pixel(80, 45), 255, 255, 255, 0));   // sharp without effects
+        fx->blur = 1;
+        im = draw(tl);
+        CHECK(qRed(im.pixel(79, 45)) > 20 && qRed(im.pixel(79, 45)) < 235 && qRed(im.pixel(80, 45)) > 20 && qRed(im.pixel(80, 45)) < 235);
+        CHECK(near(im.pixel(20, 45), 0, 0, 0) && near(im.pixel(140, 45), 255, 255, 255));   // away from the edge: unchanged
+
+        fx = fxClip("white");
+        fx->vignette = 1;
+        im = draw(tl);
+        CHECK(near(im.pixel(80, 45), 255, 255, 255, 6) && qRed(im.pixel(1, 1)) < 200);
+
+        fx = fxClip("grey");
+        fx->sharpen = 1;
+        CHECK(near(draw(tl).pixel(80, 45), 100, 100, 100, 3));   // flat area stays flat
+
+        tl.tracks[1].hidden = false;
+        tl.clips = {vid("red", 2, 0, 0), vid("green", 2, 0, 1)};
+        tl.clips[1].fx.chromaKey = true;
+        im = draw(tl);
+        CHECK(near(im.pixel(80, 45), 255, 0, 0, 3) && near(im.pixel(2, 2), 255, 0, 0, 3));   // green is keyed out, red shows
+        tl.clips[1].fx.chromaKey = false;
+        CHECK(near(draw(tl).pixel(80, 45), 0, 255, 0, 3));
+
+        fx = fxClip("orange");
+        fx->lut = cube("id.cube", cubeText(corners));
+        CHECK(near(draw(tl).pixel(80, 45), 200, 100, 50, 3));
+        fx->lut = cube("inv.cube", cubeText(inverted));
+        CHECK(near(draw(tl).pixel(80, 45), 55, 155, 205, 3));
+        fx->lutStrength = 0.5;
+        CHECK(near(draw(tl).pixel(80, 45), 128, 128, 128, 3));
+        fx->lutStrength = 0;
+        CHECK(near(draw(tl).pixel(80, 45), 200, 100, 50, 3));
+        fx->lutStrength = 1;
+        fx->lut = dataDir() + "/tmp/does-not-exist.cube";
+        CHECK(near(draw(tl).pixel(80, 45), 200, 100, 50, 0));
+        fx->lut = cube("bad.cube", "this is not a LUT\n");
+        CHECK(near(draw(tl).pixel(80, 45), 200, 100, 50, 0));
+
+        // blur radius is relative: the 640x360 export looks like the 160x90 preview
+        fx = fxClip("edge");
+        fx->blur = 1;
+        Fake f;
+        const QImage prev = renderFrame(tl, 0.5, {160, 90}, f, true);
+        const QImage big = renderFrame(tl, 0.5, {640, 360}, f, true).scaled(160, 90, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        long diff = 0;
+        for (int y = 0; y < 90; ++y) for (int x = 0; x < 160; ++x) diff += abs(qRed(prev.pixel(x, y)) - qRed(big.pixel(x, y)));
+        std::printf("  preview vs export mean abs diff: %.2f\n", diff / (160.0 * 90));
+        CHECK(diff / (160.0 * 90) < 4);
+
+        // speed: one 1920x1080 frame with blur + vignette
+        fx = fxClip("big");
+        fx->blur = 1; fx->vignette = 0.5;
+        renderFrame(tl, 0.5, {1920, 1080}, f, true);   // builds the graphs
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 5; ++i) renderFrame(tl, 0.5, {1920, 1080}, f, true);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 5;
+        std::printf("  1920x1080 blur+vignette: %.1f ms per frame\n", ms);
+        CHECK(ms < 1000);
+    }
+
+    // one real decode
+    {
+        ReaderPool pool(2, false);
+        CHECK(!pool.frame(clips + "clip01.mp4", 0.5, {320, 180}, true).isNull());
+    }
+
+    // export
+    QTemporaryDir dir;
+    CHECK(dir.isValid());
+    double d1 = VideoReader(clips + "clip01.mp4").duration();
+    Timeline e;
+    e.width = 640; e.height = 360;
+    Clip a = vid(clips + "clip01.mp4", d1, 0, 0); a.out = 3;                       // 0..3
+    Clip b = vid(clips + "clip02.mp4", VideoReader(clips + "clip02.mp4").duration(), 3, 0);
+    b.in = 0; b.out = 4; b.speed = 2;                                              // 3..5
+    Clip o = vid(clips + "clip03.mp4", VideoReader(clips + "clip03.mp4").duration(), 1, 1); o.out = 2; o.tf.scale = 0.4;
+    Clip t = txt; t.track = 2; t.out = 2; t.text = "FrameDeck";
+    e.clips = {a, b, o, t};
+    CHECK(e.duration() == 5);
+
+    ExportSettings s; s.path = dir.filePath("out.mp4"); s.width = 640; s.height = 360; s.fps = 30; s.videoKbps = 2000;
+    std::atomic<bool> cancel{false};
+    double last = 0;
+    QString err = exportTimeline(e, s, [&](double p) { last = p; }, cancel);
+    if (!err.isEmpty()) std::printf("export error: %s\n", qPrintable(err));
+    CHECK(err.isEmpty() && last == 1 && QFile::exists(s.path));
+    VideoReader vr(s.path);
+    CHECK(vr.ok() && std::abs(vr.duration() - e.duration()) < 0.1);
+    QImage mid = vr.frameAt(2.5, {320, 180}, true);
+    long sum = 0;
+    for (int y = 0; y < mid.height(); ++y) for (int x = 0; x < mid.width(); ++x) sum += qGray(mid.pixel(x, y));
+    CHECK(!mid.isNull() && sum / (mid.width() * mid.height()) > 10);
+
+    // cancel after a few frames
+    ExportSettings sc = s; sc.path = dir.filePath("cancel.mp4");
+    int calls = 0;
+    err = exportTimeline(e, sc, [&](double) { if (++calls == 3) cancel = true; }, cancel);
+    CHECK(err == "Cancelled" && !QFile::exists(sc.path));
+
+    // never overwrite a source clip
+    cancel = false;
+    ExportSettings sw = s; sw.path = clips + "clip01.mp4";
+    CHECK(!exportTimeline(e, sw, [](double) {}, cancel).isEmpty());
+
+    std::puts("compositor_test OK");
+    return 0;
+}
