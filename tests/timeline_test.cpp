@@ -1,7 +1,9 @@
 #include "library.h"
 #include "media.h"
+#include "theme.h"
 #include "timeline.h"
 #include <QApplication>
+#include <QMimeData>
 #include <QSignalSpy>
 #include <QtTest>
 #include <cstdio>
@@ -19,6 +21,7 @@ struct F {
     F() : v(&tl, lib) {
         v.resize(1000, 420);
         v.setSnap(false);
+        tl.magnetMain = false;                           // the older tests place Main clips freely
         v.commit = [this](Timeline b) { ++n; last = std::move(b); };
     }
     int add(ClipKind k, double start, double dur, int track) {
@@ -259,6 +262,97 @@ int main(int argc, char** argv) {
         f.tl.tracks[4].locked = true;
         f.v.selectAll();
         CHECK(!f.v.grab().isNull() && f.n == 0);
+    }
+
+    {   // header icon buttons are the same toggles as the Track flags
+        F f;
+        f.v.show();
+        QTest::mouseMove(&f.v, f.v.headerButton(1, 2).center());   // hover state paints
+        CHECK(!f.v.grab().isNull());
+        f.click(f.v.headerButton(1, 2).center());
+        CHECK(f.tl.tracks[1].locked && f.n == 1);
+        f.v.toggleTrack(1, 2);
+        CHECK(!f.tl.tracks[1].locked && f.n == 2);
+        f.click(f.v.headerButton(3, 0).center());
+        CHECK(f.tl.tracks[3].muted && !f.tl.tracks[3].hidden);
+        CHECK(!f.v.grab().isNull());
+    }
+    {   // magnet: Main stays packed
+        F f;
+        f.tl.magnetMain = true;
+        f.add(ClipKind::Video, 0, 4, 0);
+        int b = f.add(ClipKind::Video, 4, 4, 0), c = f.add(ClipKind::Video, 8, 4, 0);
+        f.add(ClipKind::Video, 9, 2, 1);
+        f.click(f.at(5, 0));
+        f.v.deleteSelected();                            // delete closes the gap, one undo step
+        CHECK(f.tl.clips.size() == 3 && f.tl.clips[1].start == 4 && f.tl.clips[2].start == 9 && f.n == 1);
+        (void)b; (void)c;
+        // move the last Main clip between the two: reorder, no refusal
+        f.tl.clips.clear();
+        f.add(ClipKind::Video, 0, 4, 0); f.add(ClipKind::Video, 4, 4, 0); c = f.add(ClipKind::Video, 8, 4, 0);
+        f.n = 0;
+        f.drag(f.at(10, 0), f.at(5.5, 0));               // start 3.5, middle 5.5: between the two
+        CHECK(f.n == 1 && f.tl.clips[c].start == 4 && f.tl.clips[1].start == 8 && f.tl.clips[0].start == 0);
+        CHECK(f.last.clips[c].start == 8);               // undo snapshot is the state before
+        // the glide: drawn from the drop position to the final one, then exactly there
+        if (theme::reducedMotion()) CHECK(!f.v.gliding() && f.v.shownStart(c) == 4);
+        else {
+            CHECK(f.v.gliding() && std::abs(f.v.shownStart(c) - 4) > 0.1 && std::abs(f.v.shownStart(1) - 8) > 0.1);
+            QTest::qWait(400);
+            CHECK(!f.v.gliding() && f.v.shownStart(c) == 4 && f.v.shownStart(1) == 8);
+        }
+        // trim: clip 0 is 0..4, its right edge is at 4; the next clip follows
+        f.drag(QPoint(int(f.v.tToX(4)) - 2, f.v.rowY(0) + 28), QPoint(int(f.v.tToX(3)), f.v.rowY(0) + 28));
+        CHECK(std::abs(f.tl.clips[0].length() - 3) < 0.05 && std::abs(f.tl.clips[c].start - 3) < 0.05);
+        // off: the old behaviour (overlap refused, gaps stay)
+        f.tl.magnetMain = false;
+        const double s1 = f.tl.clips[1].start;
+        f.drag(f.at(f.tl.clips[1].start + 1, 0), f.at(f.tl.clips[c].start + 1, 0));
+        CHECK(f.tl.clips[1].start == s1);
+        f.click(f.at(f.tl.clips[c].start + 1, 0));
+        f.v.deleteSelected();
+        CHECK(f.tl.clips[1].start == s1);
+        // the toggle: turning it on packs once
+        const int n = f.n;
+        f.v.setMagnet(true);
+        CHECK(f.tl.magnetMain && f.n == n + 1 && f.tl.clips[1].start == f.tl.clips[0].length());
+        f.v.setMagnet(false);
+        f.v.setMagnet(true);
+        CHECK(f.n == n + 1);                             // already packed: no extra undo step
+    }
+    {   // dropping a library clip on Main between two clips inserts and shifts; with magnet off it goes to the end
+        const QString path = dataDir() + "/testmedia/clips/clip01.mp4";
+        const int mi = lib->add(path);
+        for (int i = 0; i < 400 && !lib->at(mi).ready; ++i) QTest::qWait(50);
+        CHECK(lib->at(mi).ready);
+        const double d = lib->at(mi).dur;
+        for (bool magnet : {true, false}) {
+            F f;
+            f.tl.magnetMain = magnet;
+            f.add(ClipKind::Video, 0, 4, 0);
+            f.add(ClipKind::Video, 4, 4, 0);
+            QMimeData md;
+            md.setData("application/x-framedeck-media", QByteArray::number(mi));
+            QDragEnterEvent enter(f.at(3, 0), Qt::CopyAction, &md, Qt::LeftButton, Qt::NoModifier);   // Qt only routes a drop after an accepted enter
+            QApplication::sendEvent(&f.v, &enter);
+            QDropEvent ev(QPointF(f.at(3, 0)), Qt::CopyAction, &md, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(&f.v, &ev);
+            CHECK(f.tl.clips.size() == 3 && f.n == 1);
+            if (magnet) CHECK(f.tl.clips[2].start == 4 && std::abs(f.tl.clips[1].start - (4 + d)) < 1e-9 && f.tl.clips[0].start == 0);
+            else CHECK(f.tl.clips[2].start == 8 && f.tl.clips[1].start == 4);
+        }
+    }
+    {   // empty state and a clip look with badges, text, locked track
+        F f;
+        CHECK(!f.v.grab().isNull());
+        int a = f.add(ClipKind::Video, 0, 4, 0);
+        f.tl.clips[a].speed = 2;
+        f.tl.clips[a].fx.blur = 0.5;
+        f.tl.tracks[1].locked = true;
+        f.add(ClipKind::Video, 1, 2, 1);
+        f.v.setSelected(a);
+        QTest::mouseMove(&f.v, f.at(1, 0));
+        CHECK(!f.v.grab().isNull());
     }
 
     std::puts("timeline_test OK");

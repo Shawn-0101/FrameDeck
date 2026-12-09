@@ -75,6 +75,23 @@ bool Timeline::split(int index, double t) {
     return true;
 }
 
+bool Timeline::packMain() {
+    std::vector<int> ids;
+    for (size_t i = 0; i < clips.size(); ++i) if (clips[i].track == 0) ids.push_back(int(i));
+    // Centre order: a clip dropped past a neighbour's middle goes behind it.
+    std::stable_sort(ids.begin(), ids.end(), [this](int a, int b) {
+        return clips[a].start + clips[a].length() / 2 < clips[b].start + clips[b].length() / 2;
+    });
+    bool moved = false;
+    double t = 0;
+    for (int i : ids) {
+        moved |= std::abs(clips[i].start - t) > 1e-9;
+        clips[i].start = t;
+        t += clips[i].length();
+    }
+    return moved;
+}
+
 void Timeline::rippleDelete(int index) {
     if (index < 0 || index >= int(clips.size())) return;
     const Clip gone = clips[index];

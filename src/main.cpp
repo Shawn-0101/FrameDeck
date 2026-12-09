@@ -143,6 +143,11 @@ public:
         aSnap->setChecked(true);
         aSnap->setToolTip("Snap clips to cuts, markers and the playhead  (N)");
         connect(aSnap, &QAction::toggled, this, [this](bool on) { timeline->setSnap(on); });
+        magnetAct = act("magnet", "Magnetic Main track", "magnet", {}, [] {});
+        magnetAct->setCheckable(true);
+        magnetAct->setChecked(tl.magnetMain);
+        magnetAct->setToolTip("Main track clips stay packed with no gaps: delete, move and trim close them");
+        connect(magnetAct, &QAction::toggled, this, [this](bool on) { timeline->setMagnet(on); });
         QAction* aZoomIn = act("zoomIn", "Zoom in", "zoom-in", {}, [this] { timeline->zoomIn(); });
         QAction* aZoomOut = act("zoomOut", "Zoom out", "zoom-out", {}, [this] { timeline->zoomOut(); });
         aZoomIn->setToolTip("Zoom in  (+)");
@@ -245,6 +250,7 @@ public:
         for (QAction* a : {aSplit, aDelete, aRipple, aFreeze, aDetach, aText, aMarker}) tools->addWidget(button(a, false));
         sep(tools);
         tools->addWidget(button(aSnap, false));
+        tools->addWidget(button(magnetAct, false));
         tools->addStretch();
         zoomSlider = new QSlider(Qt::Horizontal);
         // Log scale over the timeline's zoom range; the timeline owns the value and reports every change.
@@ -561,6 +567,7 @@ private:
     void resetDocument(Timeline t, const QString& path) {
         if (playing) togglePlay();
         tl = std::move(t);
+        magnetAct->setChecked(tl.magnetMain);
         projectPath = path;
         undo.clear();
         redo.clear();
@@ -638,7 +645,9 @@ private:
         modified = true;
         updateTitle();
         to.push_back(tl);
+        const bool magnet = tl.magnetMain;               // the toggle is a setting, not an edit: undo keeps it
         tl = std::move(from.back());
+        tl.magnetMain = magnet;
         from.pop_back();
         timeline->setSelected(-1);
         requestFrame(true);
@@ -772,6 +781,7 @@ private:
     QLabel* timeLabel;
     QLabel* titleLabel;
     QAction* playAct;
+    QAction* magnetAct;
     QSlider* zoomSlider;
     QSet<QString> warned;
     QLabel* perfLabel;

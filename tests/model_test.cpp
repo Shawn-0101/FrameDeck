@@ -106,6 +106,25 @@ int main() {
     x.tracks[1].locked = true;
     CHECK(x.clips[x.addText(10)].track == 2);
 
+    // packMain: Main clips back to back from 0, other tracks untouched
+    Timeline m;
+    for (int i = 0; i < 3; ++i) m.clips.push_back(Clip::media(ClipKind::Video, "m", 4, i * 4, 0));   // 0..4, 4..8, 8..12
+    m.clips.push_back(Clip::media(ClipKind::Video, "o", 2, 5, 1));
+    CHECK(!m.packMain());
+    m.clips.erase(m.clips.begin() + 1);                // delete: the gap closes
+    CHECK(m.packMain() && m.clips[0].start == 0 && m.clips[1].start == 4 && m.clips[2].start == 5);
+    m.clips[0].out = 3;                                // trim right: the next clip follows
+    CHECK(m.packMain() && m.clips[1].start == 3 && m.clips[2].start == 5);
+    m.clips[1].in = 1; m.clips[1].start = 4;           // trim left leaves a gap at 3..4
+    CHECK(m.packMain() && m.clips[1].start == 3 && m.clips[1].length() == 3);
+    m.clips[0].start = 9;                              // moved past the other clip's middle: reordered
+    CHECK(m.packMain() && m.clips[1].start == 0 && m.clips[0].start == 3 && m.clips[0].start + m.clips[0].length() == 6);
+    m.clips[0].start = 0.5;                            // centre 2.0 is behind the other clip's 1.5: keeps its place
+    CHECK(m.packMain() && m.clips[0].start == 3 && m.clips[1].start == 0);
+    m.clips[0].start = -1;                             // centre 0.5: now in front
+    CHECK(m.packMain() && m.clips[0].start == 0 && m.clips[1].start == 3);
+    CHECK(m.clips[2].track == 1 && m.clips[2].start == 5);   // overlay clip unchanged
+
     std::puts("model_test OK");
     return 0;
 }

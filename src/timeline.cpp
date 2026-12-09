@@ -6,6 +6,7 @@
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPainterPath>
 #include <algorithm>
 #include <cmath>
 #include <iterator>
@@ -34,17 +35,71 @@ TimelineView::TimelineView(Timeline* tl, MediaLibrary* lib, QWidget* parent)
     setMouseTracking(true);
     setFocusPolicy(Qt::ClickFocus);
     setMinimumHeight(R + H * tl->trackCount() + 56);
+    glideAnim.setStartValue(1.0);
+    glideAnim.setEndValue(0.0);
+    glideAnim.setDuration(160);
+    glideAnim.setEasingCurve(theme::easeOut());
+    connect(&glideAnim, &QVariantAnimation::valueChanged, this, [this](const QVariant& v) { glideK = v.toDouble(); update(); });
+    connect(&glideAnim, &QVariantAnimation::finished, this, [this] { glideOff.clear(); update(); });
+    scrollAnim.setDuration(200);
+    scrollAnim.setEasingCurve(theme::easeOut());
+    connect(&scrollAnim, &QVariantAnimation::valueChanged, this, [this](const QVariant& v) { scroll = v.toDouble(); update(); });
+}
+
+double TimelineView::shownStart(int i) const {
+    const double off = gliding() && i < int(glideOff.size()) ? glideOff[i] * glideK : 0;
+    return tl->clips[i].start + off;
+}
+
+// Offsets are measured from the new place; a glide that is still running is retargeted, never restarted from the end.
+void TimelineView::packAndGlide(const std::vector<double>& from) {
+    tl->packMain();
+    if (theme::reducedMotion() || from.size() != tl->clips.size()) return;
+    std::vector<double> off(from.size());
+    bool any = false;
+    for (size_t i = 0; i < off.size(); ++i) {
+        const double now = i < glideOff.size() && gliding() ? glideOff[i] * glideK : 0;
+        off[i] = from[i] - tl->clips[i].start + now;
+        any |= std::abs(off[i]) > 1e-6;
+    }
+    glideAnim.stop();
+    if (!any) return;
+    glideOff = std::move(off);
+    glideK = 1;
+    glideAnim.start();
+}
+
+// Playback follow: a small step glides, a jump (Home, End, a click) lands at once.
+void TimelineView::scrollTo(double target) {
+    scrollAnim.stop();
+    if (theme::reducedMotion() || std::abs(target - scroll) > 3 * width()) { scroll = target; return; }
+    scrollAnim.setStartValue(scroll);
+    scrollAnim.setEndValue(target);
+    scrollAnim.start();
+}
+
+void TimelineView::setMagnet(bool on) {
+    if (tl->magnetMain == on) return;
+    Timeline b = *tl;
+    tl->magnetMain = on;
+    if (on && tl->packMain()) finish(b);
+    update();
 }
 
 void TimelineView::setPlayhead(double t, bool follow) {
+    const bool step = std::abs(t - ph) < 1;
     ph = t;
-    if (follow && (tToX(t) > width() - 40 || tToX(t) < HDR)) scroll = std::max(0.0, t * pps - 40);
+    if (follow && (tToX(t) > width() - 40 || tToX(t) < HDR)) {
+        const double target = std::max(0.0, t * pps - 40);
+        if (step) scrollTo(target); else { scrollAnim.stop(); scroll = target; }
+    }
     update();
 }
 
 void TimelineView::zoomToFit() {
     double d = tl->duration();
     if (d > 0) pps = std::clamp((width() - HDR - 60) / d, kMinZoom, kMaxZoom);
+    scrollAnim.stop();
     scroll = 0;
     update();
     emit zoomChanged(pps);
@@ -53,6 +108,7 @@ void TimelineView::zoomToFit() {
 void TimelineView::zoomAt(double factor, double x) {
     double tAt = xToT(x);
     pps = std::clamp(pps * factor, kMinZoom, kMaxZoom);
+    scrollAnim.stop();                            // zoom is immediate
     scroll = std::max(0.0, tAt * pps - (x - HDR));
     update();
     emit zoomChanged(pps);
@@ -182,6 +238,7 @@ void TimelineView::deleteSelected() {
     if (ids.empty()) return;
     Timeline b = *tl;
     for (auto it = ids.rbegin(); it != ids.rend(); ++it) tl->clips.erase(tl->clips.begin() + *it);   // high index first
+    if (tl->magnetMain) tl->packMain();
     setSel({});
     finish(b);
 }
@@ -207,7 +264,8 @@ void TimelineView::copySelected() {
 bool TimelineView::addClip(Clip c) {
     if (c.track < 0 || c.track >= tl->trackCount() || tl->tracks[c.track].locked ||
         (tl->tracks[c.track].kind == TrackKind::Visual) != c.visual()) return false;
-    if (tl->overlaps(c.track, c.start, c.end(), -1)) c.start = tl->trackEnd(c.track);
+    const bool packed = tl->magnetMain && c.track == 0;      // Main packs itself: a taken slot is an insert
+    if (!packed && tl->overlaps(c.track, c.start, c.end(), -1)) c.start = tl->trackEnd(c.track);
     tl->clips.push_back(c);
     return true;
 }
@@ -218,6 +276,7 @@ void TimelineView::paste() {
     size_t first = tl->clips.size();
     for (Clip c : clipboard) { c.start += ph; addClip(c); }
     if (tl->clips.size() == first) return;
+    if (tl->magnetMain) tl->packMain();
     std::vector<int> added;
     for (size_t i = first; i < tl->clips.size(); ++i) added.push_back(int(i));
     setSel(added);
@@ -235,6 +294,7 @@ void TimelineView::duplicateSelected() {
     size_t first = tl->clips.size();
     for (const Clip& c : copies) addClip(c);
     if (tl->clips.size() == first) return;
+    if (tl->magnetMain) tl->packMain();
     std::vector<int> added;
     for (size_t i = first; i < tl->clips.size(); ++i) added.push_back(int(i));
     setSel(added);
@@ -269,6 +329,7 @@ QPixmap TimelineView::thumbFor(const QString& path, int h) {
 
 void TimelineView::paintEvent(QPaintEvent*) {
     QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing);
     p.fillRect(rect(), theme::bg0);
     const std::vector<int> ord = order();
 
@@ -280,66 +341,134 @@ void TimelineView::paintEvent(QPaintEvent*) {
     p.setPen(theme::t1);
     for (double t = std::floor(xToT(HDR) / step) * step; tToX(t) < width(); t += step) {
         int x = int(tToX(t));
-        p.drawLine(x, R - 8, x, R);
-        p.drawText(x + 3, R - 10, fmtTime(t));
-    }
-    p.setPen(Qt::NoPen);
-    p.setBrush(theme::warn);
-    for (double m : tl->markers) {
-        int x = int(tToX(m));
-        p.drawRect(x, R - 14, 1, 14);
-        p.drawPolygon(QPolygon({QPoint(x, R - 14), QPoint(x + 8, R - 10), QPoint(x, R - 6)}));
+        p.fillRect(x, R - 8, 1, 8, theme::t2);
+        p.drawText(x + 4, R - 10, fmtTime(t));
     }
 
     // track rows
     for (size_t row = 0; row < ord.size(); ++row) {
         int tr = ord[row];
         p.fillRect(QRect(0, rowY(tr) + 1, width(), H - 2), tr == 0 ? theme::bg2 : theme::bg1);
+        if (tl->tracks[tr].locked) p.fillRect(QRect(0, rowY(tr) + 1, width(), H - 2), theme::withAlpha(theme::bg0, 90));
     }
+    if (tl->clips.empty()) {                      // empty state: where the first clip goes
+        const QRect slot(HDR + 10, rowY(0) + 7, width() - HDR - 20, H - 14);
+        p.setPen(QPen(theme::t2, 1, Qt::DashLine));
+        p.setBrush(Qt::NoBrush);
+        p.drawRoundedRect(QRectF(slot).adjusted(0.5, 0.5, -0.5, -0.5), 6, 6);
+        p.drawText(slot, Qt::AlignCenter, "Drag clips here");
+    }
+
+    QFont small = p.font();
+    small.setPixelSize(10);
+    small.setBold(true);
+    const QFont normal = p.font();
 
     // clips (only the visible ones)
     for (size_t i = 0; i < tl->clips.size(); ++i) {
         const Clip& c = tl->clips[i];
-        double x0 = tToX(c.start), x1 = tToX(c.end());
+        const double sx = shownStart(int(i));
+        double x0 = tToX(sx), x1 = tToX(sx + c.length());
         if (x1 < HDR || x0 > width()) continue;
-        QRect r(int(x0), rowY(c.track) + 5, std::max(2, int(x1) - int(x0)), H - 10);
-        p.fillRect(r, kindColor(c.kind));
-        QPixmap tp = c.kind == ClipKind::Video || c.kind == ClipKind::Image ? thumbFor(c.path, r.height() - 2) : QPixmap();
-        if (!tp.isNull() && r.width() > 6) {
-            p.save();
-            p.setClipRect(r.adjusted(1, 1, -1, -1).intersected(rect()));
-            int w = tp.width();
-            int first = r.left() + std::max(0, -r.left() / w) * w;      // skip tiles left of the view
-            for (int x = first; x < std::min(r.right(), width()); x += w) p.drawPixmap(x, r.top() + 1, tp);
-            p.restore();
+        const bool locked = tl->tracks[c.track].locked;
+        const bool isSel = std::binary_search(selv.begin(), selv.end(), int(i)) || int(i) == dropHot;
+        const bool hot = int(i) == hoverClip && !isSel;
+        const QRect r(int(x0), rowY(c.track) + 5, std::max(2, int(x1) - int(x0)), H - 10);
+        QPainterPath body;
+        body.addRoundedRect(r, 4, 4);
+        const QColor kc = kindColor(c.kind);
+
+        p.save();
+        p.setOpacity(locked ? 0.5 : 1);
+        p.setClipPath(body);
+        p.fillRect(r, isSel ? kc.lighter(125) : kc);
+        const QPixmap tp = c.kind == ClipKind::Video || c.kind == ClipKind::Image ? thumbFor(c.path, r.height() - 2) : QPixmap();
+        if (!tp.isNull() && r.width() > 6) {          // filmstrip: shortcut: one thumbnail tiled, no per-time frames
+            const int w = tp.width();
+            for (int x = r.left() + std::max(0, (HDR - r.left()) / w) * w; x < std::min(r.right(), width()); x += w)
+                p.drawPixmap(x, r.top() + 2, tp);
+            p.fillRect(r, theme::withAlpha(Qt::black, 40));
         }
         if (const int mi = c.still ? -1 : lib->indexOf(c.path); mi >= 0 && (c.kind == ClipKind::Video || c.kind == ClipKind::Audio)) {
-            const std::vector<float>& pk = lib->at(mi).peaks;       // waveform in the lower half
-            const int mid = r.top() + r.height() * 3 / 4, amp = r.height() / 4 - 1;
+            const std::vector<float>& pk = lib->at(mi).peaks;
+            const bool audio = c.kind == ClipKind::Audio;
+            const int mid = audio ? r.top() + (r.height() - 14) / 2 + 2 : r.top() + r.height() * 3 / 4;
+            const int amp = audio ? (r.height() - 14) / 2 - 3 : r.height() / 4 - 1;
             const int xa = std::max(r.left() + 1, HDR), xb = std::min(r.right(), width());
-            if (!pk.empty() && c.kind == ClipKind::Video) p.fillRect(QRect(xa, r.top() + r.height() / 2, xb - xa, r.height() / 2 - 1), theme::withAlpha(theme::bg0, 110));
+            if (!pk.empty() && !audio) p.fillRect(QRect(xa, r.top() + r.height() / 2, xb - xa, r.height() / 2 - 1), theme::withAlpha(theme::bg0, 110));
             p.setPen(theme::withAlpha(theme::t0, 190));
             const double span = c.speed / pps;                       // source seconds per pixel
             for (int x = xa; x < xb && !pk.empty(); ++x) {
-                const double s = c.in + (xToT(x) - c.start) * c.speed;
+                const double s = c.in + (xToT(x) - sx) * c.speed;
                 const int i0 = std::max(0, int(s * 100)), i1 = std::min(int(pk.size()) - 1, int((s + span) * 100));
                 float m = 0;
-                for (int i = i0; i <= i1; i += std::max(1, (i1 - i0) / 8)) m = std::max(m, pk[i]);   // at most ~9 reads per pixel
+                for (int k = i0; k <= i1; k += std::max(1, (i1 - i0) / 8)) m = std::max(m, pk[k]);   // at most ~9 reads per pixel
                 const int h = int(std::sqrt(m) * amp);   // sqrt: quiet audio stays visible
-                p.drawLine(x, mid - h, x, mid + h);
+                p.drawLine(x, mid - h, x, mid + h + 1);
             }
         }
-        if (r.width() > 40) {
-            p.fillRect(QRect(r.left(), r.bottom() - 15, r.width(), 16), theme::withAlpha(theme::bg0, 150));
+        if (c.kind == ClipKind::Text && r.width() > 20) {
+            QFont f = normal;
+            f.setBold(true);
+            f.setPixelSize(15);
+            p.setFont(f);
             p.setPen(theme::t0);
-            QString label = (c.kind == ClipKind::Text ? c.text : QFileInfo(c.path).fileName()) + "  " + fmtTime(c.length());
-            p.drawText(r.adjusted(4, 0, -4, -2), Qt::AlignLeft | Qt::AlignBottom,
-                       p.fontMetrics().elidedText(label, Qt::ElideRight, r.width() - 8));
+            p.drawText(r.adjusted(8, 4, -8, -16), Qt::AlignLeft | Qt::AlignVCenter, p.fontMetrics().elidedText(c.text, Qt::ElideRight, r.width() - 16));
+            p.setFont(normal);
         }
-        bool isSel = std::binary_search(selv.begin(), selv.end(), int(i)) || int(i) == dropHot;
-        p.setPen(QPen(isSel ? theme::accent : theme::bg0, isSel ? 2 : 1));
+        p.fillRect(QRect(r.left(), r.top(), r.width(), 2), kc.lighter(170));   // kind bar
+        if (r.width() > 40) {
+            QLinearGradient g(0, r.bottom() - 20, 0, r.bottom());
+            g.setColorAt(0, theme::withAlpha(Qt::black, 0));
+            g.setColorAt(1, theme::withAlpha(Qt::black, 120));
+            p.fillRect(QRect(r.left(), r.bottom() - 20, r.width(), 21), g);
+            const QString label = p.fontMetrics().elidedText((c.kind == ClipKind::Text ? "Text" : QFileInfo(c.path).fileName()) + "  " + fmtTime(c.length()),
+                                                             Qt::ElideRight, r.width() - 10);
+            const QRect lr = r.adjusted(5, 0, -5, -2);
+            p.setPen(theme::withAlpha(Qt::black, 150));
+            p.drawText(lr.translated(1, 1), Qt::AlignLeft | Qt::AlignBottom, label);   // soft shadow
+            p.setPen(theme::t0);
+            p.drawText(lr, Qt::AlignLeft | Qt::AlignBottom, label);
+        }
+        QStringList tags;                             // badges, top right
+        if (!c.still && c.speed != 1) tags << QString::number(c.speed, 'g', 3) + "x";
+        if (!c.fx.isIdentity() || !c.color.isIdentity()) tags << "fx";
+        p.setFont(small);
+        int bx = r.right() - 4;
+        for (const QString& tag : tags) {
+            const int w = p.fontMetrics().horizontalAdvance(tag) + 8;
+            if (bx - w < r.left() + 4) break;
+            const QRect b(bx - w, r.top() + 5, w, 13);
+            p.setPen(Qt::NoPen);
+            p.setBrush(theme::withAlpha(theme::bg0, 190));
+            p.drawRoundedRect(b, 3, 3);
+            p.setPen(theme::t0);
+            p.drawText(b, Qt::AlignCenter, tag);
+            bx -= w + 3;
+        }
+        p.setFont(normal);
+        if (hot) p.fillRect(r, theme::withAlpha(Qt::white, 22));
+        p.restore();
+
         p.setBrush(Qt::NoBrush);
-        p.drawRect(r.adjusted(0, 0, -1, -1));
+        p.setPen(QPen(isSel ? theme::accent : theme::withAlpha(theme::bg0, 200), isSel ? 2 : 1));
+        p.drawRoundedRect(QRectF(r).adjusted(isSel ? 1 : 0.5, isSel ? 1 : 0.5, isSel ? -1 : -0.5, isSel ? -1 : -0.5), 4, 4);
+        if ((hot || isSel) && !locked && r.width() > 24) {      // trim handles
+            for (int side = 0; side < 2; ++side) {
+                const QRectF hr(side ? r.right() - 6 : r.left() + 2, r.top() + 8, 5, r.height() - 16);
+                p.setPen(Qt::NoPen);
+                p.setBrush(isSel ? theme::accent : theme::withAlpha(theme::t0, 200));
+                p.drawRoundedRect(hr, 2, 2);
+                p.setPen(theme::withAlpha(theme::bg0, 190));
+                p.drawLine(QPointF(hr.center().x(), hr.top() + 8), QPointF(hr.center().x(), hr.bottom() - 8));
+            }
+        }
+        if (locked && r.width() > 24) {
+            p.setPen(Qt::NoPen);
+            p.setBrush(theme::withAlpha(theme::bg0, 190));
+            p.drawRoundedRect(QRect(r.left() + 5, r.top() + 5, 16, 16), 3, 3);
+            theme::icon("lock").paint(&p, QRect(r.left() + 7, r.top() + 7, 12, 12));
+        }
         if (c.transition != Transition::None && tl->prevAdjacent(int(i)) >= 0) {   // bowtie on the cut
             int cx = int(x0), cy = r.center().y();
             p.setPen(theme::bg0);
@@ -348,8 +477,6 @@ void TimelineView::paintEvent(QPaintEvent*) {
             p.drawPolygon(QPolygon({QPoint(cx + 6, cy - 6), QPoint(cx, cy), QPoint(cx + 6, cy + 6)}));
         }
     }
-    for (int tr : ord)
-        if (tl->tracks[tr].locked) p.fillRect(QRect(0, rowY(tr) + 1, width(), H - 2), theme::withAlpha(theme::t2, 140));
 
     if (!band.isNull()) {
         p.setPen(theme::accent);
@@ -357,34 +484,61 @@ void TimelineView::paintEvent(QPaintEvent*) {
         p.drawRect(band);
     }
 
-    // playhead
-    int x = int(tToX(ph));
-    p.setPen(QPen(theme::t0, 1));
-    p.drawLine(x, 0, x, height());
-    p.setBrush(theme::t0);
-    p.drawPolygon(QPolygon({QPoint(x - 6, 0), QPoint(x + 6, 0), QPoint(x, 8)}));
+    // markers and playhead: a 1 px pole on a whole pixel, a flag or pin on top, same colour for pole and head
+    for (double m : tl->markers) {
+        const int x = int(tToX(m));
+        if (x < HDR || x > width()) continue;
+        p.fillRect(x, R, 1, height() - R, theme::withAlpha(theme::warn, 50));
+        p.fillRect(x, R - 17, 1, 17, theme::warn);
+        QPainterPath flag;
+        flag.addPolygon(QPolygonF({{x + 1.0, R - 17.0}, {x + 11.0, R - 17.0}, {x + 8.0, R - 12.5}, {x + 11.0, R - 8.0}, {x + 1.0, R - 8.0}}));
+        p.fillPath(flag, theme::warn);
+    }
+    const int x = int(tToX(ph));
+    p.fillRect(x, 0, 1, height(), theme::t0);
+    QPainterPath pin;
+    pin.addPolygon(QPolygonF({{x - 5.0, 0.0}, {x + 6.0, 0.0}, {x + 6.0, 8.0}, {x + 0.5, 13.0}, {x - 5.0, 8.0}}));
+    p.fillPath(pin, theme::t0);
 
     // header column, drawn last so it stays fixed over scrolled content
     p.fillRect(0, 0, HDR, height(), theme::bg1);
-    p.setPen(theme::bg3);
-    p.drawLine(HDR - 1, 0, HDR - 1, height());
-    static const char* letters[] = {"M", "H", "L"};
-    static const QColor onColor[] = {theme::warn, theme::accent, theme::danger};
+    p.fillRect(HDR - 1, 0, 1, height(), theme::bg3);
     for (int tr : ord) {
         const Track& t = tl->tracks[tr];
-        p.setPen(theme::t0);
-        p.drawText(QRect(6, rowY(tr) + 4, HDR - 12, 16), Qt::AlignLeft | Qt::AlignVCenter, trackName(tr));
-        bool on[] = {t.muted, t.hidden, t.locked};
+        const int y = rowY(tr);
+        const bool main = tr == 0;
+        if (main) {
+            p.fillRect(QRect(0, y + 1, HDR - 1, H - 2), theme::bg2);
+            p.fillRect(QRect(0, y + 1, 3, H - 2), theme::accent);
+        }
+        theme::icon(t.kind == TrackKind::Visual ? "media" : "detach").paint(&p, QRect(8, y + 6, 14, 14), Qt::AlignCenter, main ? QIcon::Active : QIcon::Normal);
+        QFont f = normal;
+        f.setBold(main);
+        p.setFont(f);
+        p.setPen(main ? theme::t0 : theme::t1);
+        p.drawText(QRect(27, y + 4, HDR - 33, 18), Qt::AlignLeft | Qt::AlignVCenter, trackName(tr));
+        p.setFont(normal);
+        const bool flags[] = {t.muted, t.hidden, t.locked};
         for (int k = 0; k < 3; ++k) {
             if (k == 1 && t.kind != TrackKind::Visual) continue;
-            QRect b = headerButton(tr, k);
-            p.fillRect(b, on[k] ? onColor[k] : theme::bg3);
-            p.setPen(on[k] ? theme::bg0 : theme::t1);
-            p.drawText(b, Qt::AlignCenter, letters[k]);
+            const QRect b = headerButton(tr, k);
+            const bool hov = hoverTrack == tr && hoverBtn == k, on = flags[k];
+            if (hov) { p.setPen(Qt::NoPen); p.setBrush(theme::bg3); p.drawRoundedRect(b, 4, 4); }
+            const QRect ir(b.center().x() - 7, b.center().y() - 7, 14, 14);
+            p.setOpacity(on && k != 2 ? 0.45 : k == 2 && !on && !hov ? 0.6 : 1);   // off = dimmed; an open lock rests quietly
+            const char* name = k == 0 ? "volume" : k == 1 ? (on ? "eye-off" : "eye") : (on ? "lock" : "unlock");
+            theme::icon(name).paint(&p, ir, Qt::AlignCenter, hov ? QIcon::Active : QIcon::Normal, k == 2 && on ? QIcon::On : QIcon::Off);
+            if (k == 0 && on) {                       // crossed out
+                p.setPen(QPen(theme::t1, 1.5, Qt::SolidLine, Qt::RoundCap));
+                p.drawLine(ir.left() + 1, ir.bottom() - 1, ir.right() - 1, ir.top() + 1);
+            }
+            p.setOpacity(1);
         }
     }
     for (int k = 0; k < 2; ++k) {
-        p.fillRect(addButton(k), theme::bg3);
+        p.setPen(Qt::NoPen);
+        p.setBrush(theme::bg3);
+        p.drawRoundedRect(addButton(k), 4, 4);
         p.setPen(theme::t0);
         p.drawText(addButton(k), Qt::AlignCenter, k ? "+ Audio track" : "+ Video track");
     }
@@ -482,11 +636,17 @@ void TimelineView::mouseMoveEvent(QMouseEvent* e) {
         return;
     }
     if (drag == None) {
-        int tr = trackAtY(int(pos.y()));
+        const int tr = trackAtY(int(pos.y()));
+        const bool body = tr >= 0 && pos.x() >= HDR && !tl->tracks[tr].locked;
+        const int hit = body ? clipAtPos(tr, pos.x()) : -1;
+        int btn = -1;
+        for (int k = 0; k < 3 && tr >= 0 && pos.x() < HDR; ++k)
+            if (headerButton(tr, k).contains(pos.toPoint()) && !(k == 1 && tl->tracks[tr].kind != TrackKind::Visual)) btn = k;
+        setHover(hit, btn >= 0 ? tr : -1, btn);
         bool edge = false;
         for (const Clip& c : tl->clips)
-            if (c.track == tr && (std::abs(pos.x() - tToX(c.start)) < 7 || std::abs(pos.x() - tToX(c.end())) < 7)) edge = true;
-        setCursor(edge && pos.y() >= R ? Qt::SizeHorCursor : Qt::ArrowCursor);
+            if (body && c.track == tr && (std::abs(pos.x() - tToX(c.start)) < 7 || std::abs(pos.x() - tToX(c.end())) < 7)) edge = true;
+        setCursor(edge ? Qt::SizeHorCursor : btn >= 0 ? Qt::PointingHandCursor : Qt::ArrowCursor);
         return;
     }
     if (std::any_of(dragIds.begin(), dragIds.end(), [this](int i) { return i >= int(tl->clips.size()); })) { drag = None; return; }
@@ -522,6 +682,14 @@ void TimelineView::mouseMoveEvent(QMouseEvent* e) {
     update();
 }
 
+void TimelineView::setHover(int clip, int trackBtn, int btn) {
+    if (clip == hoverClip && trackBtn == hoverTrack && btn == hoverBtn) return;
+    hoverClip = clip; hoverTrack = trackBtn; hoverBtn = btn;
+    update();
+}
+
+void TimelineView::leaveEvent(QEvent*) { setHover(-1, -1, -1); }
+
 void TimelineView::mouseReleaseEvent(QMouseEvent* e) {
     if (drag == Scrub) scrubTo(e->position().x(), true);
     else if (drag == Band) {
@@ -532,10 +700,17 @@ void TimelineView::mouseReleaseEvent(QMouseEvent* e) {
         bool bad = false;
         for (int i : dragIds) {
             const Clip& c = tl->clips[i];
-            bad |= tl->overlaps(c.track, c.start, c.end(), i);   // no overlaps on one track
+            bad |= !(tl->magnetMain && c.track == 0) && tl->overlaps(c.track, c.start, c.end(), i);   // no overlaps on one track; Main reorders instead
         }
         if (bad) for (size_t k = 0; k < dragIds.size(); ++k) tl->clips[dragIds[k]] = origs[k];
-        else if (commit) commit(std::move(before));
+        else {
+            if (tl->magnetMain) {
+                std::vector<double> from;
+                for (const Clip& c : tl->clips) from.push_back(c.start);
+                packAndGlide(from);
+            }
+            if (commit) commit(std::move(before));
+        }
         emit edited();
         update();
     } else if (drag == Move && selv.size() > 1) {
@@ -550,6 +725,7 @@ void TimelineView::wheelEvent(QWheelEvent* e) {
         zoomAt(std::pow(1.0015, e->angleDelta().y()), e->position().x());
     } else {
         int d = e->angleDelta().x() ? e->angleDelta().x() : e->angleDelta().y();
+        scrollAnim.stop();
         scroll = std::max(0.0, scroll - d);
         update();
     }
@@ -602,6 +778,14 @@ void TimelineView::dropEvent(QDropEvent* e) {
     int tr = std::max(0, trackAtY(int(e->position().y())));
     Timeline old = *tl;
     bool added = false;
+    const double dropT = t;
+    const size_t n0 = tl->clips.size();
+    const bool insert = tl->magnetMain && tr == 0;     // Main: insert before the first clip whose middle is right of the cursor
+    if (insert) {
+        t = tl->trackEnd(0);
+        for (const Clip& c : tl->clips) if (c.track == 0 && c.start + c.length() / 2 > dropT) t = std::min(t, c.start);
+    }
+    const double ins = t;
     for (const QByteArray& id : e->mimeData()->data(kMime).split(',')) {
         int i = id.toInt();
         if (i < 0 || i >= lib->count() || !lib->at(i).ready) continue;
@@ -611,6 +795,16 @@ void TimelineView::dropEvent(QDropEvent* e) {
         t = tl->clips.back().end();
         added = true;
     }
-    if (added) finish(old);
+    if (added) {
+        std::vector<double> from;
+        for (const Clip& c : tl->clips) from.push_back(c.start);
+        if (insert) {
+            double len = 0;
+            for (size_t k = n0; k < tl->clips.size(); ++k) if (tl->clips[k].track == 0) { len += tl->clips[k].length(); from[k] = dropT; }
+            for (size_t k = 0; k < n0; ++k) if (tl->clips[k].track == 0 && tl->clips[k].start >= ins - 1e-6) tl->clips[k].start += len;
+        }
+        if (tl->magnetMain) packAndGlide(from);
+        finish(old);
+    }
     e->acceptProposedAction();
 }

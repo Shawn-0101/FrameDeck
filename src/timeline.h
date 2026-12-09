@@ -2,6 +2,7 @@
 #include "model.h"
 #include <QHash>
 #include <QPixmap>
+#include <QVariantAnimation>
 #include <QWidget>
 #include <functional>
 
@@ -31,6 +32,10 @@ public:
     void setZoom(double pixelsPerSecond);                      // keeps the view centre
     void setSnap(bool on) { snapOn = on; }
     bool snapping() const { return snapOn; }
+    void setMagnet(bool on);                                   // Main track packing; turning it on packs now (one undo step)
+    // Clips glide from where a drag dropped them to their packed place; shownStart is where one is drawn now.
+    bool gliding() const { return glideAnim.state() == QAbstractAnimation::Running; }
+    double shownStart(int i) const;
 
     double tToX(double t) const { return HDR + t * pps - scroll; }
     double xToT(double x) const { return (x - HDR + scroll) / pps; }
@@ -65,6 +70,7 @@ signals:
     void presetDropped(const QString& type, int id, int clip, double t);
 
 protected:
+    void leaveEvent(QEvent*) override;
     void dragLeaveEvent(QDragLeaveEvent*) override { dropHot = -1; update(); }
     void paintEvent(QPaintEvent*) override;
     void mousePressEvent(QMouseEvent*) override;
@@ -92,6 +98,9 @@ private:
     void headerClick(QPointF pos);
     void headerMenu(QMouseEvent* e);
     QPixmap thumbFor(const QString& path, int h);
+    void packAndGlide(const std::vector<double>& from);   // pack Main, then glide clips from these starts
+    void scrollTo(double target);                 // smooth, for playback follow
+    void setHover(int clip, int trackBtn, int btn);
 
     Timeline* tl;
     MediaLibrary* lib;
@@ -114,4 +123,8 @@ private:
     std::vector<int> bandBase;     // selection kept by Ctrl+drag
     std::vector<Clip> clipboard;   // starts relative to the earliest copied clip
     QHash<QString, QPixmap> thumbs;
+    QVariantAnimation glideAnim, scrollAnim;
+    std::vector<double> glideOff;                 // seconds each clip is still behind its place, times glideK
+    double glideK = 0;
+    int hoverClip = -1, hoverTrack = -1, hoverBtn = -1;
 };

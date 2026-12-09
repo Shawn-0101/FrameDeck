@@ -214,6 +214,7 @@ bool parseTimeline(const QJsonObject& o, Timeline& t, QString& err) {
     if (t.width < 2 || t.height < 2 || t.width > 16384 || t.height > 16384) { err = "canvas size must be 2..16384 pixels"; return false; }
     if (!(t.fps > 0 && t.fps <= 240)) { err = "fps must be between 0 and 240"; return false; }
 
+    if (!readBool(o, "magnetMain", t.magnetMain, err)) return false;
     if (o.contains("markers")) {
         const QJsonValue m = o.value("markers");
         if (!m.isArray()) { err = "'markers' must be an array"; return false; }
@@ -280,6 +281,7 @@ QJsonObject toJson(const Timeline& tl) {
     QJsonArray markers;
     for (double m : tl.markers) markers.append(m);
     o["markers"] = markers;
+    o["magnetMain"] = tl.magnetMain;
 
     QJsonArray tracks;
     for (const Track& t : tl.tracks) {

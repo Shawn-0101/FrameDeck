@@ -114,6 +114,7 @@ struct Timeline {
     double fps = 30;
     QColor background = Qt::black;
     std::vector<double> markers;
+    bool magnetMain = true;             // Main track keeps its clips packed from 0 (the callers of packMain check this)
 
     int trackCount() const { return int(tracks.size()); }
     double duration() const;
@@ -125,6 +126,7 @@ struct Timeline {
     int prevAdjacent(int index) const;                // clip on the same track ending at clips[index].start, or -1
     bool overlaps(int track, double start, double end, int ignore) const;
     bool split(int index, double t);
+    bool packMain();                                  // Main clips in centre order, back to back from 0; true if any moved
     void rippleDelete(int index);                     // remove and pull later clips on that track left
     // Each returns -1 / false and changes nothing when the clip's track is locked (or the clip does not fit).
     int addText(double t);                            // 3 s text on the first free visual track above Main; returns its index
