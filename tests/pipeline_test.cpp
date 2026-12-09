@@ -45,6 +45,8 @@ int main(int argc, char** argv) {
     QElapsedTimer t;
     { ReaderPool pool(2, true); t.start(); for (int i = 0; i < n; ++i) pool.frame(orig[0], i / 30.0, out, true); }
     const double dec = t.elapsed() / double(n);
+    { ReaderPool pool(2, false); t.start(); for (int i = 0; i < n; ++i) pool.frame(orig[0], i / 30.0, out, true); }
+    std::printf("per 720p frame: decode GPU %.1f ms, CPU %.1f ms\n", dec, t.elapsed() / double(n));
     QImage img;
     { ReaderPool pool(2, true); t.start(); for (int i = 0; i < n; ++i) img = renderFrame(tl, i / 30.0, out, pool, true); }
     const double ren = t.elapsed() / double(n);

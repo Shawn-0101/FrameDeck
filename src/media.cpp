@@ -18,7 +18,11 @@ VideoReader::VideoReader(const QString& path, bool gpu) {
     dec = avcodec_alloc_context3(codec);
     if (!dec || avcodec_parameters_to_context(dec, fmt->streams[s]->codecpar) < 0) return;
     dec->thread_count = 0;                       // let FFmpeg pick
-    // FFmpeg falls back to software by itself if the GPU cannot decode this stream (e.g. 8K H.264 on Intel).
+    // GPU only for heavy streams: copying each frame back from the GPU costs more than it saves on light
+    // ones (1080p H.264: 18.8 ms GPU vs 5.4 ms CPU per frame, pipeline_test). FFmpeg falls back to
+    // software by itself if the GPU cannot decode the stream.
+    const AVCodecParameters* cp = fmt->streams[s]->codecpar;
+    gpu = gpu && cp->codec_id != AV_CODEC_ID_H264 && cp->height > 1080;
     if (gpu && av_hwdevice_ctx_create(&dec->hw_device_ctx, AV_HWDEVICE_TYPE_D3D11VA, nullptr, nullptr, 0) < 0)
         dec->hw_device_ctx = nullptr;
     if (avcodec_open2(dec, codec, nullptr) < 0) return;

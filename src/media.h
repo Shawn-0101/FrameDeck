@@ -21,7 +21,7 @@ inline void useDataTemp() {
 // Decodes video frames from one file with FFmpeg. Use from one thread only.
 class VideoReader {
 public:
-    // gpu=true: decode on the GPU (D3D11VA) when the codec/size allows it, else software.
+    // gpu=true: decode on the GPU (D3D11VA) for heavy streams (not H.264, taller than 1080 px), else software.
     explicit VideoReader(const QString& path, bool gpu = false);
     ~VideoReader();
     VideoReader(const VideoReader&) = delete;
