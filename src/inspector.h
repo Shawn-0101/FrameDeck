@@ -16,6 +16,9 @@ public:
     void showClip(int index);                      // -1 = project settings; also refreshes after undo/redo
     void setPlayhead(double t);                    // timeline seconds; moves the keyframe buttons and shows animated values, no undo step
     std::function<void(Timeline before)> commit;   // once per finished edit gesture, with the state before it
+    bool toggleKeyframe();                         // the diamond button: false when no clip is shown or the playhead is not on it
+    bool jumpKey(int dir);                         // previous (-1) / next (+1) keyframe arrow: emits seekRequested; false when there is none
+    QWidget* openSection(const QString& title);    // unfolds and scrolls to that section; null when this clip has none
 
 signals:
     void changed();                                // model changed (also live while dragging)
@@ -27,7 +30,10 @@ private:
     Clip& clip();
     void edit(const std::function<void()>& f);     // one undoable edit
     bool setSpeed(double v);                       // false = refused, would overlap the next clip
+    bool locked();                                 // the shown clip is on a locked track: nothing can be edited
     int keyIndex();                                // keyframe within half a frame of the playhead, -1 = none
+    int segmentKey();                              // keyframe at or before the playhead that has a next one, -1 = none
+    void setCurve(int preset);                     // kKeyEases index, for the segment of segmentKey()
     Keyframe& ensureKey();
     Transform& tfTarget(bool write);
     double& volTarget(bool write);

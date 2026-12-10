@@ -38,8 +38,32 @@ double prevCut(const Timeline& tl, double t) {
     return best;
 }
 
-ExportDialog::ExportDialog(const Timeline& timeline, const QString& path, QWidget* parent)
-    : QDialog(parent), tl(timeline) {
+Timeline cropToRange(const Timeline& src, double in, double out) {
+    Timeline t = src;
+    t.rangeIn = t.rangeOut = -1;
+    if (out <= in) { t.clips.clear(); t.markers.clear(); return t; }
+    constexpr double eps = 1e-6;
+    for (size_t i = t.clips.size(); i-- > 0;) {          // from the back: erasing keeps the lower indexes
+        const Clip& c = t.clips[i];
+        if (std::min(c.end(), out) - std::max(c.start, in) < 1 / t.fps - 1e-9) { t.clips.erase(t.clips.begin() + i); continue; }
+        const bool cutLeft = c.start < in - eps, cutRight = c.end() > out + eps;
+        if (cutLeft) t.trim(int(i), in, true, eps);
+        if (cutRight) t.trim(int(i), out, false, eps);
+        Clip& k = t.clips[i];                            // what was cut off must not play again at the new edge
+        if (cutLeft) { k.anim.in = Anim::None; k.fadeIn = 0; k.transition = Transition::None; }
+        if (cutRight) { k.anim.out = Anim::None; k.fadeOut = 0; }
+    }
+    for (Clip& c : t.clips) c.start = std::max(0.0, c.start - in);
+    for (size_t i = 0; i < t.clips.size(); ++i)
+        if (t.clips[i].transition != Transition::None && t.prevAdjacent(int(i)) < 0) t.clips[i].transition = Transition::None;
+    std::vector<double> m;
+    for (double x : t.markers) if (x >= in && x <= out) m.push_back(x - in);
+    t.markers = m;
+    return t;
+}
+
+ExportDialog::ExportDialog(const Timeline& timeline, const QString& path, QWidget* parent, std::pair<double, double> r)
+    : QDialog(parent), tl(timeline), range(r) {
     setWindowTitle("Export video");
     preset = new QComboBox; preset->setObjectName("preset");
     fps = new QComboBox; fps->setObjectName("fps");
@@ -63,6 +87,13 @@ ExportDialog::ExportDialog(const Timeline& timeline, const QString& path, QWidge
     form->addRow("Resolution", preset);
     form->addRow("Frame rate", fps);
     form->addRow("Quality", quality);
+    if (range.second > range.first) {
+        rangeBox = new QCheckBox(QString("Range only  (%1 s to %2 s)").arg(range.first, 0, 'f', 2).arg(range.second, 0, 'f', 2));
+        rangeBox->setObjectName("rangeOnly");
+        rangeBox->setChecked(true);
+        form->addRow(rangeBox);
+        connect(rangeBox, &QCheckBox::toggled, this, [this] { refresh(); });
+    }
     form->addRow("Save to", pathRow);
     form->addRow("Estimate", info);
     auto* ok = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
@@ -89,9 +120,12 @@ ExportSettings ExportDialog::settings() const {
     return s;
 }
 
+bool ExportDialog::rangeOnly() const { return rangeBox && rangeBox->isChecked(); }
+
 void ExportDialog::refresh() {
     const ExportSettings s = settings();
-    const double mb = (s.videoKbps + 128) * tl.duration() / 8 / 1000;   // 128 kbps AAC
+    const double dur = rangeOnly() ? range.second - range.first : tl.duration();
+    const double mb = (s.videoKbps + 128) * dur / 8 / 1000;   // 128 kbps AAC
     info->setText(QString("%1x%2, %3 kbps, about %4").arg(s.width).arg(s.height).arg(s.videoKbps)
                   .arg(mb >= 1000 ? QString::number(mb / 1000, 'f', 2) + " GB" : QString::number(mb, 'f', 1) + " MB"));
 }

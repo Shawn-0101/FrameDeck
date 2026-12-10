@@ -56,18 +56,22 @@ bool Timeline::overlaps(int track, double start, double end, int ignore) const {
     return false;
 }
 
-// The animated values at `rel` seconds from the clip start; keys must not be empty. smooth = the segment's own flag.
+static double progress(double ease1, double ease2, double w) {
+    const double v = 1 - w;
+    return 3 * v * v * w * ease1 + 3 * v * w * w * ease2 + w * w * w;
+}
+
+// The animated values at `rel` seconds from the clip start; keys must not be empty. The curve is the segment's own.
 static Keyframe sample(const std::vector<Keyframe>& k, double rel) {
     auto it = std::upper_bound(k.begin(), k.end(), rel, [](double v, const Keyframe& e) { return v < e.t; });
     if (it == k.begin()) { Keyframe r = k.front(); r.t = rel; return r; }         // before the first: hold
     const Keyframe& a = *(it - 1);
     if (it == k.end()) { Keyframe r = a; r.t = rel; return r; }                   // after the last: hold
     const Keyframe& b = *it;
-    double u = (rel - a.t) / (b.t - a.t);                                         // b.t > rel >= a.t
-    if (a.smooth) u = u * u * (3 - 2 * u);
+    const double u = progress(a.ease1, a.ease2, (rel - a.t) / (b.t - a.t));       // b.t > rel >= a.t
     const auto mix = [u](double p, double q) { return p + (q - p) * u; };
-    Keyframe r;
-    r.t = rel; r.smooth = a.smooth;
+    Keyframe r = a;
+    r.t = rel;
     r.tf = {mix(a.tf.x, b.tf.x), mix(a.tf.y, b.tf.y), mix(a.tf.scale, b.tf.scale), mix(a.tf.rotation, b.tf.rotation),
             mix(a.tf.opacity, b.tf.opacity), mix(a.tf.cropL, b.tf.cropL), mix(a.tf.cropT, b.tf.cropT),
             mix(a.tf.cropR, b.tf.cropR), mix(a.tf.cropB, b.tf.cropB)};
@@ -122,21 +126,45 @@ Transform animate(const Clip& c, Transform tf, double t, double* reveal) {
     return tf;
 }
 
-bool Timeline::split(int index, double t) {
+// Cuts the timing curve (0, e1, e2, 1) at w with de Casteljau and rescales each half to run 0..1 again.
+// The x controls stay evenly spaced because x is linear in time, so only the y values change.
+static void cutEase(double e1, double e2, double w, double* left, double* right) {
+    const auto lerp = [w](double p, double q) { return p + (q - p) * w; };
+    const double b0 = lerp(0, e1), b1 = lerp(e1, e2), b2 = lerp(e2, 1), c0 = lerp(b0, b1), c1 = lerp(b1, b2), d = lerp(c0, c1);
+    if (std::abs(d) < 1e-9 || std::abs(1 - d) < 1e-9) {   // a half with no progress has no curve to rescale: run it linear
+        left[0] = right[0] = 1.0 / 3;
+        left[1] = right[1] = 2.0 / 3;
+        return;
+    }
+    left[0] = b0 / d; left[1] = c0 / d;
+    right[0] = (c1 - d) / (1 - d); right[1] = (b2 - d) / (1 - d);
+}
+
+// Both halves get a keyframe at the cut (keys are relative to the clip start); `right` starts as a copy of `left`.
+static void cutKeys(std::vector<Keyframe>& left, std::vector<Keyframe>& right, double cut) {
+    Keyframe at = sample(left, cut);
+    const auto it = std::upper_bound(left.begin(), left.end(), cut, [](double v, const Keyframe& e) { return v < e.t; });
+    const bool inside = it != left.begin() && it != left.end() && cut - (it - 1)->t > 1e-9;
+    double l[2], r[2];
+    if (inside) cutEase((it - 1)->ease1, (it - 1)->ease2, (cut - (it - 1)->t) / (it->t - (it - 1)->t), l, r);
+    left.erase(std::remove_if(left.begin(), left.end(), [cut](const Keyframe& k) { return k.t >= cut - 1e-9; }), left.end());
+    right.erase(std::remove_if(right.begin(), right.end(), [cut](const Keyframe& k) { return k.t <= cut + 1e-9; }), right.end());
+    for (Keyframe& k : right) k.t -= cut;
+    if (inside) {
+        left.back().ease1 = l[0]; left.back().ease2 = l[1];
+        at.ease1 = r[0]; at.ease2 = r[1];
+    }
+    left.push_back(at);
+    at.t = 0;
+    right.insert(right.begin(), at);
+}
+
+bool Timeline::split(int index, double t, double minPiece) {
     if (index < 0 || index >= int(clips.size())) return false;
     Clip& a = clips[index];
-    if (t <= a.start + 0.1 || t >= a.end() - 0.1) return false;   // no pieces shorter than 0.1 s
+    if (t < a.start + minPiece - 1e-9 || t > a.end() - minPiece + 1e-9) return false;
     Clip b = a;
-    if (!a.keys.empty()) {   // both halves get a keyframe at the cut; keys are relative to each clip's start
-        const double cut = t - a.start;
-        Keyframe at = sample(a.keys, cut);
-        a.keys.erase(std::remove_if(a.keys.begin(), a.keys.end(), [cut](const Keyframe& k) { return k.t >= cut - 1e-9; }), a.keys.end());
-        a.keys.push_back(at);
-        b.keys.erase(std::remove_if(b.keys.begin(), b.keys.end(), [cut](const Keyframe& k) { return k.t <= cut + 1e-9; }), b.keys.end());
-        for (Keyframe& k : b.keys) k.t -= cut;
-        at.t = 0;
-        b.keys.insert(b.keys.begin(), at);
-    }
+    if (!a.keys.empty()) cutKeys(a.keys, b.keys, t - a.start);
     if (a.still) {                       // same frame, the length is divided
         a.out = a.in + (t - a.start);
         b.out = b.in + (b.end() - t);
@@ -151,9 +179,25 @@ bool Timeline::split(int index, double t) {
     }
     b.start = t;
     a.anim.out = Anim::None;             // nothing replays at the cut: the first half keeps `in`, the second `out`
+    a.fadeOut = 0;
     b.anim.in = Anim::None;
+    b.fadeIn = 0;
     b.transition = Transition::None;     // the cut between the halves is a plain cut
     clips.push_back(b);
+    return true;
+}
+
+bool Timeline::trim(int index, double t, bool left, double minPiece) {
+    if (index < 0 || index >= int(clips.size())) return false;
+    const Clip orig = clips[index];
+    if (!split(index, t, minPiece)) return false;
+    if (left) clips[index] = clips.back();
+    Clip& kept = clips[index];
+    kept.anim = orig.anim;                           // split cleared what belongs to the cut
+    kept.fadeIn = orig.fadeIn;
+    kept.fadeOut = orig.fadeOut;
+    kept.transition = orig.transition;
+    clips.pop_back();
     return true;
 }
 

@@ -16,7 +16,7 @@ int main() {
     CHECK(tl.split(0, 4));
     CHECK(tl.clips.size() == 3);
     CHECK(tl.clips[0].out == 4 && tl.clips[2].in == 4 && tl.clips[2].start == 4);
-    CHECK(!tl.split(0, 0.05));                         // too close to the edge
+    CHECK(!tl.split(0, 0.02));                         // less than one frame from the edge
 
     // speed: 2x clip of 10 s source lasts 5 s; split keeps source mapping
     Clip f = Clip::media(ClipKind::Video, "f", 10, 30, 0);
@@ -129,7 +129,9 @@ int main() {
     // keyframes
     {
         const auto kf = [](double t, double x, double vol, bool smooth) {
-            Keyframe k; k.t = t; k.tf.x = x; k.tf.rotation = 90 * x; k.tf.scale = 1 + x; k.volume = vol; k.smooth = smooth; return k;
+            Keyframe k; k.t = t; k.tf.x = x; k.tf.rotation = 90 * x; k.tf.scale = 1 + x; k.volume = vol;
+            if (!smooth) { k.ease1 = kKeyEases[0].ease1; k.ease2 = kKeyEases[0].ease2; }
+            return k;
         };
         const auto eq = [](double a, double b) { return std::abs(a - b) < 1e-9; };
         Clip c = Clip::media(ClipKind::Video, "k", 10, 5, 0);           // 5..15
@@ -154,7 +156,7 @@ int main() {
         CHECK(s.split(0, 5));                                           // cut at 3 s into the clip, inside the first segment
         const Clip &a = s.clips[0], &b = s.clips[1];
         CHECK(a.keys.size() == 2 && eq(a.keys[1].t, 3) && eq(a.keys[1].tf.x, 0.75) && eq(a.keys[1].volume, 0.25));
-        CHECK(b.keys.size() == 3 && b.keys[0].t == 0 && eq(b.keys[0].tf.x, 0.75) && !b.keys[0].smooth);
+        CHECK(b.keys.size() == 3 && b.keys[0].t == 0 && eq(b.keys[0].tf.x, 0.75) && eq(b.keys[0].ease1, kKeyEases[0].ease1) && eq(b.keys[0].ease2, kKeyEases[0].ease2));
         CHECK(eq(b.keys[1].t, 1) && eq(b.keys[2].t, 5));
         for (double t : {2.0, 3.5, 4.9}) CHECK(eq(a.tfAt(t).x, w.tfAt(t).x) && eq(a.volumeAt(t), w.volumeAt(t)));
         for (double t : {5.0, 6.0, 6.5, 9.0, 11.0}) CHECK(eq(b.tfAt(t).x, w.tfAt(t).x) && eq(b.volumeAt(t), w.volumeAt(t)));
@@ -168,6 +170,37 @@ int main() {
         s.clips = {w};
         s.clips[0].speed = 2;                                           // 5 s long: cut at 3 s of timeline, 6 s of source
         CHECK(s.split(0, 5) && eq(s.clips[0].keys.back().t, 3) && eq(s.clips[1].tfAt(5).x, w.tfAt(5).x));
+        // every curve (presets and custom ones, also overshooting): the halves show exactly what the whole showed
+        for (const auto& [e1, e2] : std::vector<std::pair<double, double>>{{kKeyEases[0].ease1, kKeyEases[0].ease2}, {kKeyEases[1].ease1, kKeyEases[1].ease2},
+                                                                           {kKeyEases[2].ease1, kKeyEases[2].ease2}, {kKeyEases[3].ease1, kKeyEases[3].ease2},
+                                                                           {0.8, 0.1}, {-0.4, 1.3}, {1.0, 0.0}, {0.2, 2.5}}) {
+            for (double cut : {0.1, 0.5, 2.0, 3.0, 5.5, 7.9}) {
+                Clip q = Clip::media(ClipKind::Video, "q", 10, 0, 0);
+                q.keys = {kf(0, 0, 1, true), kf(8, 1, 0, true), kf(10, 0.5, 0.5, true)};
+                q.keys[0].ease1 = e1; q.keys[0].ease2 = e2;
+                Timeline t2;
+                t2.clips = {q};
+                CHECK(t2.split(0, cut));
+                for (double u = 0; u <= 10; u += 0.25) {
+                    const Clip& h = u < cut ? t2.clips[0] : t2.clips[1];
+                    CHECK(eq(h.tfAt(u).x, q.tfAt(u).x) && eq(h.tfAt(u).scale, q.tfAt(u).scale) && eq(h.volumeAt(u), q.volumeAt(u)));
+                }
+                if (e1 >= 0 && e1 <= e2 && e2 <= 1)   // rising curves stay inside the range a project file accepts
+                    for (const Clip& h : t2.clips) for (const Keyframe& k : h.keys) CHECK(std::isfinite(k.ease1) && std::isfinite(k.ease2));
+            }
+        }
+        // the presets: linear is a straight line, ease in starts slow and ends at linear speed, ease out is its mirror
+        {
+            const auto at = [&](int preset, double w) {
+                Clip z = Clip::media(ClipKind::Video, "z", 10, 0, 0);
+                z.keys = {kf(0, 0, 1, true), kf(10, 1, 1, true)};
+                z.keys[0].ease1 = kKeyEases[preset].ease1; z.keys[0].ease2 = kKeyEases[preset].ease2;
+                return z.tfAt(w * 10).x;
+            };
+            CHECK(eq(at(0, 0.3), 0.3) && eq(at(3, 0.5), 0.5) && eq(at(3, 0.25), 0.15625));
+            CHECK(eq(at(1, 0.1), 0.019) && eq(at(1, 0.5), 0.375));   // ease in: 2w^2 - w^3
+            for (double w : {0.1, 0.35, 0.7}) CHECK(eq(at(1, w) + at(2, 1 - w), 1));
+        }
         Clip n = Clip::media(ClipKind::Video, "n", 10, 0, 0);           // no keys stay no keys
         s.clips = {n};
         CHECK(s.split(0, 4) && s.clips[0].keys.empty() && s.clips[1].keys.empty());

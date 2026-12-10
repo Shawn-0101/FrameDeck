@@ -124,7 +124,7 @@ int main(int argc, char** argv) {
     {   // volume keys 1 -> 0 over the 2 s clip: the mix gets quieter, and each window ramps smoothly
         Clip kv = w;
         Keyframe a, b;
-        a.volume = 1; a.smooth = false;
+        a.volume = 1; a.ease1 = kKeyEases[0].ease1; a.ease2 = kKeyEases[0].ease2;
         b.t = 2; b.volume = 0;
         kv.keys = {a, b};
         mixAt(tlWith({kv}), 0, 24000);                         // 0..0.5 s: gain 1 -> 0.75

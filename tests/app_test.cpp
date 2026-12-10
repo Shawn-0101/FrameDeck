@@ -15,7 +15,17 @@ struct AppTestAccess {   // MainWindow's friend: the tests look at the document
     static size_t undos(MainWindow& w) { return w.undo.size(); }
     static TimelineView* timeline(MainWindow& w) { return w.timeline; }
     static MediaPanel* panel(MainWindow& w) { return w.panel; }
+    static void seek(MainWindow& w, double t) { w.seekTo(t); }
+    static double head(MainWindow& w) { return w.playhead; }
+    static double rate(MainWindow& w) { return w.shuttleRate; }
+    static Keymap& keys(MainWindow& w) { return w.keys; }
 };
+
+static QString keysDir() {                     // a MainWindow never reads or writes the real keys.json
+    const QString d = dataDir() + "/tmp/keys_app_test";
+    QDir(d).removeRecursively();
+    return d;
+}
 
 static int visibleItems(MediaPanel* p) {
     int n = 0;
@@ -155,7 +165,7 @@ int main(int argc, char** argv) {
     (void)theme::reducedMotion();
     const QStringList names = {"play", "pause", "split", "delete", "ripple", "undo", "redo", "text", "freeze", "detach", "import",
         "export", "save", "open", "new", "snap", "marker", "zoom-in", "zoom-out", "fit", "fullscreen", "volume", "eye", "eye-off",
-        "lock", "unlock", "media", "transition", "effects"};
+        "lock", "unlock", "media", "transition", "effects", "keyboard", "select", "blade"};
     QList<QImage> imgs;
     for (const QString& n : names) {
         const QIcon ic = theme::icon(n);
@@ -197,32 +207,34 @@ int main(int argc, char** argv) {
 
     // main window: every action is still there with its shortcut
     {
-        MainWindow mw;
+        MainWindow mw(keysDir());
         struct A { const char* id; const char* text; QKeySequence ks; };
         const A acts[] = {
             {"new", "New", QKeySequence("Ctrl+N")}, {"open", "Open", QKeySequence("Ctrl+O")}, {"save", "Save", QKeySequence("Ctrl+S")},
             {"saveAs", "Save As", QKeySequence("Ctrl+Shift+S")}, {"import", "Import", QKeySequence("Ctrl+I")},
-            {"play", "Play / Pause", QKeySequence("Space")}, {"split", "Split", QKeySequence("S")}, {"text", "Text", QKeySequence("T")},
+            {"play", "Play / Pause", QKeySequence("Space")}, {"split", "Split", QKeySequence("Ctrl+B")}, {"text", "Text", QKeySequence("Ctrl+T")},
             {"freeze", "Freeze", {}}, {"detach", "Detach audio", {}}, {"delete", "Delete", QKeySequence(QKeySequence::Delete)},
             {"rippleDelete", "Ripple Delete", QKeySequence("Shift+Delete")}, {"undo", "Undo", QKeySequence(QKeySequence::Undo)},
-            {"redo", "Redo", QKeySequence("Ctrl+Y")}, {"fit", "Fit", QKeySequence("Shift+Z")}, {"export", "Export", QKeySequence("Ctrl+E")},
-            {"marker", "Marker", QKeySequence("M")}, {"snap", "Snap", QKeySequence("N")}};
+            {"redo", "Redo", QKeySequence("Ctrl+Shift+Z")}, {"fit", "Fit", QKeySequence("Shift+Z")}, {"export", "Export", QKeySequence("Ctrl+E")},
+            {"marker", "Marker", QKeySequence("M")}, {"snap", "Snap", QKeySequence("N")}, {"magnet", "Magnetic Main track", QKeySequence("P")},
+            {"selectMode", "Select", QKeySequence("A")}, {"bladeMode", "Blade", QKeySequence("B")}, {"keys", "Keyboard shortcuts", QKeySequence("Ctrl+Alt+K")}};
         for (const A& a : acts) {
             auto* q = mw.findChild<QAction*>(a.id);
             CHECK(q && q->text() == a.text && q->shortcut() == a.ks);
             if (q && !a.ks.isEmpty()) CHECK(q->toolTip().contains(a.ks.toString(QKeySequence::NativeText)));
             if (q) CHECK(!q->icon().isNull());
         }
-        QSet<QKeySequence> keys;
-        for (auto* s : mw.findChildren<QShortcut*>()) keys.insert(s->key());
-        for (const char* k : {"Ctrl+C", "Ctrl+V", "Ctrl+D", "Ctrl+A", "+", "=", "-", "Left", "Right", "Shift+Left", "Shift+Right", "Home", "End", "Up", "Down", "F11"})
-            CHECK(keys.contains(QKeySequence(k)));
+        // every command has an action with exactly the keymap's keys
+        for (const KeyCmd& c : Keymap::commands()) {
+            auto* q = mw.findChild<QAction*>(c.id);
+            CHECK(q && q->shortcuts() == AppTestAccess::keys(mw).keys(c.id));
+        }
         CHECK(mw.findChild<QAction*>("snap")->isChecked());
     }
 
     // left panel: tabs, filter, tiles
     {
-        MainWindow mw;
+        MainWindow mw(keysDir());
         mw.resize(1400, 860);
         mw.show();
         CHECK(QTest::qWaitForWindowExposed(&mw));
@@ -335,6 +347,274 @@ int main(int argc, char** argv) {
         CHECK(AppTestAccess::undos(mw) == u + 2);
         CHECK(applyEffect(tl, 1, 2) == Apply::Locked && applyTransition(tl, 1, 2) == Apply::Locked);
         CHECK(addTextPreset(tl, 0, 0) >= 0);                    // text goes to a free track above Main
+    }
+
+    // keys: real key presses reach the editing commands
+    {
+        const QString kd = keysDir();
+        MainWindow mw(kd);
+        mw.resize(1400, 860);
+        mw.show();
+        mw.activateWindow();
+        CHECK(QTest::qWaitForWindowActive(&mw));
+        Timeline& tl = AppTestAccess::tl(mw);
+        TimelineView* tv = AppTestAccess::timeline(mw);
+        tv->setFocus();
+        auto press = [&](Qt::Key k, Qt::KeyboardModifiers m = {}) { QTest::keyClick(tv, k, m); };
+        auto setup = [&] { tl = clips3(); tv->setSelected(-1); tv->clearRange(); AppTestAccess::seek(mw, 0); };
+        auto undos = [&] { return AppTestAccess::undos(mw); };
+        const double f = 1.0 / 30;
+
+        // Q / W trim at the playhead; Main closes the gap (magnet on)
+        setup();
+        tv->setSelected(1);
+        AppTestAccess::seek(mw, 3.0);
+        size_t u = undos();
+        press(Qt::Key_Q);
+        CHECK(undos() == u + 1 && tl.clips.size() == 3);
+        NEAR(tl.clips[1].start, 2.5); NEAR(tl.clips[1].length(), 2.0); NEAR(tl.clips[1].in, 0.5); NEAR(tl.clips[2].start, 4.5);
+        press(Qt::Key_Z, Qt::ControlModifier);
+        NEAR(tl.clips[1].in, 0.0); NEAR(tl.clips[2].start, 5.0);
+        setup();                                                // nothing selected: the Main clip under the playhead
+        AppTestAccess::seek(mw, 3.0);
+        press(Qt::Key_Q);
+        NEAR(tl.clips[1].in, 0.5); NEAR(tl.clips[1].start, 2.5);
+        setup();
+        AppTestAccess::seek(mw, 3.0);
+        press(Qt::Key_W);
+        NEAR(tl.clips[1].out, 0.5); NEAR(tl.clips[1].length(), 0.5); NEAR(tl.clips[2].start, 3.0);
+        setup();                                                // playhead on no clip: nothing happens, no undo step
+        AppTestAccess::seek(mw, 7.5);
+        u = undos();
+        press(Qt::Key_W);
+        CHECK(undos() == u && tl.clips.size() == 3);
+
+        // Ctrl+Shift+B: every unlocked track, one undo step
+        setup();
+        tl.clips.push_back(Clip::media(ClipKind::Video, tl.clips[0].path, 2.5, 1.0, 1));
+        tl.clips.push_back(Clip::media(ClipKind::Video, tl.clips[0].path, 2.5, 1.5, 2));
+        tl.tracks[2].locked = true;
+        AppTestAccess::seek(mw, 2.0);
+        u = undos();
+        press(Qt::Key_B, Qt::ControlModifier | Qt::ShiftModifier);
+        CHECK(tl.clips.size() == 7 && undos() == u + 1);        // Main clip and track 1 split, the locked track not
+        press(Qt::Key_Z, Qt::ControlModifier);
+        CHECK(tl.clips.size() == 5);
+
+        // blade mode: B, click cuts at the mouse, Esc / A leave it
+        setup();
+        press(Qt::Key_B);
+        CHECK(tv->blade());
+        const int bx = 130, by = tv->rowY(0) + TimelineView::H / 2;
+        u = undos();
+        QTest::mouseClick(tv, Qt::LeftButton, {}, QPoint(bx, by));
+        CHECK(tl.clips.size() == 4 && undos() == u + 1);
+        NEAR(tl.clips[0].end(), tv->xToT(bx)); NEAR(tl.clips[3].start, tv->xToT(bx));
+        press(Qt::Key_Escape);
+        CHECK(!tv->blade());
+        press(Qt::Key_B);
+        press(Qt::Key_A);
+        CHECK(!tv->blade());
+        QTest::mouseClick(tv, Qt::LeftButton, {}, QPoint(tv->tToX(4.0), by));   // a plain click now selects, it does not cut
+        CHECK(tl.clips.size() == 4);
+
+        // Alt+arrows nudge by a frame; Main stays packed
+        setup();
+        tl.clips.push_back(Clip::media(ClipKind::Video, tl.clips[0].path, 2.5, 1.0, 1));
+        tv->setSelected(3);
+        press(Qt::Key_Right, Qt::AltModifier);
+        NEAR(tl.clips[3].start, 1.0 + f);
+        press(Qt::Key_Left, Qt::AltModifier); press(Qt::Key_Left, Qt::AltModifier);
+        NEAR(tl.clips[3].start, 1.0 - f);
+        tv->setSelected(1);
+        u = undos();
+        press(Qt::Key_Right, Qt::AltModifier);
+        CHECK(undos() == u);
+
+        // Ctrl+Up / Ctrl+Down move between tracks; wrong kind, no row and locked tracks refuse
+        tv->setSelected(3);
+        press(Qt::Key_Up, Qt::ControlModifier);
+        CHECK(tl.clips[3].track == 2);
+        u = undos();
+        press(Qt::Key_Up, Qt::ControlModifier);
+        CHECK(tl.clips[3].track == 2 && undos() == u);
+        press(Qt::Key_Down, Qt::ControlModifier);
+        CHECK(tl.clips[3].track == 1);
+        tl.tracks[2].locked = true;
+        press(Qt::Key_Up, Qt::ControlModifier);
+        CHECK(tl.clips[3].track == 1);
+        tl.tracks[2].locked = false;
+        tl.clips.push_back(Clip::media(ClipKind::Audio, "a.wav", 2, 0, 3));
+        tv->setSelected(4);
+        press(Qt::Key_Up, Qt::ControlModifier);
+        CHECK(tl.clips[4].track == 3);                          // Main is a video row
+        press(Qt::Key_Down, Qt::ControlModifier);
+        CHECK(tl.clips[4].track == 4);
+
+        // [ ] select the neighbour on the same track; Alt+X, Ctrl+A, Shift+X
+        setup();
+        tv->setSelected(1);
+        press(Qt::Key_BracketRight);
+        CHECK(tv->selection() == std::vector<int>{2});
+        press(Qt::Key_BracketRight);
+        CHECK(tv->selection() == std::vector<int>{2});
+        press(Qt::Key_BracketLeft); press(Qt::Key_BracketLeft);
+        CHECK(tv->selection() == std::vector<int>{0});
+        press(Qt::Key_A, Qt::ControlModifier);
+        CHECK(tv->selection().size() == 3);
+        press(Qt::Key_X, Qt::AltModifier);
+        CHECK(tv->selection().empty());
+        AppTestAccess::seek(mw, 3.0);
+        press(Qt::Key_X, Qt::ShiftModifier);
+        CHECK(tv->selection() == std::vector<int>{1});
+
+        // I / O range, drawn on the ruler, offered by the export dialog
+        setup();
+        AppTestAccess::seek(mw, 1.0);
+        press(Qt::Key_I);
+        AppTestAccess::seek(mw, 3.0);
+        press(Qt::Key_O);
+        CHECK(tv->hasRange() && tv->range() == std::make_pair(1.0, 3.0));
+        AppTestAccess::seek(mw, 0.5);
+        press(Qt::Key_O);                                       // before the start: refused
+        CHECK(tv->range() == std::make_pair(1.0, 3.0));
+        const Timeline cut = cropToRange(tl, 1.0, 3.0);
+        CHECK(cut.clips.size() == 2);
+        NEAR(cut.duration(), 2.0); NEAR(cut.clips[0].start, 0); NEAR(cut.clips[0].in, 1.0); NEAR(cut.clips[1].start, 1.5);
+        {
+            ExportDialog d(tl, dataDir() + "/tmp/range.mp4", nullptr, tv->range());
+            auto* box = d.findChild<QCheckBox*>("rangeOnly");
+            CHECK(box && d.rangeOnly());
+            box->setChecked(false);
+            CHECK(!d.rangeOnly());
+            CHECK(!ExportDialog(tl, "x.mp4").rangeOnly());
+        }
+
+        // P magnet and N snap, from the keys
+        press(Qt::Key_P);
+        CHECK(!tl.magnetMain && !mw.findChild<QAction*>("magnet")->isChecked());
+        press(Qt::Key_P);
+        CHECK(tl.magnetMain);
+        press(Qt::Key_N);
+        CHECK(!tv->snapping());
+        press(Qt::Key_N);
+        CHECK(tv->snapping());
+
+        // clip tweaks: volume, rotate, reset, cut and paste
+        setup();
+        tv->setSelected(0);
+        press(Qt::Key_Period, Qt::ControlModifier);
+        NEAR(tl.clips[0].volume, std::pow(10, 1 / 20.0));
+        press(Qt::Key_Comma, Qt::ControlModifier);
+        NEAR(tl.clips[0].volume, 1.0);
+        press(Qt::Key_R);
+        press(Qt::Key_R);
+        NEAR(tl.clips[0].tf.rotation, 180);
+        press(Qt::Key_R);
+        NEAR(tl.clips[0].tf.rotation, -90);
+        tl.clips[0].tf.scale = 2;
+        press(Qt::Key_R, Qt::ControlModifier | Qt::ShiftModifier);
+        NEAR(tl.clips[0].tf.rotation, 0); NEAR(tl.clips[0].tf.scale, 1);
+        tv->setSelected(1);
+        press(Qt::Key_X, Qt::ControlModifier);
+        CHECK(tl.clips.size() == 2);
+        AppTestAccess::seek(mw, 0);
+        press(Qt::Key_V, Qt::ControlModifier);
+        CHECK(tl.clips.size() == 3);
+
+        // Shift+Right = 5 frames; J steps backward in real time, again = 2x, K stops
+        setup();
+        AppTestAccess::seek(mw, 1.0);
+        press(Qt::Key_Right, Qt::ShiftModifier);
+        NEAR(AppTestAccess::head(mw), 1.0 + 5 * f);
+        AppTestAccess::seek(mw, 3.0);
+        press(Qt::Key_J);
+        CHECK(AppTestAccess::rate(mw) == -1);
+        QTest::qWait(250);
+        CHECK(AppTestAccess::head(mw) < 2.95);
+        press(Qt::Key_J);
+        CHECK(AppTestAccess::rate(mw) == -2);
+        press(Qt::Key_K);
+        CHECK(AppTestAccess::rate(mw) == 0);
+        const double stopped = AppTestAccess::head(mw);
+        QTest::qWait(150);
+        NEAR(AppTestAccess::head(mw), stopped);
+
+        // `?` opens the cheat sheet, Esc closes it
+        press(Qt::Key_Question, Qt::ShiftModifier);
+        CHECK(mw.findChild<QWidget*>("cheatSheet"));
+        press(Qt::Key_Escape);
+        CHECK(!mw.findChild<QWidget*>("cheatSheet"));
+
+        // rebinding: Split moves to Alt+G, the old key stops, the change is saved
+        setup();
+        tv->setSelected(1);
+        AppTestAccess::seek(mw, 1.0);
+        AppTestAccess::keys(mw).setKeys("split", {QKeySequence("Alt+G")});
+        CHECK(mw.findChild<QAction*>("split")->toolTip().contains("Alt+G"));
+        press(Qt::Key_B, Qt::ControlModifier);
+        CHECK(tl.clips.size() == 3);
+        press(Qt::Key_G, Qt::AltModifier);
+        CHECK(tl.clips.size() == 4);
+        CHECK(Keymap(kd).keys("split") == QList<QKeySequence>{QKeySequence("Alt+G")});
+        AppTestAccess::keys(mw).reset("split");
+        AppTestAccess::seek(mw, 2.0);
+        press(Qt::Key_B, Qt::ControlModifier);
+        CHECK(tl.clips.size() == 5);
+    }
+
+    // shortcut dialog and cheat sheet
+    {
+        const QString kd = keysDir();
+        Keymap km(kd);
+        KeysDialog d(&km);
+        d.setAttribute(Qt::WA_DontShowOnScreen);
+        d.show();
+        auto chip = [&](const char* id, int slot) -> QPushButton* {
+            for (auto* b : d.findChildren<QPushButton*>("chip"))
+                if (b->property("cmd").toString() == id && b->property("slot").toInt() == slot) return b;
+            return nullptr;
+        };
+        auto rebind = [&](const char* id, int slot, Qt::Key k, Qt::KeyboardModifiers m) {
+            QPushButton* c = chip(id, slot);
+            CHECK(c);
+            if (!c) return;
+            QTest::mouseClick(c, Qt::LeftButton);
+            QTest::keyClick(c, k, m);
+        };
+        CHECK(chip("split", 0) && chip("split", 0)->text() == "Ctrl+B" && chip("split", 1)->text() == "+");
+        rebind("split", 0, Qt::Key_G, Qt::AltModifier);
+        CHECK(km.keys("split") == QList<QKeySequence>{QKeySequence("Alt+G")});
+        rebind("split", 0, Qt::Key_Q, {});                       // taken by "Delete left of playhead"
+        CHECK(km.keys("split") == QList<QKeySequence>{QKeySequence("Alt+G")});
+        auto* msg = d.findChild<QLabel*>("conflict");
+        CHECK(msg && msg->text().contains("Delete left of playhead") && msg->text().contains("Replace?"));
+        QTest::mouseClick(d.findChild<QPushButton*>("replace"), Qt::LeftButton);
+        CHECK(km.keys("split") == QList<QKeySequence>{QKeySequence("Q")} && km.keys("trimLeft").isEmpty());
+        rebind("play", 0, Qt::Key_Backspace, {});                // Backspace clears
+        CHECK(km.keys("play").isEmpty());
+        rebind("stepBack", 0, Qt::Key_Escape, {});               // Esc cancels
+        CHECK(km.keys("stepBack") == QList<QKeySequence>{QKeySequence("Left")});
+        rebind("freeze", 0, Qt::Key_Colon, Qt::ShiftModifier);   // a new key on a command that had none
+        CHECK(km.keys("freeze") == QList<QKeySequence>{QKeySequence("Shift+:")});
+        CHECK(Keymap(kd).keys("freeze") == QList<QKeySequence>{QKeySequence("Shift+:")});
+        d.findChild<QLineEdit*>("search")->setText("blade");
+        CHECK(d.findChildren<QWidget*>(QRegularExpression("^row:")).size() == 1);
+        d.findChild<QLineEdit*>("search")->clear();
+        QTest::mouseClick(d.findChild<QPushButton*>("resetAll"), Qt::LeftButton);
+        CHECK(km.keys("split") == QList<QKeySequence>{QKeySequence("Ctrl+B")} && km.keys("play").size() == 1 && km.keys("freeze").isEmpty());
+        km.setPreset(Keymap::kClassic);
+        CHECK(chip("split", 0)->text() == "S");
+
+        QWidget host;
+        host.resize(1300, 800);
+        host.show();
+        CHECK(QTest::qWaitForWindowExposed(&host));
+        toggleCheatSheet(&host, km);
+        auto* sheet = host.findChild<QWidget*>("cheatSheet");
+        CHECK(sheet && sheet->isVisible());
+        QTest::qWait(250);
+        CHECK(closeCheatSheet(&host) && !closeCheatSheet(&host));
     }
 
     // hover scrub: x over the thumbnail picks a cached frame; the edges clamp

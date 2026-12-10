@@ -6,6 +6,8 @@
 #include "model.h"
 #include "playback.h"
 #include "inspector.h"
+#include "keymap.h"
+#include "keysdialog.h"
 #include "project.h"
 #include "startscreen.h"
 #include "theme.h"
@@ -59,7 +61,7 @@ static const QString kProjectFilter = "FrameDeck project (*.fdproj)";
 
 class MainWindow : public QMainWindow {
 public:
-    MainWindow() {
+    explicit MainWindow(const QString& keysDir = dataDir()) : keys(keysDir) {   // keys.json lives in <keysDir>/cache
         resize(1400, 860);
         setAcceptDrops(true);
 
@@ -69,7 +71,6 @@ public:
         fullView = new PreviewWidget;                                        // F11: same frames, whole screen
         fullView->setWindowFlag(Qt::Window);
         fullView->onResize = preview->onResize;
-        new QShortcut(QKeySequence(Qt::Key_Escape), fullView, [this] { setFullPreview(false); });
 
         panel = new MediaPanel(&lib);
         bin = panel->bin;
@@ -108,72 +109,131 @@ public:
         statusBar()->addWidget(proxyBox);
         statusBar()->addPermanentWidget(perfLabel);
 
-        auto act = [&](const char* id, const QString& name, const char* icon, const QKeySequence& ks, auto fn) {
+        // Every command is a QAction named like its Keymap id; applyKeys() gives it the current keys (and again after a rebind).
+        // A focused text field still gets its own keys first.
+        auto act = [&](const char* id, const QString& name, const char* icon, std::function<void()> fn = {}) {
             QAction* a = new QAction(name, this);
             a->setObjectName(id);
-            a->setIcon(theme::icon(icon));
-            a->setShortcut(ks);
+            if (icon) a->setIcon(theme::icon(icon));
             a->setShortcutContext(Qt::ApplicationShortcut);
-            a->setToolTip(ks.isEmpty() ? name : name + "  (" + ks.toString(QKeySequence::NativeText) + ")");
-            connect(a, &QAction::triggered, this, fn);
+            tipBase[id] = name;
+            if (fn) connect(a, &QAction::triggered, this, [fn] { fn(); });
             addAction(a);
             return a;
         };
-        QAction* aNew = act("new", "New", "new", QKeySequence("Ctrl+N"), [this] { newProject(); });
-        QAction* aOpen = act("open", "Open", "open", QKeySequence("Ctrl+O"), [this] { openProject(); });
-        QAction* aSave = act("save", "Save", "save", QKeySequence("Ctrl+S"), [this] { saveProject(); });
-        QAction* aSaveAs = act("saveAs", "Save As", "save", QKeySequence("Ctrl+Shift+S"), [this] { saveProjectAs(); });
-        aSave->setToolTip("Save  (Ctrl+S).  Right-click for Save As  (Ctrl+Shift+S)");
-        QAction* aImport = act("import", "Import", "import", QKeySequence("Ctrl+I"), [this] {
+        const auto seekFrames = [this](int n) { seekTo((std::round(playhead * tl.fps) + n) / tl.fps); };
+
+        // file
+        QAction* aNew = act("new", "New", "new", [this] { newProject(); });
+        QAction* aOpen = act("open", "Open", "open", [this] { openProject(); });
+        QAction* aSave = act("save", "Save", "save", [this] { saveProject(); });
+        QAction* aSaveAs = act("saveAs", "Save As", "save", [this] { saveProjectAs(); });
+        tipBase["save"] = "Save  -  right-click for Save As";
+        QAction* aImport = act("import", "Import", "import", [this] {
             importFiles(QFileDialog::getOpenFileNames(this, "Import media", {}, mediaFilter()));
         });
-        QAction* aExport = act("export", "Export", "export", QKeySequence("Ctrl+E"), [this] { exportVideo(); });
-        playAct = act("play", "Play / Pause", "play", QKeySequence("Space"), [this] { togglePlay(); });
-        QAction* aSplit = act("split", "Split", "split", QKeySequence("S"), [this] { splitAtPlayhead(); });
-        QAction* aText = act("text", "Text", "text", QKeySequence("T"), [this] { addTextAtPlayhead(); });
-        QAction* aFreeze = act("freeze", "Freeze", "freeze", {}, [this] { freezeAtPlayhead(); });
-        QAction* aDetach = act("detach", "Detach audio", "detach", {}, [this] { detachSelected(); });
-        QAction* aDelete = act("delete", "Delete", "delete", QKeySequence(QKeySequence::Delete), [this] { timeline->deleteSelected(); });
-        QAction* aRipple = act("rippleDelete", "Ripple Delete", "ripple", QKeySequence("Shift+Delete"), [this] { timeline->rippleDeleteSelected(); });
-        QAction* aUndo = act("undo", "Undo", "undo", QKeySequence(QKeySequence::Undo), [this] { restore(undo, redo); });
-        QAction* aRedo = act("redo", "Redo", "redo", QKeySequence("Ctrl+Y"), [this] { restore(redo, undo); });
-        QAction* aMarker = act("marker", "Marker", "marker", QKeySequence("M"), [this] { timeline->addMarker(); });
-        QAction* aFit = act("fit", "Fit", "fit", QKeySequence("Shift+Z"), [this] { timeline->zoomToFit(); });
-        QAction* aSnap = act("snap", "Snap", "snap", QKeySequence("N"), [] {});
+        QAction* aExport = act("export", "Export", "export", [this] { exportVideo(); });
+        act("quit", "Quit", nullptr, [this] { close(); });
+
+        // playback
+        playAct = act("play", "Play / Pause", "play", [this] { togglePlay(); });
+        act("stepBack", "Back 1 frame", nullptr, [this] { seekTo((std::ceil(playhead * tl.fps - 1e-6) - 1) / tl.fps); });
+        act("stepFwd", "Forward 1 frame", nullptr, [this] { seekTo((std::floor(playhead * tl.fps + 1e-6) + 1) / tl.fps); });
+        act("back5", "Back 5 frames", nullptr, [=] { seekFrames(-5); });
+        act("fwd5", "Forward 5 frames", nullptr, [=] { seekFrames(5); });
+        act("back1s", "Back 1 second", nullptr, [=] { seekFrames(-int(std::lround(tl.fps))); });
+        act("fwd1s", "Forward 1 second", nullptr, [=] { seekFrames(int(std::lround(tl.fps))); });
+        act("prevCut", "Previous cut", nullptr, [this] { seekTo(prevCut(tl, playhead)); });
+        act("nextCut", "Next cut", nullptr, [this] { seekTo(nextCut(tl, playhead)); });
+        act("toStart", "Go to start", nullptr, [this] { seekTo(0); });
+        act("toEnd", "Go to end", nullptr, [this] { seekTo(tl.duration()); });
+        act("shuttleBack", "Play backward", nullptr, [this] { setShuttle(shuttleRate < 0 ? std::max(-8.0, shuttleRate * 2) : -1); });
+        act("shuttleStop", "Stop", nullptr, [this] { setShuttle(0); });
+        act("shuttleFwd", "Play forward", nullptr, [this] { setShuttle(shuttleRate > 0 ? std::min(8.0, shuttleRate * 2) : playing ? 2 : 1); });
+
+        // edit
+        QAction* aSplit = act("split", "Split", "split", [this] { splitAtPlayhead(); });
+        act("splitAll", "Split all tracks", nullptr, [this] { cut(timeline->splitAllAtPlayhead(), "Nothing to split at the playhead"); });
+        act("trimLeft", "Delete left", nullptr, [this] { cut(timeline->trimToPlayhead(true), "Put the playhead inside a clip first"); });
+        act("trimRight", "Delete right", nullptr, [this] { cut(timeline->trimToPlayhead(false), "Put the playhead inside a clip first"); });
+        QAction* aDelete = act("delete", "Delete", "delete", [this] { timeline->deleteSelected(); });
+        QAction* aRipple = act("rippleDelete", "Ripple Delete", "ripple", [this] { timeline->rippleDeleteSelected(); });
+        QAction* aUndo = act("undo", "Undo", "undo", [this] { restore(undo, redo); });
+        QAction* aRedo = act("redo", "Redo", "redo", [this] { restore(redo, undo); });
+        act("cut", "Cut", nullptr, [this] { timeline->cutSelected(); });
+        act("copy", "Copy", nullptr, [this] { timeline->copySelected(); });
+        act("paste", "Paste", nullptr, [this] { timeline->paste(); });
+        act("duplicate", "Duplicate", nullptr, [this] { timeline->duplicateSelected(); });
+        QAction* aText = act("text", "Text", "text", [this] { addTextAtPlayhead(); });
+        QAction* aFreeze = act("freeze", "Freeze", "freeze", [this] { freezeAtPlayhead(); });
+        QAction* aDetach = act("detach", "Detach audio", "detach", [this] { detachSelected(); });
+
+        // selection and tools
+        act("selectAll", "Select all", nullptr, [this] { timeline->selectAll(); });
+        act("deselect", "Deselect all", nullptr, [this] { timeline->deselect(); });
+        act("selPrev", "Select left", nullptr, [this] { timeline->selectNeighbor(-1); });
+        act("selNext", "Select right", nullptr, [this] { timeline->selectNeighbor(1); });
+        act("selUnder", "Select under playhead", nullptr, [this] { timeline->selectUnderPlayhead(); });
+        QAction* aSelect = act("selectMode", "Select", "select");
+        QAction* aBlade = act("bladeMode", "Blade", "blade");
+        tipBase["bladeMode"] = "Split mode: click a clip to cut it there";
+        auto* tools_ = new QActionGroup(this);
+        for (QAction* a : {aSelect, aBlade}) { a->setCheckable(true); tools_->addAction(a); }
+        aSelect->setChecked(true);
+        connect(aBlade, &QAction::toggled, this, [this](bool on) { timeline->setBlade(on); });
+        act("cancel", "Cancel", nullptr, [this, aSelect] {
+            if (closeCheatSheet(this)) return;
+            if (fullView->isVisible()) setFullPreview(false); else aSelect->setChecked(true);
+        });
+
+        // clip
+        act("nudgeBack", "Nudge back", nullptr, [this] { need(timeline->nudgeSelected(-1), "Cannot nudge: select a clip with room (Main clips stay packed while the magnet is on)"); });
+        act("nudgeFwd", "Nudge forward", nullptr, [this] { need(timeline->nudgeSelected(1), "Cannot nudge: select a clip with room (Main clips stay packed while the magnet is on)"); });
+        act("trackUp", "Track up", nullptr, [this] { need(timeline->moveSelectedTracks(1), "Cannot move up: no track of that kind, locked, or the space is taken"); });
+        act("trackDown", "Track down", nullptr, [this] { need(timeline->moveSelectedTracks(-1), "Cannot move down: no track of that kind, locked, or the space is taken"); });
+        act("volUp", "Volume up", nullptr, [this] { need(timeline->volumeStep(1), "Select a clip with sound that is below the volume limit"); });
+        act("volDown", "Volume down", nullptr, [this] { need(timeline->volumeStep(-1), "Select a clip with sound that is not already silent"); });
+        act("rotate", "Rotate", nullptr, [this] { need(timeline->rotateSelected(), "Select a video, image or text clip"); });
+        act("resetTransform", "Reset transform", nullptr, [this] { need(timeline->resetTransform(), "Nothing to reset: select a clip that was moved, scaled or rotated"); });
+        act("speed", "Speed", nullptr, [this] {
+            QWidget* s = inspector->openSection("Speed");
+            need(s, "Select a video or audio clip first");
+            if (auto* sp = s ? s->findChild<QDoubleSpinBox*>("speedSpin") : nullptr) { sp->setFocus(); sp->selectAll(); }
+        });
+        act("keyframe", "Keyframe", nullptr, [this] { need(inspector->toggleKeyframe(), "Select a clip on an unlocked track and put the playhead on it"); });
+        act("prevKey", "Previous keyframe", nullptr, [this] { need(inspector->jumpKey(-1), "No earlier keyframe"); });
+        act("nextKey", "Next keyframe", nullptr, [this] { need(inspector->jumpKey(1), "No later keyframe"); });
+
+        // timeline view
+        QAction* aFit = act("fit", "Fit", "fit", [this] { timeline->zoomToFit(); });
+        QAction* aSnap = act("snap", "Snap", "snap");
         aSnap->setCheckable(true);
         aSnap->setChecked(true);
-        aSnap->setToolTip("Snap clips to cuts, markers and the playhead  (N)");
+        tipBase["snap"] = "Snap clips to cuts, markers and the playhead";
         connect(aSnap, &QAction::toggled, this, [this](bool on) { timeline->setSnap(on); });
-        magnetAct = act("magnet", "Magnetic Main track", "magnet", {}, [] {});
+        magnetAct = act("magnet", "Magnetic Main track", "magnet");
         magnetAct->setCheckable(true);
         magnetAct->setChecked(tl.magnetMain);
-        magnetAct->setToolTip("Main track clips stay packed with no gaps: delete, move and trim close them");
+        tipBase["magnet"] = "Main track clips stay packed with no gaps: delete, move and trim close them";
         connect(magnetAct, &QAction::toggled, this, [this](bool on) { timeline->setMagnet(on); });
-        QAction* aZoomIn = act("zoomIn", "Zoom in", "zoom-in", {}, [this] { timeline->zoomIn(); });
-        QAction* aZoomOut = act("zoomOut", "Zoom out", "zoom-out", {}, [this] { timeline->zoomOut(); });
-        aZoomIn->setToolTip("Zoom in  (+)");
-        aZoomOut->setToolTip("Zoom out  (-)");
-        QAction* aFull = act("fullscreen", "Fullscreen preview", "fullscreen", {}, [this] { setFullPreview(!fullView->isVisible()); });
-        aFull->setToolTip("Fullscreen preview  (F11)");
+        QAction* aZoomIn = act("zoomIn", "Zoom in", "zoom-in", [this] { timeline->zoomIn(); });
+        QAction* aZoomOut = act("zoomOut", "Zoom out", "zoom-out", [this] { timeline->zoomOut(); });
 
-        // Keyboard-only editing keys. A focused text field still gets its own keys first.
-        auto key = [&](const QKeySequence& ks, auto fn) { new QShortcut(ks, this, fn, Qt::ApplicationShortcut); };
-        key(QKeySequence("Ctrl+C"), [this] { timeline->copySelected(); });
-        key(QKeySequence("Ctrl+V"), [this] { timeline->paste(); });
-        key(QKeySequence("Ctrl+D"), [this] { timeline->duplicateSelected(); });
-        key(QKeySequence("Ctrl+A"), [this] { timeline->selectAll(); });
-        key(QKeySequence(Qt::Key_Plus), [this] { timeline->zoomIn(); });
-        key(QKeySequence(Qt::Key_Equal), [this] { timeline->zoomIn(); });
-        key(QKeySequence(Qt::Key_Minus), [this] { timeline->zoomOut(); });
-        key(QKeySequence(Qt::Key_Left), [this] { seekTo((std::ceil(playhead * tl.fps - 1e-6) - 1) / tl.fps); });
-        key(QKeySequence(Qt::Key_Right), [this] { seekTo((std::floor(playhead * tl.fps + 1e-6) + 1) / tl.fps); });
-        key(QKeySequence("Shift+Left"), [this] { seekTo(std::round((playhead - 1) * tl.fps) / tl.fps); });
-        key(QKeySequence("Shift+Right"), [this] { seekTo(std::round((playhead + 1) * tl.fps) / tl.fps); });
-        key(QKeySequence(Qt::Key_Home), [this] { seekTo(0); });
-        key(QKeySequence(Qt::Key_End), [this] { seekTo(tl.duration()); });
-        key(QKeySequence(Qt::Key_Up), [this] { seekTo(prevCut(tl, playhead)); });
-        key(QKeySequence(Qt::Key_Down), [this] { seekTo(nextCut(tl, playhead)); });
-        key(QKeySequence(Qt::Key_F11), [this] { setFullPreview(!fullView->isVisible()); });
+        // markers and range
+        QAction* aMarker = act("marker", "Marker", "marker", [this] { timeline->addMarker(); });
+        act("nextMarker", "Next marker", nullptr, [this] { jumpMarker(1); });
+        act("prevMarker", "Previous marker", nullptr, [this] { jumpMarker(-1); });
+        act("setIn", "Range start", nullptr, [this] { need(timeline->setRangeIn(playhead), "The range start must be before its end"); });
+        act("setOut", "Range end", nullptr, [this] { need(timeline->setRangeOut(playhead), "The range end must be after its start"); });
+        act("clearRange", "Clear range", nullptr, [this] { timeline->clearRange(); });
+
+        // view
+        QAction* aFull = act("fullscreen", "Fullscreen preview", "fullscreen", [this] { setFullPreview(!fullView->isVisible()); });
+        QAction* aKeys = act("keys", "Keyboard shortcuts", "keyboard", [this] { KeysDialog(&keys, this).exec(); });
+        act("cheat", "Show keyboard shortcuts", nullptr, [this] { toggleCheatSheet(this, keys); });
+        applyKeys();
+        connect(&keys, &Keymap::changed, this, [this] { applyKeys(); });
+
 
         // ---- layout ----
         auto button = [&](QAction* a, bool withText) {
@@ -210,6 +270,7 @@ public:
         topRow->addStretch();
         topRow->addWidget(titleLabel);
         topRow->addStretch();
+        topRow->addWidget(button(aKeys, false));
         QToolButton* exportBtn = button(aExport, true);
         exportBtn->setProperty("primary", true);
         topRow->addWidget(exportBtn);
@@ -247,6 +308,8 @@ public:
 
         QHBoxLayout* tools = bar("toolRow", 8);
         for (QAction* a : {aUndo, aRedo}) tools->addWidget(button(a, false));
+        sep(tools);
+        for (QAction* a : {aSelect, aBlade}) tools->addWidget(button(a, false));
         sep(tools);
         for (QAction* a : {aSplit, aDelete, aRipple, aFreeze, aDetach, aText, aMarker}) tools->addWidget(button(a, false));
         sep(tools);
@@ -297,7 +360,7 @@ public:
         start = new StartScreen(dataDir());
         stack->addWidget(start);
         setCentralWidget(stack);
-        connect(start, &StartScreen::newRequested, this, [this] { showEditor(); });
+        connect(start, &StartScreen::newRequested, this, [this] { newProject(); });
         connect(start, &StartScreen::openRequested, this, [this] { openProject(); });
         connect(start, &StartScreen::recentRequested, this, [this](const QString& p) { loadInto(p); });
         connect(start, &StartScreen::mediaDropped, this, [this](const QStringList& p) { startWith(p); });
@@ -336,7 +399,7 @@ public:
             appendToMain(it->data(Qt::UserRole).toInt());
         });
         connect(timeline, &TimelineView::seekRequested, this, [this](double t, bool exact) {
-            if (playing) togglePlay();
+            halt();
             playhead = t;
             inspector->setPlayhead(t);
             requestFrame(exact);
@@ -352,6 +415,8 @@ public:
         timer.setTimerType(Qt::PreciseTimer);
         timer.setInterval(16);
         connect(&timer, &QTimer::timeout, this, [this] { tick(); });
+        stepTimer.setInterval(33);
+        connect(&stepTimer, &QTimer::timeout, this, [this] { shuttleTick(); });
 
         auto* stats = new QTimer(this);
         connect(stats, &QTimer::timeout, this, [this] {
@@ -417,11 +482,11 @@ public:
     void setEditorKeys(bool on) {
         // direct children only: widgets' own actions (text field context menus, ...) are not ours to switch
         for (QAction* a : findChildren<QAction*>(Qt::FindDirectChildrenOnly))
-            if (a->objectName() != "new" && a->objectName() != "open") a->setEnabled(on);
-        for (QShortcut* s : findChildren<QShortcut*>(Qt::FindDirectChildrenOnly)) s->setEnabled(on);
+            if (a->objectName() != "new" && a->objectName() != "open" && a->objectName() != "keys" && a->objectName() != "quit") a->setEnabled(on);
         statusBar()->setVisible(on);                 // preview/proxy numbers mean nothing on the start screen
     }
     void showTab(int tab) { panel->setTab(tab); }   // --tab <0..4>, for snapshots
+    KeysDialog* keysDialog() { return new KeysDialog(&keys, this); }   // --keys, for snapshots
 
     // --demo <folder> [repeats]
     void startDemo(const QString& dir, int repeats) { startWith({dir}, repeats); }
@@ -575,7 +640,7 @@ private:
     }
 
     void resetDocument(Timeline t, const QString& path) {
-        if (playing) togglePlay();
+        halt();
         tl = std::move(t);
         magnetAct->setChecked(tl.magnetMain);
         projectPath = path;
@@ -592,7 +657,9 @@ private:
     }
 
     void newProject() {
-        if (confirmDiscard()) resetDocument(Timeline(), {});
+        if (!confirmDiscard()) return;
+        resetDocument(Timeline(), {});
+        showEditor();
     }
 
     // Loads a project; its media goes into the library. Missing files are listed once.
@@ -644,8 +711,57 @@ private:
         requestFrame(true);
     }
 
-    void seekTo(double t) {
+    void applyKeys() {
+        for (QAction* a : findChildren<QAction*>(Qt::FindDirectChildrenOnly)) {
+            const QString id = a->objectName();
+            if (!keys.find(id)) continue;
+            a->setShortcuts(keys.keys(id));
+            const QString k = keys.text(id);
+            a->setToolTip(tipBase.value(id) + (k.isEmpty() ? QString() : "  (" + k + ")"));
+        }
+    }
+
+    void need(bool ok, const char* why) { if (!ok) theme::toast(this, why); }
+    // A cut command that did nothing: say whether the playhead was too close to a clip edge or not on a clip.
+    void cut(bool ok, const char* nothing) { if (!ok) theme::toast(this, timeline->tooClose() ? "Too close to the clip edge" : nothing); }
+
+    void jumpMarker(int dir) {
+        const double eps = 0.5 / tl.fps;
+        double best = -1;
+        for (double m : tl.markers)
+            if (dir > 0 ? m > playhead + eps && (best < 0 || m < best) : m < playhead - eps && (best < 0 || m > best)) best = m;
+        need(best >= 0, "No marker that way");
+        if (best >= 0) seekTo(best);
+    }
+
+    // Stops playback and any J / L shuttle.
+    void halt() {
+        stepTimer.stop();
+        shuttleRate = 0;
         if (playing) togglePlay();
+    }
+
+    // 0 stops; 1 is normal playback with sound; other rates (J: negative) step the playhead in real time, video only.
+    void setShuttle(double r) {
+        halt();
+        if (r == 0) { requestFrame(true); return; }
+        if (r == 1) { togglePlay(); shuttleRate = 1; return; }
+        shuttleRate = r;
+        stepClock.restart();
+        stepTimer.start();
+    }
+
+    void shuttleTick() {
+        const double t = playhead + shuttleRate * stepClock.restart() / 1000.0;
+        if (t <= 0 || t >= tl.duration()) { seekTo(t); return; }   // seekTo stops the shuttle at the end
+        playhead = t;
+        inspector->setPlayhead(t);
+        timeline->setPlayhead(t, true);
+        requestFrame(false);
+    }
+
+    void seekTo(double t) {
+        halt();
         playhead = std::clamp(t, 0.0, tl.duration());
         inspector->setPlayhead(playhead);
         timeline->setPlayhead(playhead, true);
@@ -657,10 +773,9 @@ private:
         modified = true;
         updateTitle();
         to.push_back(tl);
-        const bool magnet = tl.magnetMain;               // the toggle is a setting, not an edit: undo keeps it
-        tl = std::move(from.back());
-        tl.magnetMain = magnet;
+        tl = std::move(from.back());                     // the magnet comes back together with the packing it made
         from.pop_back();
+        magnetAct->setChecked(tl.magnetMain);
         timeline->setSelected(-1);
         requestFrame(true);
     }
@@ -724,10 +839,12 @@ private:
         if (tl.tracks[tl.clips[i].track].locked) { theme::toast(this, "This track is locked"); return; }
         Timeline before = tl;
         if (tl.split(i, playhead)) { commit(std::move(before)); inspector->showClip(timeline->selected()); timeline->update(); }
-        else theme::toast(this, "Nothing to split at the playhead");
+        else theme::toast(this, "Too close to the clip edge");
     }
 
     void togglePlay() {
+        stepTimer.stop();
+        shuttleRate = 0;
         playing = !playing;
         playAct->setIcon(theme::icon(playing ? "pause" : "play"));
         if (playing) {
@@ -779,12 +896,15 @@ private:
         // next to the project, else next to the first clip; never the process's current folder
         QString dir = projectPath.isEmpty() ? QString() : QFileInfo(projectPath).absolutePath();
         for (const Clip& c : tl.clips) if (dir.isEmpty() && !c.path.isEmpty()) dir = QFileInfo(c.path).absolutePath();
-        ExportDialog d(tl, QDir(dir.isEmpty() ? dataDir() : dir).absoluteFilePath(name), this);
+        const auto [rin, rout] = timeline->hasRange() ? timeline->range() : std::pair<double, double>{0, 0};
+        ExportDialog d(tl, QDir(dir.isEmpty() ? dataDir() : dir).absoluteFilePath(name), this, {rin, rout});
         if (d.exec() != QDialog::Accepted) return;
+        const Timeline src = d.rangeOnly() ? cropToRange(tl, rin, rout) : tl;
+        if (src.clips.empty()) { QMessageBox::information(this, "Export", "There is nothing inside the range."); return; }
         const ExportSettings s = d.settings();
         if (s.path.isEmpty()) { QMessageBox::warning(this, "Export", "Choose where to save the video."); return; }
         if (QFile::exists(s.path) && QMessageBox::question(this, "Export", s.path + " exists. Replace it?") != QMessageBox::Yes) return;
-        ExportProgress p(tl, s, this);
+        ExportProgress p(src, s, this);
         p.exec();
         if (p.cancelled()) { theme::toast(this, "Export cancelled"); return; }
         if (!p.error().isEmpty()) { QMessageBox::warning(this, "Export failed", p.error()); return; }
@@ -821,7 +941,11 @@ private:
     std::deque<int> appendQueue;
     std::vector<Timeline> undo, redo;
     QHash<QString, QString> pathMap;                 // what the preview thread was last told
-    QTimer timer;
+    QTimer timer, stepTimer;
+    QElapsedTimer stepClock;
+    Keymap keys;
+    QHash<QString, QString> tipBase;                 // tool tip text without the key
+    double shuttleRate = 0;                          // J / L: -8..8, 0 = not shuttling
     bool playing = false;
     double playhead = 0, decodeMs = 0, quality = 1;
     int shown = 0;
@@ -872,8 +996,14 @@ int main(int argc, char** argv) {
     if (int i = int(args.indexOf("--snapshot")); i >= 0 && i + 2 < args.size()) {
         w.resize(1600, 900);
         w.showMinimized();
-        QTimer::singleShot(int(args[i + 2].toDouble() * 1000), &w, [&w, out = args[i + 1]] {
-            w.grab().save(out);
+        QWidget* shot = &w;                          // --keys: a picture of the shortcut dialog instead
+        if (args.contains("--keys")) {
+            shot = w.keysDialog();
+            shot->setAttribute(Qt::WA_DontShowOnScreen);
+            shot->show();
+        }
+        QTimer::singleShot(int(args[i + 2].toDouble() * 1000), &w, [&w, shot, out = args[i + 1]] {
+            shot->grab().save(out);
             w.skipConfirm = true;
             QApplication::quit();
         });

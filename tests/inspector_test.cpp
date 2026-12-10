@@ -356,6 +356,45 @@ int main(int argc, char** argv) {
         CHECK(!in.findChild<QCheckBox*>("reversed") && !in.findChild<QSlider*>("denoiseSlider"));
     }
 
+    // curve of a segment: the combo next to the diamond sets it for the key at or before the playhead; locked tracks are read-only
+    {
+        Clip& kk = tl.clips[K];
+        kk.keys = {Keyframe(), Keyframe()};
+        kk.keys[1].t = 4;
+        in.showClip(K);
+        in.setPlayhead(21);
+        FIND(curve, QComboBox, "keyCurveTransform");
+        FIND(curveA, QComboBox, "keyCurveAudio");
+        CHECK(curve->isEnabled() && curve->count() == 4 && curve->currentText() == "Ease in-out");
+        const int c0 = commits;
+        curve->setCurrentIndex(0);
+        emit curve->activated(0);
+        CHECK(commits == c0 + 1 && kk.keys[0].ease1 == kKeyEases[0].ease1 && kk.keys[0].ease2 == kKeyEases[0].ease2);
+        CHECK(curveA->currentText() == "Linear" && last.clips[K].keys[0].ease2 == 1);
+        curve->setCurrentIndex(1);
+        emit curve->activated(1);
+        CHECK(kk.keys[0].ease1 == 0 && std::abs(kk.keys[0].ease2 - 2.0 / 3) < 1e-12 && curve->currentText() == "Ease in");
+        kk.keys[0].ease1 = 0.4;
+        in.setPlayhead(22);
+        CHECK(curve->count() == 5 && curve->currentText() == "Custom");
+        in.setPlayhead(25);                                  // on the last key: no segment starts here
+        CHECK(!curve->isEnabled() && !curveA->isEnabled() && curve->currentIndex() == -1);
+        in.setPlayhead(21);
+
+        tl.tracks[0].locked = true;
+        in.showClip(K);
+        const int c1 = commits;
+        CHECK(in.findChild<QLabel*>("lockedHint") && in.findChild<QLabel*>("lockedHint")->text() == "Track is locked");
+        CHECK(!in.findChild<QDoubleSpinBox*>("xSpin")->isEnabled() && !in.findChild<QPushButton*>("keyDiamondTransform")->isEnabled());
+        CHECK(!in.findChild<QComboBox*>("keyCurveTransform")->isEnabled() && !in.findChild<QPushButton*>("resetTransform")->isEnabled());
+        CHECK(!in.toggleKeyframe() && commits == c1);
+        in.setPlayhead(22);
+        CHECK(!in.findChild<QPushButton*>("keyDiamondTransform")->isEnabled() && !in.findChild<QComboBox*>("keyCurveTransform")->isEnabled());
+        tl.tracks[0].locked = false;
+        in.showClip(K);
+        CHECK(!in.findChild<QLabel*>("lockedHint") && in.findChild<QDoubleSpinBox*>("xSpin")->isEnabled());
+    }
+
     if (fails) return 1;
     std::puts("inspector_test OK");
     return 0;

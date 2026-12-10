@@ -75,6 +75,13 @@ static QPainterPath shape(const QString& n) {
     else if (n == "media") { p.addRoundedRect(QRectF(3, 5, 18, 14), 2.5, 2.5); poly({{10, 9}, {15, 12}, {10, 15}}, true); }
     else if (n == "transition") { p.addRoundedRect(QRectF(3, 6, 11, 12), 2, 2); p.addRoundedRect(QRectF(10, 6, 11, 12), 2, 2); }
     else if (n == "effects") poly({{12, 3}, {14, 10}, {21, 12}, {14, 14}, {12, 21}, {10, 14}, {3, 12}, {10, 10}}, true);
+    else if (n == "select") poly({{6, 4}, {6, 18}, {10, 14.5}, {13, 20}, {15.5, 18.8}, {12.5, 13.5}, {17.5, 13}}, true);
+    else if (n == "blade") { poly({{4, 21}, {4, 16}, {16, 4}, {20, 8}, {8, 21}}, true); line(7.5, 13, 11, 16.5); }
+    else if (n == "keyboard") {
+        p.addRoundedRect(QRectF(2.5, 6, 19, 12), 2.5, 2.5);
+        for (double x : {6.5, 10.5, 14.5, 18.0}) line(x, 10, x + 0.2, 10);
+        line(8, 14, 16, 14);
+    }
     else if (n == "eye") eye();
     else if (n == "eye-off") { eye(); line(4, 4, 20, 20); }
     else if (n == "lock") { lockBody(); p.moveTo(8, 11); p.lineTo(8, 8); p.arcTo(QRectF(8, 4, 8, 8), 180, -180); p.lineTo(16, 11); }

@@ -14,12 +14,14 @@ QSize exportSize(const Timeline& tl, int preset);             // index into kExp
 int exportKbps(QSize size, double fps, int quality);          // index into kExportQualities; grows with pixels and fps
 QString windowTitle(const QString& path, bool modified);      // "name* - FrameDeck"
 double nextCut(const Timeline& tl, double t);                 // next clip start/end after t on any track; t when none
+Timeline cropToRange(const Timeline& tl, double in, double out);   // only [in, out], moved to start at 0 (clips cut at the edges, markers shifted)
 
 // Arrows, Home/End, PageUp/Down are app-wide playhead shortcuts. This lets a focused number box, slider,
 // drop-down or list keep those keys (Qt's ShortcutOverride), so editing values with the keyboard works.
 void installEditKeysGuard(QObject* app);
 double prevCut(const Timeline& tl, double t);                 // previous one before t, or 0
 
+class QCheckBox;
 class QComboBox;
 class QLabel;
 class QLineEdit;
@@ -28,13 +30,17 @@ class QPushButton;
 class QThread;
 
 // Settings form. Read the choice with settings() after exec() (or without it, in tests).
+// A range (out > in) adds a "Range only" box, checked: the caller then exports cropToRange(tl, in, out).
 class ExportDialog : public QDialog {
 public:
-    ExportDialog(const Timeline& tl, const QString& path, QWidget* parent = nullptr);
+    ExportDialog(const Timeline& tl, const QString& path, QWidget* parent = nullptr, std::pair<double, double> range = {0, 0});
     ExportSettings settings() const;
+    bool rangeOnly() const;
 private:
     void refresh();
     Timeline tl;
+    std::pair<double, double> range;
+    QCheckBox* rangeBox = nullptr;
     QComboBox *preset, *fps, *quality;
     QLineEdit* pathEdit;
     QLabel* info;

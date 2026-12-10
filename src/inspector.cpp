@@ -110,7 +110,12 @@ Clip& Inspector::clip() {
     return idx >= 0 && idx < int(tl->clips.size()) ? tl->clips[idx] : none;
 }
 
+bool Inspector::locked() {
+    return idx >= 0 && idx < int(tl->clips.size()) && tl->tracks[tl->clips[idx].track].locked;
+}
+
 void Inspector::edit(const std::function<void()>& f) {
+    if (locked()) return;
     Timeline before = *tl;
     f();
     syncKeys();
@@ -124,6 +129,21 @@ int Inspector::keyIndex() {
     for (size_t i = 0; i < c.keys.size(); ++i)
         if (std::abs(c.keys[i].t - rel) <= half) return int(i);
     return -1;
+}
+
+// The keyframe at or before the playhead whose curve leads to a next keyframe, -1 = none.
+int Inspector::segmentKey() {
+    const Clip& c = clip();
+    const double rel = ph - c.start + 0.5 / tl->fps;
+    int k = -1;
+    for (size_t i = 0; i < c.keys.size(); ++i) if (c.keys[i].t <= rel) k = int(i);
+    return k >= 0 && k + 1 < int(c.keys.size()) ? k : -1;
+}
+
+void Inspector::setCurve(int preset) {
+    const int k = segmentKey();
+    if (k < 0 || preset < 0 || preset >= int(std::size(kKeyEases))) return;
+    edit([&] { clip().keys[k].ease1 = kKeyEases[preset].ease1; clip().keys[k].ease2 = kKeyEases[preset].ease2; });
 }
 
 // The keyframe at the playhead; a new one starts from the value shown there, so nothing jumps.
@@ -160,6 +180,38 @@ void Inspector::toggleKey() {
         if (c.keys.size() == 1) { c.tf = c.keys[0].tf; c.volume = c.keys[0].volume; }   // last key: its value becomes the constant
         c.keys.erase(c.keys.begin() + i);
     });
+}
+
+bool Inspector::toggleKeyframe() {
+    const Clip& c = clip();
+    const double rel = ph - c.start, half = 0.5 / tl->fps;
+    if (idx < 0 || locked() || rel < -half || rel > c.length() + half) return false;
+    toggleKey();
+    return true;
+}
+
+bool Inspector::jumpKey(int dir) {
+    const Clip& c = clip();
+    const double rel = ph - c.start, half = 0.5 / tl->fps;
+    const Keyframe* best = nullptr;
+    for (const Keyframe& k : c.keys)
+        if (dir < 0 ? k.t < rel - half && (!best || k.t > best->t) : k.t > rel + half && (!best || k.t < best->t)) best = &k;
+    if (best) emit seekRequested(c.start + best->t);
+    return best;
+}
+
+QWidget* Inspector::openSection(const QString& title) {
+    for (auto* t : scroll->widget()->findChildren<QPushButton*>("sectionHead")) {
+        if (t->property("title").toString() != title) continue;
+        if (folded().count(title)) {
+            t->setProperty("instant", true);
+            t->click();
+            t->setProperty("instant", false);
+        }
+        scroll->ensureWidgetVisible(t);
+        return t->parentWidget();
+    }
+    return nullptr;
 }
 
 void Inspector::syncKeys() {
@@ -213,26 +265,34 @@ QGridLayout* Inspector::section(QVBoxLayout* v, const QString& title, std::funct
         auto* prev = mk("prevKey", "Previous keyframe");
         auto* dia = mk("keyDiamond", "Add or remove a keyframe at the playhead");
         auto* next = mk("nextKey", "Next keyframe");
+        auto* curve = new QComboBox;
+        curve->setObjectName("keyCurve" + title);
+        curve->setToolTip("Speed curve from the keyframe at or before the playhead to the next one");
+        curve->setPlaceholderText("Curve");
+        for (const KeyEase& e : kKeyEases) curve->addItem(e.name);
+        head->addWidget(curve);
+        connect(curve, &QComboBox::activated, this, [this](int i) { setCurve(i); });
         prev->setIcon(keyIcon(2));
         next->setIcon(keyIcon(3));
         connect(dia, &QPushButton::clicked, this, [this] { toggleKey(); });
-        const auto jump = [this](int dir) {
-            const Clip& c = clip();
-            const double rel = ph - c.start, half = 0.5 / tl->fps;
-            const Keyframe* best = nullptr;
-            for (const Keyframe& k : c.keys)
-                if (dir < 0 ? k.t < rel - half && (!best || k.t > best->t) : k.t > rel + half && (!best || k.t < best->t)) best = &k;
-            if (best) emit seekRequested(c.start + best->t);
-        };
-        connect(prev, &QPushButton::clicked, this, [jump] { jump(-1); });
-        connect(next, &QPushButton::clicked, this, [jump] { jump(1); });
+        connect(prev, &QPushButton::clicked, this, [this] { jumpKey(-1); });
+        connect(next, &QPushButton::clicked, this, [this] { jumpKey(1); });
         keySync.push_back([=] {
             const Clip& c = clip();
             const double rel = ph - c.start, half = 0.5 / tl->fps;
             const bool on = keyIndex() >= 0;
             dia->setProperty("filled", on);
             dia->setIcon(keyIcon(on));
-            dia->setEnabled(rel >= -half && rel <= c.length() + half);
+            dia->setEnabled(!locked() && rel >= -half && rel <= c.length() + half);
+            const int seg = segmentKey(), presets = int(std::size(kKeyEases));
+            int shown = -1;
+            for (int i = 0; seg >= 0 && i < presets; ++i)
+                if (std::abs(c.keys[seg].ease1 - kKeyEases[i].ease1) < 1e-9 && std::abs(c.keys[seg].ease2 - kKeyEases[i].ease2) < 1e-9) shown = i;
+            QSignalBlocker bl(curve);
+            if (seg >= 0 && shown < 0) { if (curve->count() == presets) curve->addItem("Custom"); shown = presets; }
+            else if (curve->count() > presets) curve->removeItem(presets);
+            curve->setCurrentIndex(shown);
+            curve->setEnabled(seg >= 0 && !locked());
             prev->setEnabled(std::any_of(c.keys.begin(), c.keys.end(), [=](const Keyframe& k) { return k.t < rel - half; }));
             next->setEnabled(std::any_of(c.keys.begin(), c.keys.end(), [=](const Keyframe& k) { return k.t > rel + half; }));
         });
@@ -609,6 +669,19 @@ void Inspector::showClip(int index) {
     }
 
     v->addStretch();
+    if (locked()) {
+        auto* hint = new QLabel("Track is locked");
+        hint->setObjectName("lockedHint");
+        hint->setStyleSheet(QString("color: %1;").arg(theme::warn.name()));
+        v->insertWidget(1, hint);
+        for (auto* cw : w->findChildren<QWidget*>()) {
+            const QString n = cw->objectName();
+            if ((qobject_cast<QAbstractButton*>(cw) && n != "sectionHead" && !n.startsWith("prevKey") && !n.startsWith("nextKey"))
+                || qobject_cast<QAbstractSlider*>(cw) || qobject_cast<QAbstractSpinBox*>(cw) || qobject_cast<QComboBox*>(cw)
+                || qobject_cast<QPlainTextEdit*>(cw))
+                cw->setEnabled(false);
+        }
+    }
     scroll->setWidget(w);
     restoreFolds(w);
 }

@@ -173,7 +173,7 @@ int main(int argc, char** argv) {
         CHECK(near(im.pixel(130, 45), 0, 0, 255) && im.pixel(90, 45) == bg);
         tl.clips[0].tf.x = -0.4;                                // the keys win over the plain transform
         CHECK(near(draw(tl, 0).pixel(80, 45), 0, 0, 255));
-        tl.clips[0].keys[0].smooth = false;                     // linear: x 0.125 at t 0.25 (smooth gives 0.078)
+        tl.clips[0].keys[0].ease1 = kKeyEases[0].ease1; tl.clips[0].keys[0].ease2 = kKeyEases[0].ease2;   // linear: x 0.125 at t 0.25 (smooth gives 0.078)
         im = draw(tl, 0.25);
         CHECK(im.pixel(56, 45) == bg && near(im.pixel(64, 45), 0, 0, 255));   // covers 60..140
         CHECK(near(im.pixel(136, 45), 0, 0, 255) && im.pixel(144, 45) == bg);

@@ -79,11 +79,18 @@ struct Mask {
     bool invert = false;
 };
 
+// Timing curve of the segment from one keyframe to the next: a cubic Bezier from (0,0) to (1,1) whose two inner
+// control points sit at x = 1/3 and 2/3 with y = ease1 and ease2. With w the normalised time, the progress is
+// p(w) = 3(1-w)^2 w ease1 + 3(1-w) w^2 ease2 + w^3. Values stay within [-2, 3].
+struct KeyEase { const char* name; double ease1, ease2; };
+inline constexpr KeyEase kKeyEases[] = {{"Linear", 1.0 / 3, 2.0 / 3}, {"Ease in", 0, 2.0 / 3},
+                                        {"Ease out", 1.0 / 3, 1}, {"Ease in-out", 0, 1}};
+
 struct Keyframe {
     double t = 0;
     Transform tf;           // position, scale, rotation, opacity, crop
     double volume = 1;
-    bool smooth = true;     // ease in-out towards the next keyframe; false = linear
+    double ease1 = 0, ease2 = 1;   // curve towards the next keyframe; (0, 1) = ease in-out (smoothstep)
 };
 
 struct Clip {
@@ -171,6 +178,7 @@ struct Timeline {
     double fps = 30;
     QColor background = Qt::black;
     std::vector<double> markers;
+    double rangeIn = -1, rangeOut = -1;   // I/O range in seconds, -1 = not set
     bool magnetMain = true;             // Main track keeps its clips packed from 0 (the callers of packMain check this)
 
     int trackCount() const { return int(tracks.size()); }
@@ -182,7 +190,14 @@ struct Timeline {
     std::vector<int> visualStackAt(double t) const;   // visual clips covering t, bottom track first
     int prevAdjacent(int index) const;                // clip on the same track ending at clips[index].start, or -1
     bool overlaps(int track, double start, double end, int ignore) const;
-    bool split(int index, double t);
+    // false when a piece would be shorter than minPiece (default: one frame). A split clip's audio fades and
+    // animations stay on the outer edges only; keyframe curves are cut exactly.
+    bool split(int index, double t) { return split(index, t, 1 / fps); }
+    bool split(int index, double t, double minPiece);
+    // Cut at t and drop the left / right part; the clip keeps its index, no ripple, and keeps its fades,
+    // animations and transition.
+    bool trim(int index, double t, bool left) { return trim(index, t, left, 1 / fps); }
+    bool trim(int index, double t, bool left, double minPiece);
     bool packMain();                                  // Main clips in centre order, back to back from 0; true if any moved
     void rippleDelete(int index);                     // remove and pull later clips on that track left
     // Each returns -1 / false and changes nothing when the clip's track is locked (or the clip does not fit).

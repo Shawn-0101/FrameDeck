@@ -41,7 +41,7 @@ bool same(const TextStyle& a, const TextStyle& b) {
 }
 
 bool same(const Keyframe& a, const Keyframe& b) {
-    FIELD(t); FIELD(volume); FIELD(smooth);
+    FIELD(t); FIELD(volume); FIELD(ease1); FIELD(ease2);
     return same(a.tf, b.tf);
 }
 
@@ -65,7 +65,7 @@ bool same(const Track& a, const Track& b) {
 }
 
 bool same(const Timeline& a, const Timeline& b) {
-    FIELD(width); FIELD(height); FIELD(fps); FIELD(background); FIELD(markers); FIELD(magnetMain);
+    FIELD(width); FIELD(height); FIELD(fps); FIELD(background); FIELD(markers); FIELD(magnetMain); FIELD(rangeIn); FIELD(rangeOut);
     if (a.tracks.size() != b.tracks.size()) return differs("tracks.size");
     for (std::size_t i = 0; i < a.tracks.size(); ++i)
         if (!same(a.tracks[i], b.tracks[i])) { std::printf("  at track %zu\n", i); return false; }
@@ -84,6 +84,7 @@ Timeline sample() {
     t.background = QColor(12, 34, 56, 200);
     t.markers = {1.5, 4.25, 12.125};
     t.magnetMain = false;
+    t.rangeIn = 1.5; t.rangeOut = 4.25;
     t.tracks = {{TrackKind::Visual, true, false, false},
                 {TrackKind::Visual, false, true, false},
                 {TrackKind::Visual, false, false, true},
@@ -108,11 +109,11 @@ Timeline sample() {
     a.style.bold = false; a.style.outline = QColor(10, 20, 30, 40); a.style.outlineWidth = 0.01;
     a.style.box = QColor(1, 2, 3, 4);
 
-    // Two keyframes: every transform field, volume and both smooth flags.
+    // Two keyframes: every transform field, volume and both timing curves.
     Keyframe k0, k1;
     k0.t = 0.5; k0.tf.x = -0.3; k0.tf.y = 0.25; k0.tf.scale = 0.75; k0.tf.rotation = -12.5; k0.tf.opacity = 0.2;
-    k0.tf.cropL = 0.01; k0.tf.cropT = 0.02; k0.tf.cropR = 0.03; k0.tf.cropB = 0.04; k0.volume = 0.1; k0.smooth = false;
-    k1.t = 3.25; k1.tf.x = 0.4; k1.tf.scale = 2; k1.tf.rotation = 170; k1.volume = 1.9; k1.smooth = true;
+    k0.tf.cropL = 0.01; k0.tf.cropT = 0.02; k0.tf.cropR = 0.03; k0.tf.cropB = 0.04; k0.volume = 0.1; k0.ease1 = 0.25; k0.ease2 = -1.5;
+    k1.t = 3.25; k1.tf.x = 0.4; k1.tf.scale = 2; k1.tf.rotation = 170; k1.volume = 1.9; k1.ease1 = 1.0 / 3; k1.ease2 = 2.0 / 3;
     a.keys = {k0, k1};
 
     // Image freeze frame on track 1 with a fade-to-black transition.
@@ -196,7 +197,7 @@ int main() {
     Timeline p;
     CHECK_ERR(fromJson(parse("{\"version\":1,\"width\":800,\"clips\":[{\"kind\":\"text\",\"text\":\"hi\",\"track\":0,\"tf\":{\"x\":0.5}}]}"), p, &err));
     CHECK(p.width == 800 && p.height == 1080 && p.fps == 30);
-    CHECK(p.tracks.size() == 5 && p.markers.empty() && p.magnetMain);   // old file: magnet on
+    CHECK(p.tracks.size() == 5 && p.markers.empty() && p.magnetMain && p.rangeIn < 0 && p.rangeOut < 0);   // old file: magnet on
     CHECK(p.clips.size() == 1);
     const Clip& c = p.clips[0];
     CHECK(c.kind == ClipKind::Text && c.text == QLatin1String("hi"));
@@ -212,6 +213,12 @@ int main() {
     CHECK(json.value("clips").toArray().at(0).toObject().value("blend").toString() == QLatin1String("difference"));
     CHECK(c.fx.isIdentity() && c.fx.keyColor == QColor(0, 255, 0) && c.fx.lutStrength == 1);   // old file: no "fx"
     CHECK(c.denoise == 0 && !c.reversed);                                                       // old file: no "denoise" / "reversed"
+    CHECK_ERR(fromJson(parse("{\"version\":1,\"clips\":[{\"keys\":[{\"t\":0,\"smooth\":false},{\"t\":1,\"smooth\":true},{\"t\":2}]}]}"), p, &err));
+    CHECK(p.clips[0].keys[0].ease1 == kKeyEases[0].ease1 && p.clips[0].keys[0].ease2 == kKeyEases[0].ease2);   // old "smooth": false = linear
+    CHECK(p.clips[0].keys[1].ease1 == 0 && p.clips[0].keys[1].ease2 == 1 && p.clips[0].keys[2].ease2 == 1);    // true and missing = ease in-out
+    CHECK(json.value("clips").toArray().at(0).toObject().value("keys").toArray().at(0).toObject().value("ease").toArray().size() == 2);
+    CHECK_ERR(fromJson(parse("{\"version\":1,\"rangeIn\":1.5,\"rangeOut\":4}"), p, &err));
+    CHECK(p.rangeIn == 1.5 && p.rangeOut == 4);
     std::puts("  missing fields keep defaults");
 
     // Rejected loads: error text set, target unchanged.
@@ -229,6 +236,17 @@ int main() {
     CHECK(rejected("wrong version", "{\"version\":2}"));
     CHECK(rejected("missing version", "{}"));
     CHECK(rejected("keys not an array", "{\"version\":1,\"clips\":[{\"keys\":3}]}"));
+    CHECK(rejected("ease not two numbers", "{\"version\":1,\"clips\":[{\"keys\":[{\"t\":0,\"ease\":[0.5]}]}]}"));
+    {   // a split can renormalise a custom curve beyond [0,1]; such a file must load again
+        Timeline t; QString err;
+        CHECK(fromJson(parse("{\"version\":1,\"clips\":[{\"keys\":[{\"t\":0,\"ease\":[0,3.5]}]}]}"), t, &err) && err.isEmpty());
+    }
+    CHECK(rejected("ease not numbers", "{\"version\":1,\"clips\":[{\"keys\":[{\"t\":0,\"ease\":[\"a\",1]}]}]}"));
+    CHECK(rejected("smooth not a bool", "{\"version\":1,\"clips\":[{\"keys\":[{\"t\":0,\"smooth\":3}]}]}"));
+    CHECK(rejected("negative range start", "{\"version\":1,\"rangeIn\":-3}"));
+    CHECK(rejected("negative range end", "{\"version\":1,\"rangeOut\":-0.5}"));
+    CHECK(rejected("range end before start", "{\"version\":1,\"rangeIn\":5,\"rangeOut\":2}"));
+    CHECK(rejected("empty range", "{\"version\":1,\"rangeIn\":2,\"rangeOut\":2}"));
     CHECK(rejected("key with a bad number", "{\"version\":1,\"clips\":[{\"keys\":[{\"t\":\"x\"}]}]}"));
 
     // Not JSON, and a missing file.

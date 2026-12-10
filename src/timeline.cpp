@@ -329,6 +329,232 @@ void TimelineView::selectAll() {
     setSel(all);
 }
 
+void TimelineView::cutSelected() { copySelected(); deleteSelected(); }
+
+// True when the playhead is on the clip, so a refused cut there was refused for being too close to an edge.
+bool TimelineView::onClip(const Clip& c) const { return ph >= c.start - 1e-9 && ph <= c.end() + 1e-9; }
+
+bool TimelineView::splitAllAtPlayhead() {
+    Timeline b = *tl;
+    bool any = false;
+    refusedClose = false;
+    for (size_t i = 0, n = tl->clips.size(); i < n; ++i) {    // split() appends: only the clips that were here
+        if (tl->tracks[tl->clips[i].track].locked) continue;
+        const bool on = onClip(tl->clips[i]);
+        if (tl->split(int(i), ph)) any = true; else refusedClose |= on;
+    }
+    if (!any) return false;
+    finish(b);
+    return true;
+}
+
+bool TimelineView::trimToPlayhead(bool left) {
+    const std::vector<int> ids = selv.empty() ? std::vector<int>{tl->clipAt(0, ph)} : editable();
+    Timeline b = *tl;
+    bool any = false;
+    refusedClose = false;
+    for (int i : ids) {
+        if (i < 0 || tl->tracks[tl->clips[i].track].locked) continue;
+        const bool on = onClip(tl->clips[i]);
+        if (tl->trim(i, ph, left)) any = true; else refusedClose |= on;
+    }
+    if (!any) return false;
+    if (tl->magnetMain) tl->packMain();
+    finish(b);
+    return true;
+}
+
+// True when no clip start differs from the snapshot.
+static bool sameStarts(const Timeline& a, const Timeline& b) {
+    for (size_t i = 0; i < a.clips.size(); ++i)
+        if (std::abs(a.clips[i].start - b.clips[i].start) > 1e-9 || a.clips[i].track != b.clips[i].track) return false;
+    return true;
+}
+
+bool TimelineView::nudgeSelected(int frames) {
+    const std::vector<int> ids = editable();
+    if (ids.empty()) return false;
+    Timeline b = *tl;
+    double lo = 1e18;
+    for (int i : ids) lo = std::min(lo, tl->clips[i].start);
+    const double dt = std::max(frames / tl->fps, -lo);        // stays right of 0
+    for (int i : ids) tl->clips[i].start += dt;
+    for (int i : ids) {
+        const Clip& c = tl->clips[i];
+        if (!(tl->magnetMain && c.track == 0) && tl->overlaps(c.track, c.start, c.end(), i)) { *tl = b; return false; }
+    }
+    if (tl->magnetMain) tl->packMain();                       // Main stays packed: a nudge there changes nothing
+    if (sameStarts(*tl, b)) return false;
+    finish(b);
+    return true;
+}
+
+bool TimelineView::moveSelectedTracks(int up) {
+    const std::vector<int> ids = editable(), ord = order();
+    if (ids.empty()) return false;
+    Timeline b = *tl;
+    for (int i : ids) {
+        Clip& c = tl->clips[i];
+        const int row = int(std::find(ord.begin(), ord.end(), c.track) - ord.begin()) - up;
+        const bool ok = row >= 0 && row < int(ord.size()) && !tl->tracks[ord[row]].locked &&
+                        (tl->tracks[ord[row]].kind == TrackKind::Visual) == c.visual();
+        if (!ok) { *tl = b; return false; }
+        c.track = ord[row];
+    }
+    for (int i : ids) {
+        const Clip& c = tl->clips[i];
+        if (!(tl->magnetMain && c.track == 0) && tl->overlaps(c.track, c.start, c.end(), i)) { *tl = b; return false; }
+    }
+    if (tl->magnetMain) tl->packMain();
+    finish(b);
+    return true;
+}
+
+bool TimelineView::volumeStep(double db) {
+    Timeline b = *tl;
+    const double f = std::pow(10, db / 20);
+    bool any = false;
+    // from silence a step up starts at -60 dB; a step down stays silent
+    const auto scale = [&](double& v) {
+        const double n = std::clamp((v > 0 || f > 1 ? std::max(v, 0.001) : 0.0) * f, 0.0, 2.0);
+        any |= std::abs(n - v) > 1e-12;
+        v = n;
+    };
+    bool found = false;
+    for (int i : editable()) {
+        Clip& c = tl->clips[i];
+        if (c.kind != ClipKind::Video && c.kind != ClipKind::Audio) continue;
+        found = true;
+        scale(c.volume);
+        for (Keyframe& k : c.keys) scale(k.volume);
+    }
+    if (!found || !any) return false;
+    finish(b);
+    return true;
+}
+
+bool TimelineView::rotateSelected() {
+    Timeline b = *tl;
+    bool any = false;
+    const auto turn = [](double& r) { r += 90; if (r > 180) r -= 360; };   // stays in the inspector's -180..180
+    for (int i : editable()) {
+        Clip& c = tl->clips[i];
+        if (!c.visual()) continue;
+        any = true;
+        turn(c.tf.rotation);
+        for (Keyframe& k : c.keys) turn(k.tf.rotation);
+    }
+    if (!any) return false;
+    finish(b);
+    return true;
+}
+
+bool TimelineView::resetTransform() {
+    Timeline b = *tl;
+    bool any = false;
+    const auto reset = [&](Transform& t) {
+        any |= t.x != 0 || t.y != 0 || t.rotation != 0 || t.scale != 1 || t.opacity != 1;
+        t.x = t.y = t.rotation = 0;
+        t.scale = t.opacity = 1;
+    };
+    for (int i : editable()) {
+        Clip& c = tl->clips[i];
+        if (!c.visual()) continue;
+        reset(c.tf);
+        for (Keyframe& k : c.keys) reset(k.tf);
+    }
+    if (!any) return false;
+    finish(b);
+    return true;
+}
+
+bool TimelineView::selectNeighbor(int dir) {
+    if (sel < 0 || sel >= int(tl->clips.size())) {   // nothing selected: the clip under the playhead, Main first, then the other video tracks, then audio
+        int first = -1;
+        const auto rank = [this](int i) { return (tl->clips[i].visual() ? 0 : 1000) + tl->clips[i].track; };
+        for (size_t i = 0; i < tl->clips.size(); ++i) {
+            const Clip& c = tl->clips[i];
+            if (ph >= c.start && ph < c.end() && (first < 0 || rank(int(i)) < rank(first))) first = int(i);
+        }
+        if (first < 0 || tl->tracks[tl->clips[first].track].locked) return false;   // a locked clip cannot be selected
+        setSel({first});
+        return true;
+    }
+    const Clip& c = tl->clips[sel];
+    int best = -1;
+    for (size_t i = 0; i < tl->clips.size(); ++i) {
+        const Clip& o = tl->clips[i];
+        if (o.track != c.track || tl->tracks[o.track].locked) continue;
+        const bool side = dir > 0 ? o.start > c.start + 1e-6 : o.start < c.start - 1e-6;
+        const bool nearer = best < 0 || (dir > 0 ? o.start < tl->clips[best].start : o.start > tl->clips[best].start);
+        if (side && nearer) best = int(i);
+    }
+    if (best < 0) return false;
+    setSel({best});
+    return true;
+}
+
+void TimelineView::selectUnderPlayhead() {
+    std::vector<int> v;
+    for (size_t i = 0; i < tl->clips.size(); ++i) {
+        const Clip& c = tl->clips[i];
+        if (!tl->tracks[c.track].locked && ph >= c.start && ph < c.end()) v.push_back(int(i));
+    }
+    setSel(v);
+}
+
+// Two chevrons pointing at a line: "cut here".
+static QCursor bladeCursor() {
+    QPixmap pm(32, 32);
+    pm.fill(Qt::transparent);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing);
+    for (const QColor c : {Qt::black, Qt::white}) {
+        const bool top = c == Qt::white;
+        p.setPen(QPen(c, top ? 1.5 : 4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.drawLine(16, 3, 16, 29);
+        p.drawPolyline(QPolygon({{9, 11}, {13, 16}, {9, 21}}));
+        p.drawPolyline(QPolygon({{23, 11}, {19, 16}, {23, 21}}));
+    }
+    return QCursor(pm, 16, 16);
+}
+
+void TimelineView::setBlade(bool on) {
+    bladeOn = on;
+    setCursor(on ? bladeCursor() : QCursor(Qt::ArrowCursor));
+}
+
+std::pair<double, double> TimelineView::range() const {
+    const double d = tl->duration();
+    const double lo = std::clamp(tl->rangeIn >= 0 ? tl->rangeIn : 0.0, 0.0, d);
+    return {lo, std::clamp(tl->rangeOut >= 0 ? tl->rangeOut : d, lo, d)};
+}
+
+bool TimelineView::setRangeIn(double t) {
+    if (t < 0 || t >= tl->duration() - 1e-9 || (tl->rangeOut >= 0 && t >= tl->rangeOut - 1e-6)) return false;
+    if (std::abs(t - tl->rangeIn) < 1e-6) return true;
+    Timeline b = *tl;
+    tl->rangeIn = t;
+    finish(b);
+    return true;
+}
+
+void TimelineView::clearRange() {
+    if (!hasRange()) return;
+    Timeline b = *tl;
+    tl->rangeIn = tl->rangeOut = -1;
+    finish(b);
+}
+
+bool TimelineView::setRangeOut(double t) {
+    if (t <= std::max(tl->rangeIn, 0.0) + 1e-6) return false;
+    if (std::abs(t - tl->rangeOut) < 1e-6) return true;
+    Timeline b = *tl;
+    tl->rangeOut = t;
+    finish(b);
+    return true;
+}
+
 QPixmap TimelineView::thumbFor(const QString& path, int h) {
     auto it = thumbs.find(path);
     if (it != thumbs.end() && it->height() == h) return *it;
@@ -352,6 +578,13 @@ void TimelineView::paintEvent(QPaintEvent*) {
     double step = steps[std::size(steps) - 1];
     for (double s : steps) if (s * pps >= 80) { step = s; break; }
     p.fillRect(0, 0, width(), R, theme::bg1);
+    if (hasRange()) {                             // the in / out range
+        const auto [a, b] = range();
+        const double xa = tToX(a), xb = tToX(b);
+        p.fillRect(QRectF(xa, 0, xb - xa, R), theme::withAlpha(theme::accent, 70));
+        p.fillRect(QRectF(xa, 0, 2, R), theme::accent);
+        p.fillRect(QRectF(xb - 2, 0, 2, R), theme::accent);
+    }
     p.setPen(theme::t1);
     for (double t = std::floor(xToT(HDR) / step) * step; tToX(t) < width(); t += step) {
         int x = int(tToX(t));
@@ -621,6 +854,14 @@ void TimelineView::mousePressEvent(QMouseEvent* e) {
     if (const double kt = keyTimeAt(pos.toPoint()); kt >= 0) { ph = kt; update(); emit seekRequested(ph, true); return; }
     int tr = trackAtY(int(pos.y()));
     const int hit = tr >= 0 && !tl->tracks[tr].locked ? clipAtPos(tr, pos.x()) : -1;
+    if (bladeOn) {                                // blade: a click on a clip cuts it there, nothing else
+        if (hit >= 0) {
+            Timeline b = *tl;
+            if (tl->split(hit, snap(xToT(pos.x())))) finish(b);
+            else theme::toast(window(), "Too close to the clip edge");
+        }
+        return;
+    }
     const bool ctrl = e->modifiers() & Qt::ControlModifier;
     if (hit < 0) {                                // empty area: rubber band, or a plain click that seeks
         bandBase = ctrl ? selv : std::vector<int>{};
@@ -683,7 +924,8 @@ void TimelineView::mouseMoveEvent(QMouseEvent* e) {
         bool edge = false;
         for (const Clip& c : tl->clips)
             if (body && c.track == tr && (std::abs(pos.x() - tToX(c.start)) < 7 || std::abs(pos.x() - tToX(c.end())) < 7)) edge = true;
-        setCursor(edge ? Qt::SizeHorCursor : btn >= 0 ? Qt::PointingHandCursor : Qt::ArrowCursor);
+        if (bladeOn) setCursor(btn >= 0 || pos.x() < HDR ? QCursor(Qt::ArrowCursor) : bladeCursor());
+        else setCursor(edge ? Qt::SizeHorCursor : btn >= 0 ? Qt::PointingHandCursor : Qt::ArrowCursor);
         return;
     }
     if (std::any_of(dragIds.begin(), dragIds.end(), [this](int i) { return i >= int(tl->clips.size()); })) { drag = None; return; }

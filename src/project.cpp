@@ -86,7 +86,7 @@ QJsonObject clipJson(const Clip& c) {
         kj["t"] = k.t;
         kj["tf"] = tfJson(k.tf);
         kj["volume"] = k.volume;
-        kj["smooth"] = k.smooth;
+        kj["ease"] = QJsonArray{k.ease1, k.ease2};
         keys.append(kj);
     }
     j["keys"] = keys;
@@ -221,6 +221,25 @@ bool readTf(const QJsonObject& o, Transform& t, QString& err) {
         && readNum(o, "cropR", t.cropR, err) && readNum(o, "cropB", t.cropB, err);
 }
 
+// "ease": [ease1, ease2]; files from before the curves have "smooth": true = ease in-out, false = linear.
+bool readEase(const QJsonObject& o, Keyframe& k, QString& err) {
+    if (const QJsonValue e = o.value("ease"); !e.isUndefined()) {
+        const QJsonArray a = e.toArray();
+        const auto ok = [](const QJsonValue& v) { return v.isDouble() && std::isfinite(v.toDouble()); };
+        if (!e.isArray() || a.size() != 2 || !ok(a[0]) || !ok(a[1])) {
+            err = "'ease' must be two finite numbers";
+            return false;
+        }
+        k.ease1 = a[0].toDouble();
+        k.ease2 = a[1].toDouble();
+        return true;
+    }
+    bool smooth = true;
+    if (!readBool(o, "smooth", smooth, err)) return false;
+    if (!smooth) { k.ease1 = kKeyEases[0].ease1; k.ease2 = kKeyEases[0].ease2; }
+    return true;
+}
+
 bool readKeys(const QJsonObject& o, std::vector<Keyframe>& keys, QString& err) {
     const QJsonValue v = o.value("keys");
     if (v.isUndefined()) return true;
@@ -232,7 +251,7 @@ bool readKeys(const QJsonObject& o, std::vector<Keyframe>& keys, QString& err) {
         QJsonObject tf;
         const QJsonObject ko = item.toObject();
         if (!readNum(ko, "t", k.t, err) || !readObj(ko, "tf", tf, err) || !readTf(tf, k.tf, err)
-            || !readNum(ko, "volume", k.volume, err) || !readBool(ko, "smooth", k.smooth, err))
+            || !readNum(ko, "volume", k.volume, err) || !readEase(ko, k, err))
             return false;
         keys.push_back(k);
     }
@@ -318,7 +337,14 @@ bool parseTimeline(const QJsonObject& o, Timeline& t, QString& err) {
     if (t.width < 2 || t.height < 2 || t.width > 16384 || t.height > 16384) { err = "canvas size must be 2..16384 pixels"; return false; }
     if (!(t.fps > 0 && t.fps <= 240)) { err = "fps must be between 0 and 240"; return false; }
 
-    if (!readBool(o, "magnetMain", t.magnetMain, err)) return false;
+    if (!readBool(o, "magnetMain", t.magnetMain, err) || !readNum(o, "rangeIn", t.rangeIn, err)
+        || !readNum(o, "rangeOut", t.rangeOut, err)) return false;
+    for (const char* key : {"rangeIn", "rangeOut"})
+        if (o.contains(key) && !(std::isfinite(o.value(key).toDouble()) && o.value(key).toDouble() >= 0)) {
+            err = QString("'%1' must be a finite number, not negative").arg(key);
+            return false;
+        }
+    if (t.rangeIn >= 0 && t.rangeOut >= 0 && t.rangeIn >= t.rangeOut) { err = "the range start must be before its end"; return false; }
     if (o.contains("markers")) {
         const QJsonValue m = o.value("markers");
         if (!m.isArray()) { err = "'markers' must be an array"; return false; }
@@ -387,6 +413,8 @@ QJsonObject toJson(const Timeline& tl) {
     for (double m : tl.markers) markers.append(m);
     o["markers"] = markers;
     o["magnetMain"] = tl.magnetMain;
+    if (tl.rangeIn >= 0) o["rangeIn"] = tl.rangeIn;
+    if (tl.rangeOut >= 0) o["rangeOut"] = tl.rangeOut;
 
     QJsonArray tracks;
     for (const Track& t : tl.tracks) {

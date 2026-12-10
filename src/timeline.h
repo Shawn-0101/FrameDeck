@@ -53,6 +53,28 @@ public:
     void duplicateSelected();
     void addMarker();
     void selectAll();
+    void cutSelected();                           // copy + delete
+    // Each of these returns false and changes nothing when there is nothing it can do (the caller says why).
+    bool splitAllAtPlayhead();                    // every clip on an unlocked track under the playhead
+    bool trimToPlayhead(bool left);               // selected clips (else the Main clip under the playhead): drop the part left / right of it; Main closes the gap when the magnet is on
+    bool tooClose() const { return refusedClose; }   // after a false from the two above: the playhead was on a clip, less than a frame from its edge
+    bool nudgeSelected(int frames);
+    bool moveSelectedTracks(int up);              // +1 = one row up, -1 = one row down; kinds, locks and overlaps respected
+    bool volumeStep(double db);                   // selected video / audio clips, keyframes included
+    bool rotateSelected();                        // +90 degrees on selected visual clips
+    bool resetTransform();                        // position, scale, rotation, opacity of selected visual clips
+    bool selectNeighbor(int dir);                 // -1 / +1: the unlocked clip left / right on the same track (nothing selected: the clip under the playhead, Main first, audio last; none if that one is locked)
+    void selectUnderPlayhead();
+    void deselect() { setSel({}); }
+    // Blade mode: a click on a clip splits it at the mouse; the cursor is a blade.
+    void setBlade(bool on);
+    bool blade() const { return bladeOn; }
+    // In / out range, drawn on the ruler. A missing in is 0, a missing out is the timeline end.
+    bool setRangeIn(double t);                    // false: not inside the timeline, or not before the out point; the same value again is a no-op (true)
+    bool setRangeOut(double t);                   // false: not after the in point; the same value again is a no-op (true)
+    void clearRange();
+    bool hasRange() const { return tl->rangeIn >= 0 || tl->rangeOut >= 0; }
+    std::pair<double, double> range() const;      // lo <= hi, inside 0..duration
     // Adds a clip at c.start on c.track when the kind fits and the track is unlocked; a taken slot
     // moves it to the track end. No commit: the caller owns the undo step.
     bool addClip(Clip c);
@@ -96,6 +118,7 @@ private:
     void zoomAt(double factor, double x);
     void setSel(std::vector<int> v, int primary = -1);
     std::vector<int> editable() const;            // selection without stale or locked clips
+    bool onClip(const Clip& c) const;
     void finish(Timeline& before);                // commit + notify
     void headerClick(QPointF pos);
     void headerMenu(QMouseEvent* e);
@@ -112,6 +135,7 @@ private:
     int sel = -1;
     std::vector<int> selv;
     bool snapOn = true;
+    bool bladeOn = false;
     enum Drag { None, Scrub, Move, TrimL, TrimR, Band } drag = None;
     std::vector<int> dragIds;      // clips being moved / trimmed
     std::vector<Clip> origs;       // their state at the press
@@ -120,6 +144,7 @@ private:
     Timeline before;
     double grabOff = 0;
     bool changed = false;
+    bool refusedClose = false;
     QRect band;                    // rubber band, widget pixels
     QPoint bandFrom;
     std::vector<int> bandBase;     // selection kept by Ctrl+drag
