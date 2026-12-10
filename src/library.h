@@ -1,5 +1,6 @@
 #pragma once
 #include "model.h"
+#include <QCache>
 #include <QHash>
 #include <QImage>
 #include <QObject>
@@ -96,7 +97,7 @@ public:
     // Scrub frames of a ready video: requestScrub() makes the strip once per file in one low-priority background
     // thread (from the proxy, else the original) and keeps it as a PNG under cache/scrub; scrubReady follows.
     void requestScrub(const QString& path);       // GUI thread
-    QImage scrubStrip(const QString& path) const { return strips.value(path); }   // null until made
+    QImage scrubStrip(const QString& path) const { const QImage* s = strips.object(path); return s ? *s : QImage(); }   // null until made
 
 signals:
     void scrubReady(const QString& path);
@@ -130,7 +131,7 @@ private:
     std::vector<Job> pending;                     // import order
     QHash<QString, int> rank;                     // focus order
     QHash<QString, ReverseState> revState;        // by Clip::reverseKey(), GUI thread
-    QHash<QString, QImage> strips;                // GUI thread only
+    QCache<QString, QImage> strips{48 * 1024};    // GUI thread only; cost in KB (about 70 strips); evicted ones reload from disk
     QSet<QString> scrubFailed;     // files whose strip could not be built
     QSet<QString> scrubBusy;
     QHash<QString, double> revProg;               // progress 0..1 of each job started this session

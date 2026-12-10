@@ -573,26 +573,26 @@ bool TimelineView::setRangeOut(double t) {
 }
 
 QPixmap TimelineView::thumbFor(const QString& path, int h) {
-    auto it = thumbs.find(path);
+    const QPixmap* it = thumbs.object(path);
     const qreal dpr = devicePixelRatioF();
-    if (it != thumbs.end() && it->height() == qRound(h * dpr) && it->devicePixelRatio() == dpr) return *it;
+    if (it && it->height() == qRound(h * dpr) && it->devicePixelRatio() == dpr) return *it;
     int i = lib->indexOf(path);
     if (i < 0 || lib->at(i).thumb.isNull()) return {};
     QPixmap p = QPixmap::fromImage(lib->at(i).thumb.scaledToHeight(qRound(h * dpr), Qt::SmoothTransformation));
     p.setDevicePixelRatio(dpr);
-    thumbs.insert(path, p);
+    thumbs.insert(path, new QPixmap(p), int(p.width() * p.height() * 4 / 1024) + 1);
     return p;
 }
 
 QPixmap TimelineView::stripFor(const QString& path, int tileW, int h) {
-    auto it = filmstrips.find(path);
+    const QPixmap* it = filmstrips.object(path);
     const qreal dpr = devicePixelRatioF();
-    if (it != filmstrips.end() && it->height() == qRound(h * dpr) && it->devicePixelRatio() == dpr) return *it;
+    if (it && it->height() == qRound(h * dpr) && it->devicePixelRatio() == dpr) return *it;
     const QImage strip = lib->scrubStrip(path);
     if (strip.isNull()) { lib->requestScrub(path); return {}; }
     QPixmap p = QPixmap::fromImage(strip.scaled(qRound(tileW * kScrubFrames * dpr), qRound(h * dpr), Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
     p.setDevicePixelRatio(dpr);
-    filmstrips.insert(path, p);
+    filmstrips.insert(path, new QPixmap(p), int(p.width() * p.height() * 4 / 1024) + 1);
     return p;
 }
 
@@ -600,7 +600,8 @@ QPixmap TimelineView::stripFor(const QString& path, int tileW, int h) {
 
 void TimelineView::changeEvent(QEvent* e) {
     QWidget::changeEvent(e);
-    if (e->type() == QEvent::PaletteChange || e->type() == QEvent::StyleChange || e->type() == QEvent::FontChange) update();
+    if (e->type() == QEvent::PaletteChange || e->type() == QEvent::StyleChange || e->type() == QEvent::FontChange
+        || e->type() == QEvent::EnabledChange || e->type() == QEvent::LanguageChange) update();
 }
 
 void TimelineView::paintEvent(QPaintEvent* e) {

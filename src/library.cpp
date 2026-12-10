@@ -70,8 +70,8 @@ MediaLibrary::MediaLibrary(QString cacheFolder, QObject* parent) : QObject(paren
     QDir().mkpath(cacheDir + "/waves");
     QDir().mkpath(cacheDir + "/reversed");
     QDir().mkpath(cacheDir + "/scrub");
-    // A crash or forced close leaves half-written proxies and reversed copies behind; they are never valid.
-    for (const QString& sub : {"/proxies", "/reversed"})
+    // A crash or forced close leaves half-written proxies, reversed copies and strips behind; they are never valid.
+    for (const QString& sub : {"/proxies", "/reversed", "/scrub"})
         for (const QFileInfo& f : QDir(cacheDir + sub).entryInfoList({"*.part.*"}, QDir::Files))
             QFile::remove(f.absoluteFilePath());
     wavePool.setMaxThreadCount(1);
@@ -182,7 +182,8 @@ QImage MediaLibrary::buildScrub(const QString& source, double dur, const QString
     }
     p.end();
     if (!any) return {};
-    strip.save(file);
+    const QString part = file + ".part.png";
+    if (strip.save(part)) { QFile::remove(file); QFile::rename(part, file); }
     return strip;
 }
 
@@ -201,7 +202,7 @@ void MediaLibrary::requestScrub(const QString& path) {
             scrubBusy.remove(path);
             if (cancel) return;
             if (strip.isNull()) scrubFailed.insert(path);   // not asked again until the file's proxy changes
-            else strips.insert(path, strip);
+            else strips.insert(path, new QImage(strip), int(strip.sizeInBytes() / 1024));
             emit scrubReady(path);
         });
     });

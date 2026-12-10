@@ -1,5 +1,6 @@
 #pragma once
 #include "model.h"
+#include <QCache>
 #include <QHash>
 #include <QPixmap>
 #include <QVariantAnimation>
@@ -164,7 +165,7 @@ private:
     QPoint bandFrom;
     std::vector<int> bandBase;     // selection kept by Ctrl+drag
     std::vector<Clip> clipboard;   // starts relative to the earliest copied clip
-    QHash<QString, QPixmap> thumbs, filmstrips;
+    QCache<QString, QPixmap> thumbs{16 * 1024}, filmstrips{48 * 1024};   // cost in KB
     QPixmap cache;                                // paintStatic() result, device pixels
     bool dirty = true;
     int rebuilds = 0;
