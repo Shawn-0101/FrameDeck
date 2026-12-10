@@ -2,8 +2,6 @@
 #include "media.h"
 #include "theme.h"
 #include <QtWidgets>
-#include <QCryptographicHash>
-#include <QThreadPool>
 #include <algorithm>
 #include <cmath>
 
@@ -107,72 +105,6 @@ Apply applyTransition(Timeline& tl, int clip, int transition) {
     tl.clips[clip].transition = kTransitions[transition];
     return Apply::Ok;
 }
-
-// ---------------------------------------------------------------- hover scrub cache
-
-// 12 small frames per video, made in one background thread from the proxy (else the original) and kept as one
-// strip PNG per file under cache/scrub, so the GUI thread never decodes.
-class ScrubCache {
-public:
-    ScrubCache(QString folder, QObject* context, std::function<void(const QString&)> ready)
-        : dir(std::move(folder)), ctx(context), onReady(std::move(ready)) {
-        QDir().mkpath(dir);
-        pool.setMaxThreadCount(1);
-        pool.setThreadPriority(QThread::LowPriority);
-    }
-    ~ScrubCache() { pool.clear(); pool.waitForDone(); }
-
-    QImage frame(const QString& path, int i) const {
-        const QImage strip = strips.value(path);
-        return strip.isNull() ? QImage() : strip.copy(i * kScrubW, 0, kScrubW, kScrubH);
-    }
-
-    void request(const QString& path, const QString& source, double dur) {   // GUI thread
-        if (strips.contains(path) || busy.contains(path)) return;
-        busy.insert(path);
-        const QFileInfo fi(path);
-        const QString file = dir + "/" + QCryptographicHash::hash((fi.absoluteFilePath() + '|' + QString::number(fi.size()) + '|' +
-            QString::number(fi.lastModified().toMSecsSinceEpoch())).toUtf8(), QCryptographicHash::Sha1).toHex().left(24) + ".png";
-        pool.start([=] {
-            BackgroundScope background;
-            QImage strip;
-            if (!strip.load(file) || strip.size() != QSize(kScrubW * kScrubFrames, kScrubH)) strip = build(source, dur, file);
-            QMetaObject::invokeMethod(ctx, [=] {
-                busy.remove(path);
-                if (!strip.isNull()) strips.insert(path, strip);
-                onReady(path);
-            });
-        });
-    }
-
-private:
-    static QImage build(const QString& source, double dur, const QString& file) {
-        VideoReader r(source);
-        if (!r.ok()) return {};
-        QImage strip(kScrubW * kScrubFrames, kScrubH, QImage::Format_RGB32);
-        strip.fill(theme::bg3);
-        QPainter p(&strip);
-        bool any = false;
-        for (int i = 0; i < kScrubFrames; ++i) {
-            // keyframes only for big originals (fast); proxies and small files are decoded exactly
-            const QImage f = r.frameAt(dur * (i + 0.5) / kScrubFrames, {kScrubW, kScrubH}, r.height() <= 1080);
-            if (f.isNull()) continue;
-            p.drawImage(i * kScrubW + (kScrubW - f.width()) / 2, (kScrubH - f.height()) / 2, f);
-            any = true;
-        }
-        p.end();
-        if (!any) return {};
-        strip.save(file);
-        return strip;
-    }
-
-    QString dir;
-    QObject* ctx;
-    std::function<void(const QString&)> onReady;
-    QThreadPool pool;
-    QHash<QString, QImage> strips;   // GUI thread only
-    QSet<QString> busy;
-};
 
 // ---------------------------------------------------------------- tiles
 
@@ -572,14 +504,12 @@ QLabel#hint { color: %5; font-size: 8pt; }
     animGroup(textPage, "Animate a clip: drag onto it, or double-click.", "textAnimTiles", 0, 4, 72);
     animGroup(effectPage, "Animations", "effectAnimTiles", 4, 10, 144);
 
-    scrub = std::make_unique<ScrubCache>(dataDir() + "/cache/scrub", this, [this](const QString& path) {
+    connect(lib, &MediaLibrary::scrubReady, this, [this](const QString& path) {
         if (hot && lib->at(hot->data(Qt::UserRole).toInt()).path == path) showScrub();
     });
     setTab(MediaTab);
     updateEmpty();
 }
-
-MediaPanel::~MediaPanel() = default;
 
 QWidget* MediaPanel::tilePage(const QString& type, const QString& hint, const QStringList& names,
                               const std::function<QPixmap(int)>& idle, const std::function<QPixmap(int, double)>& anim) {
@@ -690,21 +620,21 @@ void MediaPanel::scrubAt(const QPoint& pos, Qt::MouseButtons buttons) {
     if (!hot) return;
     const Media& m = lib->at(hot->data(Qt::UserRole).toInt());
     if (m.kind != ClipKind::Video || !m.ready) return;
-    scrub->request(m.path, lib->playPath(m.path), m.dur);
+    lib->requestScrub(m.path);
     hotFrame = scrubFrame(pos.x() - (bin->visualItemRect(hot).center().x() - 64), 128);
     showScrub();
 }
 
 void MediaPanel::showScrub() {
     const Media& m = lib->at(hot->data(Qt::UserRole).toInt());
-    const QImage f = scrub->frame(m.path, hotFrame);
-    if (f.isNull()) return;                          // the thumbnail stays until the frames are made
+    const QImage strip = lib->scrubStrip(m.path);
+    if (strip.isNull()) return;                          // the thumbnail stays until the frames are made
     QPixmap pm(128, 72);
     pm.fill(theme::bg3);
     QPainter p(&pm);
     p.setRenderHint(QPainter::SmoothPixmapTransform);
-    const QSize s = f.size().scaled(pm.size(), Qt::KeepAspectRatio);
-    p.drawImage(QRect(QPoint((128 - s.width()) / 2, (72 - s.height()) / 2), s), f);
+    const QSize s = QSize(kScrubW, kScrubH).scaled(pm.size(), Qt::KeepAspectRatio);
+    p.drawImage(QRect(QPoint((128 - s.width()) / 2, (72 - s.height()) / 2), s), strip, QRect(hotFrame * kScrubW, 0, kScrubW, kScrubH));
     p.fillRect(0, 70, 128 * (hotFrame + 1) / kScrubFrames, 2, theme::accent);   // where in the clip
     hot->setIcon(pm);
 }

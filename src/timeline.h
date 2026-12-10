@@ -7,6 +7,12 @@
 #include <functional>
 
 class MediaLibrary;
+class QPainter;
+
+// Frame (0..kScrubFrames-1) of the library's scrub strip to show for the point u seconds into the clip: the one
+// nearest to the source time there (in / out, speed and reversed respected; a still shows the frame at `in`).
+// dur = length of the source file.
+int filmstripFrame(const Clip& c, double u, double dur);
 
 // Multi-track timeline with a fixed header column. Paints only the clips inside the visible range.
 // Every edit command calls commit(before) once and emits edited().
@@ -36,6 +42,10 @@ public:
     // Clips glide from where a drag dropped them to their packed place; shownStart is where one is drawn now.
     bool gliding() const { return glideAnim.state() == QAbstractAnimation::Running; }
     double shownStart(int i) const;
+    // Everything but the playhead is painted into a cached pixmap; update() (also from outside) redraws it,
+    // a playhead move repaints only the playhead's own strip.
+    void update() { dirty = true; QWidget::update(); }
+    int cacheRebuilds() const { return rebuilds; }   // how often that pixmap was painted
 
     double tToX(double t) const { return HDR + t * pps - scroll; }
     double xToT(double x) const { return (x - HDR + scroll) / pps; }
@@ -96,6 +106,7 @@ protected:
     void leaveEvent(QEvent*) override;
     void dragLeaveEvent(QDragLeaveEvent*) override { dropHot = -1; update(); }
     void paintEvent(QPaintEvent*) override;
+    void changeEvent(QEvent*) override;
     void mousePressEvent(QMouseEvent*) override;
     void mouseMoveEvent(QMouseEvent*) override;
     void mouseReleaseEvent(QMouseEvent*) override;
@@ -124,6 +135,9 @@ private:
     void headerClick(QPointF pos);
     void headerMenu(QMouseEvent* e);
     QPixmap thumbFor(const QString& path, int h);
+    QPixmap stripFor(const QString& path, int tileW, int h);   // the scrub frames side by side, null until made
+    void paintStatic(QPainter& p);
+    void updatePlayhead(int oldX);
     void packAndGlide(const std::vector<double>& from);   // pack Main, then glide clips from these starts
     void scrollTo(double target);                 // smooth, for playback follow
     void setHover(int clip, int trackBtn, int btn);
@@ -150,7 +164,10 @@ private:
     QPoint bandFrom;
     std::vector<int> bandBase;     // selection kept by Ctrl+drag
     std::vector<Clip> clipboard;   // starts relative to the earliest copied clip
-    QHash<QString, QPixmap> thumbs;
+    QHash<QString, QPixmap> thumbs, filmstrips;
+    QPixmap cache;                                // paintStatic() result, device pixels
+    bool dirty = true;
+    int rebuilds = 0;
     QVariantAnimation glideAnim, scrollAnim;
     std::vector<double> glideOff;                 // seconds each clip is still behind its place, times glideK
     double glideK = 0;

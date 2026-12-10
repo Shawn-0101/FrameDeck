@@ -6,14 +6,12 @@
 #include <QString>
 #include <QWidget>
 #include <functional>
-#include <memory>
 #include <vector>
 
 class QButtonGroup;
 class QPushButton;
 class QStackedWidget;
 class QToolButton;
-class ScrubCache;
 
 // Media bin. Drags carry library indexes to the timeline.
 class MediaList : public QListWidget {
@@ -25,9 +23,6 @@ protected:
 };
 
 // ---- hover scrub ----
-constexpr int kScrubFrames = 12;                 // frames kept per clip, evenly spread over its length
-constexpr int kScrubW = 160, kScrubH = 90;       // size of one cached frame
-
 // Frame number for mouse position x inside a thumbnail `width` pixels wide (x outside = first / last frame).
 inline int scrubFrame(int x, int width, int n = kScrubFrames) {
     if (width <= 0 || x <= 0) return 0;
@@ -59,7 +54,6 @@ public:
     enum Filter { All, VideoOnly, ImagesOnly, AudioOnly };
 
     explicit MediaPanel(MediaLibrary* lib, QWidget* parent = nullptr);
-    ~MediaPanel() override;
 
     MediaList* bin;
     QListWidgetItem* add(int libIndex);              // new bin item for that library entry
@@ -97,5 +91,4 @@ private:
     int tabIndex = MediaTab, chipFilter = All;
     QListWidgetItem* hot = nullptr;                  // thumbnail under the mouse
     int hotFrame = 0;
-    std::unique_ptr<ScrubCache> scrub;
 };

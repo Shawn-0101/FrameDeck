@@ -1445,7 +1445,11 @@ static void playFpsTests(PlayRig& r) {
         int ticks = 0;
         const QMetaObject::Connection tc = QObject::connect(&A::timer(r.w), &QTimer::timeout, &r.w, [&] { ++ticks; });
         r.w.startPlayback();
-        QTest::qWait(2500);
+        {   // a real event loop: QTest::qWait sleeps between event passes and cannot deliver an 8 ms timer
+            QEventLoop loop;
+            QTimer::singleShot(2500, &loop, &QEventLoop::quit);
+            loop.exec();
+        }
         const size_t n1 = r.n();
         QObject::disconnect(tc);
         A::shuttle(r.w, 0);

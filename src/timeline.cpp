@@ -44,6 +44,13 @@ TimelineView::TimelineView(Timeline* tl, MediaLibrary* lib, QWidget* parent)
     scrollAnim.setDuration(200);
     scrollAnim.setEasingCurve(theme::easeOut());
     connect(&scrollAnim, &QVariantAnimation::valueChanged, this, [this](const QVariant& v) { scroll = v.toDouble(); update(); });
+    connect(lib, &MediaLibrary::scrubReady, this, [this] { update(); });
+}
+
+int filmstripFrame(const Clip& c, double u, double dur) {
+    if (dur <= 0) return 0;
+    const double s = c.origAt(c.start + std::clamp(u, 0.0, c.length()));
+    return std::clamp(int(std::floor(s / dur * kScrubFrames)), 0, kScrubFrames - 1);
 }
 
 double TimelineView::shownStart(int i) const {
@@ -96,9 +103,13 @@ void TimelineView::setPlayhead(double t, bool follow) {
         if (step) scrollTo(target); else { scrollAnim.stop(); scroll = target; }
     }
     if (scroll != oldScroll || scrollAnim.state() == QAbstractAnimation::Running) { update(); return; }
-    // only the playhead moved: repaint its old and new place (pole 1 px, pin x-5..x+6)
-    update(oldX - 7, 0, 16, height());
-    update(int(tToX(t)) - 7, 0, 16, height());
+    updatePlayhead(oldX);
+}
+
+// Only the playhead moved: repaint its old and new place (pole 1 px, pin x-5..x+6).
+void TimelineView::updatePlayhead(int oldX) {
+    QWidget::update(oldX - 7, 0, 16, height());
+    QWidget::update(int(tToX(ph)) - 7, 0, 16, height());
 }
 
 void TimelineView::zoomToFit() {
@@ -190,8 +201,9 @@ double TimelineView::snap(double t) const {
 }
 
 void TimelineView::scrubTo(double x, bool exact) {
+    const int oldX = int(tToX(ph));
     ph = std::max(0.0, xToT(x));
-    update();
+    updatePlayhead(oldX);
     emit seekRequested(ph, exact);
 }
 
@@ -562,18 +574,61 @@ bool TimelineView::setRangeOut(double t) {
 
 QPixmap TimelineView::thumbFor(const QString& path, int h) {
     auto it = thumbs.find(path);
-    if (it != thumbs.end() && it->height() == h) return *it;
+    const qreal dpr = devicePixelRatioF();
+    if (it != thumbs.end() && it->height() == qRound(h * dpr) && it->devicePixelRatio() == dpr) return *it;
     int i = lib->indexOf(path);
     if (i < 0 || lib->at(i).thumb.isNull()) return {};
-    QPixmap p = QPixmap::fromImage(lib->at(i).thumb.scaledToHeight(h, Qt::SmoothTransformation));
+    QPixmap p = QPixmap::fromImage(lib->at(i).thumb.scaledToHeight(qRound(h * dpr), Qt::SmoothTransformation));
+    p.setDevicePixelRatio(dpr);
     thumbs.insert(path, p);
+    return p;
+}
+
+QPixmap TimelineView::stripFor(const QString& path, int tileW, int h) {
+    auto it = filmstrips.find(path);
+    const qreal dpr = devicePixelRatioF();
+    if (it != filmstrips.end() && it->height() == qRound(h * dpr) && it->devicePixelRatio() == dpr) return *it;
+    const QImage strip = lib->scrubStrip(path);
+    if (strip.isNull()) { lib->requestScrub(path); return {}; }
+    QPixmap p = QPixmap::fromImage(strip.scaled(qRound(tileW * kScrubFrames * dpr), qRound(h * dpr), Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
+    p.setDevicePixelRatio(dpr);
+    filmstrips.insert(path, p);
     return p;
 }
 
 // ---- painting ----
 
-void TimelineView::paintEvent(QPaintEvent*) {
+void TimelineView::changeEvent(QEvent* e) {
+    QWidget::changeEvent(e);
+    if (e->type() == QEvent::PaletteChange || e->type() == QEvent::StyleChange || e->type() == QEvent::FontChange) update();
+}
+
+void TimelineView::paintEvent(QPaintEvent* e) {
+    const qreal dpr = devicePixelRatioF();
+    if (dirty || cache.devicePixelRatio() != dpr || cache.size() != size() * dpr) {
+        if (cache.devicePixelRatio() != dpr || cache.size() != size() * dpr) {
+            cache = QPixmap(size() * dpr);
+            cache.setDevicePixelRatio(dpr);
+        }
+        QPainter sp(&cache);
+        paintStatic(sp);
+        dirty = false;
+        ++rebuilds;
+    }
     QPainter p(this);
+    const QRect r = e->rect();
+    const QRect dr = QRectF(r.x() * dpr, r.y() * dpr, r.width() * dpr, r.height() * dpr).toAlignedRect();
+    p.drawPixmap(QPointF(dr.topLeft()) / dpr, cache, QRectF(dr));   // whole device pixels: no seam at 125 % / 150 %
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setClipRect(HDR, 0, width() - HDR, height());              // the header column stays over a scrolled playhead
+    const int x = int(tToX(ph));
+    p.fillRect(x, 0, 1, height(), theme::t0);
+    QPainterPath pin;
+    pin.addPolygon(QPolygonF({{x - 5.0, 0.0}, {x + 6.0, 0.0}, {x + 6.0, 8.0}, {x + 0.5, 13.0}, {x - 5.0, 8.0}}));
+    p.fillPath(pin, theme::t0);
+}
+
+void TimelineView::paintStatic(QPainter& p) {
     p.setRenderHint(QPainter::Antialiasing);
     p.fillRect(rect(), theme::bg0);
     const std::vector<int> ord = order();
@@ -634,11 +689,19 @@ void TimelineView::paintEvent(QPaintEvent*) {
         p.setOpacity(locked ? 0.5 : 1);
         p.setClipPath(body);
         p.fillRect(r, isSel ? kc.lighter(125) : kc);
-        const QPixmap tp = c.kind == ClipKind::Video || c.kind == ClipKind::Image ? thumbFor(c.path, r.height() - 2) : QPixmap();
-        if (!tp.isNull() && r.width() > 6) {          // filmstrip: shortcut: one thumbnail tiled, no per-time frames
-            const int w = tp.width();
-            for (int x = r.left() + std::max(0, (HDR - r.left()) / w) * w; x < std::min(r.right(), width()); x += w)
-                p.drawPixmap(x, r.top() + 2, tp);
+        const bool video = c.kind == ClipKind::Video;
+        const int th = r.height() - 2, tw = th * kScrubW / kScrubH;
+        const QPixmap film = video ? stripFor(c.path, tw, th) : QPixmap();
+        const QPixmap tp = film.isNull() && (video || c.kind == ClipKind::Image) ? thumbFor(c.path, th) : QPixmap();
+        if ((!film.isNull() || !tp.isNull()) && r.width() > 6) {
+            const int w = film.isNull() ? qRound(tp.width() / tp.devicePixelRatio()) : tw;
+            const int mi = lib->indexOf(c.path);
+            for (int x = r.left() + std::max(0, (HDR - r.left()) / w) * w; x < std::min(r.right(), width()); x += w) {
+                if (film.isNull()) { p.drawPixmap(x, r.top() + 2, tp); continue; }
+                const int f = filmstripFrame(c, (x + w / 2.0 - x0) / pps, mi >= 0 ? lib->at(mi).dur : 0);
+                const qreal d = film.devicePixelRatio();
+                p.drawPixmap(QRectF(x, r.top() + 2, tw, th), film, QRectF(f * tw * d, 0, tw * d, th * d));
+            }
             p.fillRect(r, theme::withAlpha(Qt::black, 40));
         }
         if (const int mi = c.still ? -1 : lib->indexOf(c.path); mi >= 0 && (c.kind == ClipKind::Video || c.kind == ClipKind::Audio)) {
@@ -650,14 +713,16 @@ void TimelineView::paintEvent(QPaintEvent*) {
             if (!pk.empty() && !audio) p.fillRect(QRect(xa, r.top() + r.height() / 2, xb - xa, r.height() / 2 - 1), theme::withAlpha(theme::bg0, 110));
             p.setPen(theme::withAlpha(theme::t0, 190));
             const double span = c.speed / pps;                       // source seconds per pixel
+            std::vector<QLine> bars;
             for (int x = xa; x < xb && !pk.empty(); ++x) {
                 const double s = c.reversed ? c.out - (xToT(x) - sx) * c.speed - span : c.in + (xToT(x) - sx) * c.speed;
                 const int i0 = std::max(0, int(s * 100)), i1 = std::min(int(pk.size()) - 1, int((s + span) * 100));
                 float m = 0;
                 for (int k = i0; k <= i1; k += std::max(1, (i1 - i0) / 8)) m = std::max(m, pk[k]);   // at most ~9 reads per pixel
                 const int h = int(std::sqrt(m) * amp);   // sqrt: quiet audio stays visible
-                p.drawLine(x, mid - h, x, mid + h + 1);
+                bars.emplace_back(x, mid - h, x, mid + h + 1);
             }
+            p.drawLines(bars.data(), int(bars.size()));              // one batch; antialiased so bars stay even at any scale
         }
         if (c.kind == ClipKind::Text && r.width() > 20) {
             QFont f = normal;
@@ -758,7 +823,7 @@ void TimelineView::paintEvent(QPaintEvent*) {
         p.drawRect(band);
     }
 
-    // markers and playhead: a 1 px pole on a whole pixel, a flag or pin on top, same colour for pole and head
+    // markers; the playhead (a 1 px pole on a whole pixel, a pin on top) is drawn over this in paintEvent
     for (double m : tl->markers) {
         const int x = int(tToX(m));
         if (x < HDR || x > width()) continue;
@@ -768,11 +833,6 @@ void TimelineView::paintEvent(QPaintEvent*) {
         flag.addPolygon(QPolygonF({{x + 1.0, R - 17.0}, {x + 11.0, R - 17.0}, {x + 8.0, R - 12.5}, {x + 11.0, R - 8.0}, {x + 1.0, R - 8.0}}));
         p.fillPath(flag, theme::warn);
     }
-    const int x = int(tToX(ph));
-    p.fillRect(x, 0, 1, height(), theme::t0);
-    QPainterPath pin;
-    pin.addPolygon(QPolygonF({{x - 5.0, 0.0}, {x + 6.0, 0.0}, {x + 6.0, 8.0}, {x + 0.5, 13.0}, {x - 5.0, 8.0}}));
-    p.fillPath(pin, theme::t0);
 
     // header column, drawn last so it stays fixed over scrolled content
     p.fillRect(0, 0, HDR, height(), theme::bg1);

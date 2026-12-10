@@ -8,6 +8,7 @@
 #include <QProcess>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QPainter>
 #include <QThread>
 #include <algorithm>
 #include <chrono>
@@ -68,12 +69,15 @@ MediaLibrary::MediaLibrary(QString cacheFolder, QObject* parent) : QObject(paren
     QDir().mkpath(cacheDir + "/proxies");
     QDir().mkpath(cacheDir + "/waves");
     QDir().mkpath(cacheDir + "/reversed");
+    QDir().mkpath(cacheDir + "/scrub");
     // A crash or forced close leaves half-written proxies and reversed copies behind; they are never valid.
     for (const QString& sub : {"/proxies", "/reversed"})
         for (const QFileInfo& f : QDir(cacheDir + sub).entryInfoList({"*.part.*"}, QDir::Files))
             QFile::remove(f.absoluteFilePath());
     wavePool.setMaxThreadCount(1);
     revPool.setMaxThreadCount(1);
+    scrubPool.setMaxThreadCount(1);
+    scrubPool.setThreadPriority(QThread::LowPriority);
     thumbPool.setMaxThreadCount(2);   // an 8K decoder is heavy on RAM
     for (bool gpu : {true, false}) {  // one job per queue; one GPU decoder at a time
         workers.push_back(QThread::create([this, gpu] { worker(gpu); }));
@@ -90,9 +94,11 @@ MediaLibrary::~MediaLibrary() {
     thumbPool.clear();
     wavePool.clear();
     revPool.clear();
+    scrubPool.clear();
     thumbPool.waitForDone();
     wavePool.waitForDone();
     revPool.waitForDone();
+    scrubPool.waitForDone();
     for (QThread* t : workers) { t->wait(); delete t; }
 }
 
@@ -157,6 +163,48 @@ int MediaLibrary::add(const QString& path) {
         });
     });
     return idx;
+}
+
+QImage MediaLibrary::buildScrub(const QString& source, double dur, const QString& file, const std::atomic<bool>& cancel) {
+    VideoReader r(source);
+    if (!r.ok()) return {};
+    QImage strip(kScrubW * kScrubFrames, kScrubH, QImage::Format_RGB32);
+    strip.fill(QColor(44, 44, 51));
+    QPainter p(&strip);
+    bool any = false;
+    for (int i = 0; i < kScrubFrames; ++i) {
+        if (cancel) return {};
+        // keyframes only for big originals (fast); proxies and small files are decoded exactly
+        const QImage f = r.frameAt(dur * (i + 0.5) / kScrubFrames, {kScrubW, kScrubH}, r.height() <= 1080);
+        if (f.isNull()) continue;
+        p.drawImage(i * kScrubW + (kScrubW - f.width()) / 2, (kScrubH - f.height()) / 2, f);
+        any = true;
+    }
+    p.end();
+    if (!any) return {};
+    strip.save(file);
+    return strip;
+}
+
+void MediaLibrary::requestScrub(const QString& path) {
+    const int idx = indexOf(path);
+    if (idx < 0 || items[idx].kind != ClipKind::Video || !items[idx].ready || strips.contains(path) || scrubBusy.contains(path) || scrubFailed.contains(path)) return;
+    scrubBusy.insert(path);
+    const QString source = playPath(path);
+    const double dur = items[idx].dur;
+    const QString file = cacheDir + "/scrub/" + cacheKey(path) + ".png";
+    scrubPool.start([=] {
+        BackgroundScope background;
+        QImage strip;
+        if (!cancel && (!strip.load(file) || strip.size() != QSize(kScrubW * kScrubFrames, kScrubH))) strip = buildScrub(source, dur, file, cancel);
+        QMetaObject::invokeMethod(this, [=] {
+            scrubBusy.remove(path);
+            if (cancel) return;
+            if (strip.isNull()) scrubFailed.insert(path);   // not asked again until the file's proxy changes
+            else strips.insert(path, strip);
+            emit scrubReady(path);
+        });
+    });
 }
 
 void MediaLibrary::startWave(int idx) {
@@ -243,7 +291,7 @@ void MediaLibrary::update(int idx, ProxyState s, double p, const QString& file) 
         if (wasActive) batchDoneSec += m.dur;
     }
     emit proxyProgress(idx);
-    if (s == ProxyState::Ready) emit proxyReady(idx);
+    if (s == ProxyState::Ready) { scrubFailed.remove(items[idx].path); emit proxyReady(idx); }
 }
 
 void MediaLibrary::worker(bool gpu) {

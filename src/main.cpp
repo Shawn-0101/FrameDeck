@@ -406,7 +406,7 @@ public:
             timeline->update();                      // the "Reversing…" badges
         });
         connect(&lib, &MediaLibrary::proxyReady, this, [this] { requestFrame(true); });   // requestFrame updates the path map
-        connect(&lib, &MediaLibrary::reverseReady, this, [this] { requestFrame(true); });
+        connect(&lib, &MediaLibrary::reverseReady, this, [this] { requestFrame(true); timeline->update(); });   // the "Reversing…" badge
         connect(bin, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* it) {
             appendToMain(it->data(Qt::UserRole).toInt());
         });

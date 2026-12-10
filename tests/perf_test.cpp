@@ -1,4 +1,4 @@
-﻿// perf_test: headless benchmark. Prints one line per metric "name value unit", then "perf_test OK".
+// perf_test: headless benchmark. Prints one line per metric "name value unit", then "perf_test OK".
 // Input: <data>\testmedia\clips\clip01..40.mp4. Proxies and caches go to <data>\tmp\perf_cache (deleted at the end).
 // Runs at below-normal priority in about two minutes. It uses the real code paths: VideoReader, ReaderPool, renderFrame,
 // MainWindow (included like app_test does), TimelineView, AudioMixer, MediaLibrary, exportTimeline.
@@ -308,7 +308,10 @@ int main(int argc, char** argv) {
         std::vector<QString> paths;
         for (int i = 0; i < 5; ++i) paths.push_back(clipPath(i));
         ok &= waitFor([&] {
-            for (int i = 0; i < 5; ++i) if (lib.at(i).peaks.empty() || lib.at(i).thumb.isNull()) return false;
+            for (int i = 0; i < 5; ++i) {
+                lib.requestScrub(paths[i]);
+                if (lib.at(i).peaks.empty() || lib.at(i).thumb.isNull() || lib.scrubStrip(paths[i]).isNull()) return false;
+            }
             return true;
         }, 60000);
         for (int n : {40, 2000}) {
@@ -321,6 +324,7 @@ int main(int argc, char** argv) {
             v.grab();
             std::vector<double> full, head;
             for (int i = 0; i < 20; ++i) {
+                v.update();
                 QElapsedTimer t;
                 t.start();
                 v.grab();
@@ -334,9 +338,10 @@ int main(int argc, char** argv) {
                 head.push_back(t.nsecsElapsed() / 1e6);
             }
             const QByteArray id = QByteArray::number(n);
-            metric(("timeline_paint_" + id + "_clips_ms").constData(), mean(full), "ms");
+            metric(("timeline_full_paint_" + id + "_clips_ms").constData(), mean(full), "ms");
             metric(("timeline_playhead_repaint_" + id + "_clips_ms").constData(), mean(head), "ms");
             metric(("timeline_playhead_repaint_" + id + "_clips_p95_ms").constData(), p95(head), "ms");
+            ok &= mean(head) <= 3.0;
         }
     }
 

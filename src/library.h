@@ -3,6 +3,7 @@
 #include <QHash>
 #include <QImage>
 #include <QObject>
+#include <QSet>
 #include <QElapsedTimer>
 #include <QStringList>
 #include <QThreadPool>
@@ -12,6 +13,11 @@
 #include <mutex>
 #include <optional>
 #include <vector>
+
+// Hover-scrub / filmstrip frames: kScrubFrames small frames per video, evenly spread over its length (frame i is
+// the one at dur * (i + 0.5) / kScrubFrames), kept as one strip image of kScrubFrames * kScrubW by kScrubH pixels.
+constexpr int kScrubFrames = 12;
+constexpr int kScrubW = 160, kScrubH = 90;
 
 enum class ProxyState { None, Waiting, Running, Ready, Failed };
 
@@ -87,7 +93,13 @@ public:
     struct ReverseStatus { int total = 0, done = 0; double progress = 0; };   // progress: finished jobs count 1 each
     ReverseStatus reverseStatus() const;
 
+    // Scrub frames of a ready video: requestScrub() makes the strip once per file in one low-priority background
+    // thread (from the proxy, else the original) and keeps it as a PNG under cache/scrub; scrubReady follows.
+    void requestScrub(const QString& path);       // GUI thread
+    QImage scrubStrip(const QString& path) const { return strips.value(path); }   // null until made
+
 signals:
+    void scrubReady(const QString& path);
     void reverseProgress();                       // state or progress changed (also Failed)
     void reverseReady();
     void mediaReady(int index);
@@ -101,11 +113,12 @@ private:
     void startWave(int idx);
     void worker(bool gpu);
     void runJob(const Job& j);
+    static QImage buildScrub(const QString& source, double dur, const QString& file, const std::atomic<bool>& cancel);
     void update(int idx, ProxyState s, double p, const QString& file = {});   // GUI thread
 
     std::vector<Media> items;                     // GUI thread only
     QHash<QString, int> byPath;
-    QThreadPool thumbPool, wavePool, revPool;
+    QThreadPool thumbPool, wavePool, revPool, scrubPool;
     std::vector<QThread*> workers;                // [0] GPU queue, [1] CPU queue
     std::atomic<bool> cancel{false};
     QString cacheDir;
@@ -117,5 +130,8 @@ private:
     std::vector<Job> pending;                     // import order
     QHash<QString, int> rank;                     // focus order
     QHash<QString, ReverseState> revState;        // by Clip::reverseKey(), GUI thread
+    QHash<QString, QImage> strips;                // GUI thread only
+    QSet<QString> scrubFailed;     // files whose strip could not be built
+    QSet<QString> scrubBusy;
     QHash<QString, double> revProg;               // progress 0..1 of each job started this session
 };

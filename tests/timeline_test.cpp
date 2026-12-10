@@ -376,6 +376,55 @@ int main(int argc, char** argv) {
         CHECK(seek.count() == 2 && f.v.selection() == std::vector<int>{a});
     }
 
+    {   // the static layer is painted once and reused for playhead moves; edit, zoom, scroll, selection, hover and size rebuild it
+        F f;
+        const int a = f.add(ClipKind::Video, 0, 4, 0);
+        f.add(ClipKind::Video, 5, 4, 0);
+        f.v.grab();
+        int n = f.v.cacheRebuilds();
+        CHECK(n >= 1);
+        for (int i = 0; i < 10; ++i) { f.v.setPlayhead(1 + i * 0.1, false); f.v.grab(); }
+        QTest::mouseMove(&f.v, QPoint(5, 5));            // not over a clip: nothing changes
+        f.v.grab();
+        CHECK(f.v.cacheRebuilds() == n);
+        const auto rebuilt = [&] { f.v.grab(); const bool yes = f.v.cacheRebuilds() == n + 1; n = f.v.cacheRebuilds(); return yes; };
+        QMouseEvent move(QEvent::MouseMove, QPointF(f.at(2, 0)), QPointF(f.at(2, 0)), Qt::NoButton, Qt::NoButton, Qt::NoModifier);   // hover lights the clip
+        QApplication::sendEvent(&f.v, &move);
+        CHECK(rebuilt());
+        f.v.addMarker();
+        CHECK(rebuilt());
+        f.v.setZoom(f.v.zoom() * 2);
+        CHECK(rebuilt());
+        QWheelEvent wheel(QPointF(300, 100), QPointF(300, 100), QPoint(), QPoint(0, -120), Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+        QApplication::sendEvent(&f.v, &wheel);
+        CHECK(rebuilt());
+        f.v.setSelected(a);
+        CHECK(rebuilt());
+        f.v.resize(900, 420);
+        CHECK(rebuilt());
+        f.tl.clips[a].speed = 2;
+        f.v.update();                                    // what the inspector does after an edit
+        CHECK(rebuilt());
+    }
+    {   // filmstrip tile -> frame: the strip frame nearest to the source time at that point of the clip (12 s source: one frame per second)
+        Clip c = Clip::media(ClipKind::Video, "x.mp4", 12, 0, 0);
+        CHECK(filmstripFrame(c, 0.5, 12) == 0 && filmstripFrame(c, 5.5, 12) == 5 && filmstripFrame(c, 11.9, 12) == 11);
+        CHECK(filmstripFrame(c, -3, 12) == 0 && filmstripFrame(c, 50, 12) == 11 && filmstripFrame(c, 5, 0) == 0);
+        c.in = 3; c.out = 9;                             // trimmed: the tile at the left edge is source second 3
+        CHECK(filmstripFrame(c, 0, 12) == 3 && filmstripFrame(c, 2.5, 12) == 5 && filmstripFrame(c, 5.9, 12) == 8);
+        c = Clip::media(ClipKind::Video, "x.mp4", 12, 4, 0);
+        c.speed = 2;                                     // 6 s long, two source seconds per second
+        CHECK(filmstripFrame(c, 1, 12) == 2 && filmstripFrame(c, 3, 12) == 6 && filmstripFrame(c, 5.9, 12) == 11);
+        c.speed = 1;
+        c.reversed = true;                               // runs from the end of the range to its start
+        CHECK(filmstripFrame(c, 0, 12) == 11 && filmstripFrame(c, 1.5, 12) == 10 && filmstripFrame(c, 11.9, 12) == 0);
+        c.speed = 2;
+        CHECK(filmstripFrame(c, 1, 12) == 10 && filmstripFrame(c, 5.9, 12) == 0);
+        c = Clip::media(ClipKind::Video, "x.mp4", 12, 0, 0);
+        c.still = true; c.in = 7; c.out = 10;            // freeze frame: the same frame along the whole clip
+        CHECK(filmstripFrame(c, 0, 12) == 7 && filmstripFrame(c, 2.9, 12) == 7);
+    }
+
     std::puts("timeline_test OK");
     return 0;
 }
