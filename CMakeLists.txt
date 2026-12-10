@@ -8,16 +8,22 @@ set(CMAKE_AUTOMOC ON)
 find_package(Qt6 REQUIRED COMPONENTS Widgets Concurrent Multimedia Test)
 
 # Data folder for deps/, cache/ (proxies, thumbnails), tmp/ and testmedia/. Default: the folder above the sources.
+# FD_PORTABLE=ON (scripts\package.ps1): the app keeps its data in "data" next to the exe instead.
 get_filename_component(_fd_parent "${CMAKE_SOURCE_DIR}/.." ABSOLUTE)
+option(FD_PORTABLE "Keep app data next to the exe" OFF)
 set(FD_DATA_DIR "${_fd_parent}" CACHE PATH "FrameDeck data folder (deps, cache, tmp, testmedia)")
 set(FFMPEG_DIR "${FD_DATA_DIR}/deps/ffmpeg-8.1" CACHE PATH "FFmpeg shared dev build")
+set(_fd_data "${FD_DATA_DIR}")
+if(FD_PORTABLE)
+    set(_fd_data "")
+endif()
 
 # Everything except the window: shared by the app and the tests.
 add_library(fdcore STATIC
     src/model.cpp src/media.cpp src/library.cpp src/audio.cpp src/compositor.cpp
     src/exporter.cpp src/project.cpp src/playback.cpp src/keymap.cpp)
 target_include_directories(fdcore PUBLIC ${FFMPEG_DIR}/include src)
-target_compile_definitions(fdcore PUBLIC FD_DATA_DIR="${FD_DATA_DIR}")
+target_compile_definitions(fdcore PUBLIC FD_DATA_DIR="${_fd_data}")
 target_link_directories(fdcore PUBLIC ${FFMPEG_DIR}/lib)
 target_link_libraries(fdcore PUBLIC Qt6::Gui Qt6::Concurrent Qt6::Multimedia avformat avcodec avfilter avutil swscale swresample)
 

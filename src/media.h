@@ -8,7 +8,10 @@ struct AVFormatContext; struct AVCodecContext; struct AVFrame; struct AVPacket; 
 inline QString ffmpegPath() { return QCoreApplication::applicationDirPath() + "/ffmpeg.exe"; }
 
 // Data folder (FD_DATA_DIR from CMake, default: the folder above the sources): cache/, tmp/, deps/, testmedia/.
-inline QString dataDir() { return QStringLiteral(FD_DATA_DIR); }
+// An empty FD_DATA_DIR (portable package) puts it in "data" next to the exe.
+inline QString dataDir() {
+    return sizeof(FD_DATA_DIR) > 1 ? QStringLiteral(FD_DATA_DIR) : QCoreApplication::applicationDirPath() + "/data";
+}
 
 // Temp files of this process and its ffmpeg children go to dataDir()/tmp, not the system drive.
 inline void useDataTemp() {
