@@ -34,6 +34,6 @@ void PreviewRenderer::run() {
         QElapsedTimer clock; clock.start();
         pool.setFast(fast);
         QImage img = renderFrame(*snap, at, sz, pool, ex);
-        emit frameReady(img, clock.elapsed());
+        emit frameReady(img, clock.elapsed(), at);
     }
 }

@@ -18,6 +18,26 @@
 #define NOMINMAX
 #include <windows.h>
 
+BackgroundScope::BackgroundScope() { on = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN); }
+BackgroundScope::~BackgroundScope() { if (on) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END); }
+
+bool startBackgroundProcess(QProcess& p, const QString& program, const QStringList& args) {
+    p.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments* a) { a->flags |= BELOW_NORMAL_PRIORITY_CLASS; });
+    p.start(program, args);
+    if (!p.waitForStarted()) return false;
+    // SetProcessInformation does not exist before Windows 10 1709, so it is looked up at run time.
+    using SetInfo = BOOL(WINAPI*)(HANDLE, int, LPVOID, DWORD);
+    static const SetInfo setInfo = reinterpret_cast<SetInfo>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetProcessInformation")));
+    if (setInfo)
+        if (HANDLE h = OpenProcess(PROCESS_SET_INFORMATION, FALSE, DWORD(p.processId()))) {
+            struct { ULONG version, controlMask, stateMask; } throttle{1, 1, 1};   // version 1, EXECUTION_SPEED on
+            setInfo(h, 4 /* ProcessPowerThrottling */, &throttle, sizeof throttle);
+            CloseHandle(h);
+        }
+    return true;
+}
+
 static QString cacheKey(const QString& path) {
     QFileInfo fi(path);
     QByteArray id = (fi.absoluteFilePath() + '|' + QString::number(fi.size()) + '|' +
@@ -90,6 +110,7 @@ int MediaLibrary::add(const QString& path) {
 
     const QString thumbFile = cacheDir + "/thumbs/" + cacheKey(path) + ".png";
     thumbPool.start([=] {
+        BackgroundScope background;
         if (cancel) return;
         QImage img;
         double dur = 0;
@@ -143,6 +164,7 @@ void MediaLibrary::startWave(int idx) {
     const double dur = items[idx].dur;
     const QString file = cacheDir + "/waves/" + cacheKey(path) + ".bin";
     wavePool.start([=] {
+        BackgroundScope background;
         const int n = int(std::ceil(dur * 100));
         std::vector<float> peaks(n);
         QFile f(file);
@@ -225,6 +247,7 @@ void MediaLibrary::update(int idx, ProxyState s, double p, const QString& file) 
 }
 
 void MediaLibrary::worker(bool gpu) {
+    BackgroundScope background;
     for (;;) {
         Job j;
         {
@@ -248,14 +271,12 @@ void MediaLibrary::worker(bool gpu) {
     }
 }
 
-// Runs ffmpeg.exe (args include "-progress pipe:1") and calls onTime(seconds of output so far) about 4 times a second.
+// Runs ffmpeg.exe in the background (below normal priority, EcoQoS; args include "-progress pipe:1") and calls onTime(seconds of output so far) about 4 times a second.
 // False when it fails or `cancel` is set; then *error gets the tail of its messages.
 static bool runFfmpeg(const QStringList& args, const std::atomic<bool>& cancel, const std::function<void(double)>& onTime,
-                      bool lowPriority, QString* error) {
+                      QString* error) {
     QProcess p;
-    if (lowPriority) p.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments* a) { a->flags |= BELOW_NORMAL_PRIORITY_CLASS; });
-    p.start(ffmpegPath(), args);
-    bool ok = p.waitForStarted();
+    bool ok = startBackgroundProcess(p, ffmpegPath(), args);
     QElapsedTimer sent;
     sent.start();
     while (ok && p.state() != QProcess::NotRunning) {
@@ -288,7 +309,7 @@ void MediaLibrary::runJob(const Job& j) {
     args << "-i" << j.path << "-map" << "0:v:0"
          << "-vf" << "scale=-2:360:flags=fast_bilinear" << "-c:v" << "mjpeg" << "-q:v" << "5"
          << "-an" << part;
-    bool ok = runFfmpeg(args, cancel, [&](double s) { post(ProxyState::Running, std::clamp(s / j.dur, 0.0, 1.0)); }, false, nullptr);
+    bool ok = runFfmpeg(args, cancel, [&](double s) { post(ProxyState::Running, std::clamp(s / j.dur, 0.0, 1.0)); }, nullptr);
     if (cancel) { QFile::remove(part); return; }
     ok = ok && QFile::rename(part, j.proxyFile);
     if (!ok) QFile::remove(part);
@@ -345,7 +366,7 @@ bool makeReversed(const Clip& c, const QString& cacheDir, const std::atomic<bool
         list += "file '" + QDir::fromNativeSeparators(part).replace('\'', "'\\''") + "'\n";
         const int done = n - 1 - k;
         QString err;
-        if (!runFfmpeg(args, cancel, [&](double s) { if (progress) progress((done + std::clamp(s / l, 0.0, 1.0)) / n); }, true, &err)) {
+        if (!runFfmpeg(args, cancel, [&](double s) { if (progress) progress((done + std::clamp(s / l, 0.0, 1.0)) / n); }, &err)) {
             cleanup();
             return fail(cancel ? "cancelled" : "ffmpeg failed: " + err);
         }
@@ -358,7 +379,7 @@ bool makeReversed(const Clip& c, const QString& cacheDir, const std::atomic<bool
         ok = lf.open(QIODevice::WriteOnly) && lf.write(list.toUtf8()) > 0;
         lf.close();
         ok = ok && runFfmpeg({"-y", "-v", "error", "-progress", "pipe:1", "-nostats", "-f", "concat", "-safe", "0", "-i", lf.fileName(),
-                             "-c", "copy", out + ".part.mkv"}, cancel, [](double) {}, true, &err)
+                             "-c", "copy", out + ".part.mkv"}, cancel, [](double) {}, &err)
                 && QFile::rename(out + ".part.mkv", out);
     }
     cleanup();
@@ -382,6 +403,7 @@ void MediaLibrary::reverse(const Clip& c) {
     revProg.insert(key, 0);
     emit reverseProgress();
     revPool.start([this, c, key] {
+        BackgroundScope background;
         if (cancel) return;
         QString err;
         const bool ok = makeReversed(c, cacheDir, cancel, [this, key](double p) {

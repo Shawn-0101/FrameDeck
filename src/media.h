@@ -18,6 +18,23 @@ inline void useDataTemp() {
     qputenv("TEMP", t);
 }
 
+class QProcess;
+
+// Puts the calling thread in Windows background mode (lower CPU, disk and memory priority) until it goes out of scope.
+// For the library's worker threads: proxies, thumbnails, waveforms, reversed copies.
+struct BackgroundScope {
+    BackgroundScope();
+    ~BackgroundScope();
+    BackgroundScope(const BackgroundScope&) = delete;
+    BackgroundScope& operator=(const BackgroundScope&) = delete;
+private:
+    bool on = false;
+};
+
+// Starts `program` below normal priority and, where Windows has it (10 1709 and later), as EcoQoS (power throttled,
+// efficient cores on Windows 11). Same as p.start(), then waits for the start: false when the process did not start.
+bool startBackgroundProcess(QProcess& p, const QString& program, const QStringList& args);
+
 // Decodes video frames from one file with FFmpeg. Use from one thread only.
 class VideoReader {
 public:

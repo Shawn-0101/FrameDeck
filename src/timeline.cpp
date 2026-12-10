@@ -88,12 +88,17 @@ void TimelineView::setMagnet(bool on) {
 
 void TimelineView::setPlayhead(double t, bool follow) {
     const bool step = std::abs(t - ph) < 1;
+    const int oldX = int(tToX(ph));
+    const double oldScroll = scroll;
     ph = t;
     if (follow && (tToX(t) > width() - 40 || tToX(t) < HDR)) {
         const double target = std::max(0.0, t * pps - 40);
         if (step) scrollTo(target); else { scrollAnim.stop(); scroll = target; }
     }
-    update();
+    if (scroll != oldScroll || scrollAnim.state() == QAbstractAnimation::Running) { update(); return; }
+    // only the playhead moved: repaint its old and new place (pole 1 px, pin x-5..x+6)
+    update(oldX - 7, 0, 16, height());
+    update(int(tToX(t)) - 7, 0, 16, height());
 }
 
 void TimelineView::zoomToFit() {

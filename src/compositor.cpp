@@ -30,7 +30,6 @@ struct ReaderPool::Impl {
 
 ReaderPool::ReaderPool(int maxOpen, bool gpu, QHash<QString, QString> pathMap)
     : d(new Impl{maxOpen, gpu, std::move(pathMap), {}, {}, {}}) {}
-ReaderPool::~ReaderPool() = default;
 void ReaderPool::setPathMap(QHash<QString, QString> pathMap) { d->map = std::move(pathMap); }
 void ReaderPool::setFast(bool on) { d->fast = on; }
 
@@ -111,9 +110,12 @@ bool buildGraph(Graph& gr, const QString& desc, QSize size) {
     return ok;
 }
 
+// Per-thread cache of built filter graphs (most recent first).
+std::list<Graph>& graphCache() { thread_local std::list<Graph> c; return c; }
+
 // Runs a Format_ARGB32 image through the filter chain `desc`; a null image means the chain could not be built.
 QImage runGraph(const QImage& img, const QString& desc) {
-    thread_local std::list<Graph> cache;
+    std::list<Graph>& cache = graphCache();
     const QString key = desc + QString("@%1x%2").arg(img.width()).arg(img.height());
     auto it = std::find_if(cache.begin(), cache.end(), [&](const Graph& e) { return e.key == key; });
     if (it != cache.end()) cache.splice(cache.begin(), cache, it);
@@ -211,12 +213,14 @@ void boxBlur(QImage& im, int r, int passes = 2) {
     }
 }
 
+struct MaskEntry { QSize size; Mask m; QImage img; };
+std::list<MaskEntry>& maskCache() { thread_local std::list<MaskEntry> c; return c; }
+
 // Alpha mask for an image of `size`, white where the clip stays visible. Static masks are built once per
 // thread (preview and export render at the same time).
 QImage maskImage(QSize size, const Mask& m) {
-    struct Entry { QSize size; Mask m; QImage img; };
-    thread_local std::list<Entry> cache;
-    const auto same = [&](const Entry& e) {
+    std::list<MaskEntry>& cache = maskCache();
+    const auto same = [&](const MaskEntry& e) {
         return e.size == size && e.m.shape == m.shape && e.m.cx == m.cx && e.m.cy == m.cy && e.m.w == m.w && e.m.h == m.h
             && e.m.angle == m.angle && e.m.feather == m.feather && e.m.invert == m.invert;
     };
@@ -259,7 +263,7 @@ QImage maskImage(QSize size, const Mask& m) {
     if (m.feather > 0) boxBlur(img, std::max(1, int(m.feather * std::min(W, H) / 2 + 0.5)));
     if (m.invert) img.invertPixels(QImage::InvertRgba);   // premultiplied white: every channel equals alpha
     if (ds > 1) img = img.scaled(size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-    cache.emplace_front(Entry{size, m, img});
+    cache.emplace_front(MaskEntry{size, m, img});
     if (cache.size() > 4) cache.pop_back();
     return img;
 }
@@ -428,6 +432,13 @@ bool transitionPair(const Timeline& tl, int i, double t, int& a, int& b) {
 }
 
 }  // namespace
+
+// FFmpeg graphs must be freed here, on the rendering thread while it still runs: freeing them in the
+// thread-exit destructors joins their slice threads under the Windows loader lock and deadlocks.
+ReaderPool::~ReaderPool() {
+    graphCache().clear();
+    maskCache().clear();
+}
 
 QImage renderFrame(const Timeline& tl, double t, QSize size, FrameSource& src, bool exact) {
     QImage img(size, QImage::Format_RGB32);

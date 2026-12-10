@@ -4,13 +4,18 @@
 #include <cstdio>
 #include <functional>
 #include <memory>
+#include <set>
 #include <vector>
 #define private public           // the tests set a multi-clip selection directly
 #include "timeline.h"
+#include "playback.h"
 #undef private
 #define main fd_main
 #include "main.cpp"
 #undef main
+#include <windows.h>
+#include <tlhelp32.h>
+#include <thread>
 
 // QA edge cases for the keymap, the shortcut editor and the edit commands behind the keys.
 // Every CHECK states the correct behaviour; a failing line is a bug.
@@ -33,6 +38,17 @@ struct AppTestAccess {
     static QStackedWidget* stack(MainWindow& w) { return w.stack; }
     static QWidget* editor(MainWindow& w) { return w.editorPage; }
     static QAction* magnet(MainWindow& w) { return w.magnetAct; }
+    static PreviewRenderer& renderer(MainWindow& w) { return w.renderer; }
+    static PlaybackFeed& feed(MainWindow& w) { return w.feed; }
+    static Inspector* inspector(MainWindow& w) { return w.inspector; }
+    static MediaLibrary& lib(MainWindow& w) { return w.lib; }
+    static QHash<QString, QString>& pathMap(MainWindow& w) { return w.pathMap; }
+    static bool playing(MainWindow& w) { return w.playing; }
+    static bool timerOn(MainWindow& w) { return w.timer.isActive(); }
+    static QTimer& timer(MainWindow& w) { return w.timer; }
+    static bool stepOn(MainWindow& w) { return w.stepTimer.isActive(); }
+    static void shuttle(MainWindow& w, double r) { w.setShuttle(r); }
+    static void split(MainWindow& w) { w.splitAtPlayhead(); }
 };
 using A = AppTestAccess;
 
@@ -1114,12 +1130,760 @@ static void windowTests() {
     }
 }
 
+// ---------------------------------------------------------------- playback feed, background priority
+
+static bool waitUntil(const std::function<bool()>& f, int ms) {
+    QElapsedTimer t;
+    t.start();
+    while (!f()) {
+        if (t.elapsed() > ms) return false;
+        QTest::qWait(5);
+    }
+    return true;
+}
+
+static double lum(const QImage& im) {
+    if (im.isNull()) return -1;
+    double s = 0;
+    int n = 0;
+    for (int y = im.height() / 20; y < im.height(); y += im.height() / 10 + 1)
+        for (int x = im.width() / 20; x < im.width(); x += im.width() / 10 + 1) { s += qGray(im.pixel(x, y)); ++n; }
+    return s / n;
+}
+
+static QString mediaFile(int i) { return dataDir() + QString("/testmedia/clips/clip%1.mp4").arg(i, 2, 10, QChar('0')); }
+static Clip mclip(const QString& p, double start, int track = 0) {
+    Clip c = Clip::media(ClipKind::Video, p, VideoReader(p).duration(), start, track);
+    c.muted = true;
+    return c;
+}
+static QString longClip(int skip = 0) {
+    for (int i = 1; i <= 40; ++i)
+        if (VideoReader(mediaFile(i)).duration() >= 4.5 && skip-- == 0) return mediaFile(i);
+    return mediaFile(1);
+}
+// A (>= 4.5 s) at 0, a gap of 1 s, B, and a text clip over the first 3 s.
+static Timeline playFixture(double fps = 30) {
+    Timeline t;
+    t.fps = fps;
+    t.magnetMain = false;
+    t.clips.push_back(mclip(longClip(), 0));
+    t.clips.push_back(mclip(longClip(1), t.clips[0].end() + 1.0));
+    t.clips.push_back(textClip(0, 1, 3));
+    return t;
+}
+
+struct PlayRig {
+    MainWindow w;
+    std::vector<double> ts, lums, renderMs;
+    explicit PlayRig(const char* name) : w(dirFor(name)) {
+        w.resize(1400, 860);
+        w.show();
+        A::stack(w)->setCurrentWidget(A::editor(w));
+        w.activateWindow();
+        QTest::qWaitForWindowActive(&w);
+        QObject::connect(&A::renderer(w), &PreviewRenderer::frameReady, &w, [this](const QImage& im, qint64 ms, double t) {
+            ts.push_back(t);
+            renderMs.push_back(double(ms));
+            lums.push_back(lum(im));
+        });
+    }
+    Timeline& tl() { return A::tl(w); }
+    TimelineView* tv() { return A::timeline(w); }
+    size_t n() const { return ts.size(); }
+    void load(const Timeline& t, double ph = 0) {
+        A::shuttle(w, 0);
+        A::tl(w) = t;
+        A::undo(w).clear();
+        A::redo(w).clear();
+        tv()->setSel({});
+        A::seek(w, ph);
+    }
+    void key(Qt::Key k, Qt::KeyboardModifiers m = {}) { tv()->setFocus(); QTest::keyClick(tv(), k, m); }
+    double recent(size_t k) const {
+        double s = 0;
+        size_t c = 0;
+        for (size_t i = lums.size() > k ? lums.size() - k : 0; i < lums.size(); ++i, ++c) s += lums[i];
+        return c ? s / c : -1;
+    }
+    bool synced() {
+        const auto s = A::feed(w).snapshot();
+        return s && snapshot(*s) == snapshot(A::tl(w));
+    }
+    bool frameAfter(size_t n0, int ms = 1500) { return waitUntil([&] { return n() > n0; }, ms); }
+};
+
+static void playSetup(PlayRig& r, int sel) {
+    r.load(playFixture(), 0.2);
+    r.tv()->setSelected(sel);
+    r.w.startPlayback();
+    r.frameAfter(r.n(), 1000);
+    QTest::qWait(350);
+    CK(A::playing(r.w) && A::timerOn(r.w));
+    CK(r.recent(5) > 8);
+}
+
+// One edit while the preview thread renders: the snapshot must catch up and the next frames must show it.
+static void playStep(PlayRig& r, const char* name, const std::function<void()>& act, const std::function<bool(const Timeline&)>& applied,
+                     const std::function<bool(double now, double base)>& look = {}) {
+    ctx = QString("edit during playback: ") + name;
+    const double base = r.recent(5);
+    const size_t n0 = r.n();
+    QElapsedTimer t;
+    t.start();
+    act();
+    CK(applied(r.tl()));
+    CK(waitUntil([&] { return r.synced(); }, 300));
+    if (const auto s = A::feed(r.w).snapshot()) CK(applied(*s));
+    if (!look) return;
+    size_t first = 0;
+    const bool shown = waitUntil([&] {
+        for (size_t i = n0; i < r.n(); ++i) if (look(r.lums[i], base)) { first = i; return true; }
+        return false;
+    }, 800);
+    CK(shown);
+    if (shown) {
+        std::printf("INFO %s: shown after %lld ms (frame %zu of %zu since the edit)\n", name, t.elapsed(), first - n0 + 1, r.n() - n0);
+        CK(t.elapsed() < 400);
+        QTest::qWait(250);
+        for (size_t i = first; i < r.n(); ++i) CK(look(r.lums[i], base));
+    }
+    CK(A::playing(r.w));
+}
+
+static void playEditTests(PlayRig& r) {
+    const auto dark = [](double now, double) { return now >= 0 && now < 3; };
+    const auto lit = [](double now, double) { return now > 8; };
+    {
+        playSetup(r, 0);
+        playStep(r, "inspector opacity", [&] {
+            auto* s = A::inspector(r.w)->findChild<QSlider*>("opacitySlider");
+            CK(s);
+            if (!s) return;
+            emit s->sliderPressed();
+            s->setValue(s->maximum() / 5);
+            emit s->sliderReleased();
+        }, [](const Timeline& t) { return t.clips[0].tf.opacity < 0.5; }, [](double now, double base) { return now < 0.65 * base; });
+        playStep(r, "undo", [&] { r.key(Qt::Key_Z, Qt::ControlModifier); }, [](const Timeline& t) { return t.clips[0].tf.opacity == 1; },
+                 [](double now, double base) { return now > 1.5 * base; });
+        playStep(r, "redo", [&] { r.key(Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier); }, [](const Timeline& t) { return t.clips[0].tf.opacity < 0.5; },
+                 [](double now, double base) { return now < 0.65 * base; });
+        const size_t n = r.tl().clips.size();
+        playStep(r, "timeline split at playhead", [&] { CK(r.tv()->splitAllAtPlayhead()); }, [n](const Timeline& t) { return t.clips.size() > n; });
+        const size_t n2 = r.tl().clips.size();
+        QTest::qWait(300);
+        playStep(r, "main window split", [&] {
+            A::split(r.w);
+        }, [n2](const Timeline& t) { return t.clips.size() > n2; });
+        A::shuttle(r.w, 0);
+    }
+    {
+        playSetup(r, 0);
+        playStep(r, "delete clip", [&] { r.tv()->deleteSelected(); }, [](const Timeline& t) { return t.clips.size() == 2; }, dark);
+        playStep(r, "undo delete", [&] { r.key(Qt::Key_Z, Qt::ControlModifier); }, [](const Timeline& t) { return t.clips.size() == 3; }, lit);
+        playStep(r, "redo delete", [&] { r.key(Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier); }, [](const Timeline& t) { return t.clips.size() == 2; }, dark);
+        A::shuttle(r.w, 0);
+    }
+    {
+        playSetup(r, 0);
+        playStep(r, "hide track", [&] { r.tv()->toggleTrack(0, 1); }, [](const Timeline& t) { return t.tracks[0].hidden; }, dark);
+        playStep(r, "show track", [&] { r.tv()->toggleTrack(0, 1); }, [](const Timeline& t) { return !t.tracks[0].hidden; }, lit);
+        playStep(r, "mute track", [&] { r.tv()->toggleTrack(0, 0); }, [](const Timeline& t) { return t.tracks[0].muted; });
+        playStep(r, "lock track", [&] { r.tv()->toggleTrack(0, 2); }, [](const Timeline& t) { return t.tracks[0].locked; });
+        A::shuttle(r.w, 0);
+    }
+    {
+        playSetup(r, 0);
+        playStep(r, "keyframe add", [&] { CK(A::inspector(r.w)->toggleKeyframe()); }, [](const Timeline& t) { return t.clips[0].keys.size() == 1; });
+        const QByteArray before = snapshot(r.tl());
+        playStep(r, "effect drop", [&] { emit r.tv()->presetDropped("effect", 1, 0, A::head(r.w)); }, [before](const Timeline& t) { return snapshot(t) != before; });
+        A::shuttle(r.w, 0);
+    }
+    {
+        playSetup(r, 2);
+        playStep(r, "text edit", [&] {
+            auto* te = A::inspector(r.w)->findChild<QPlainTextEdit*>("text");
+            CK(te);
+            if (!te) return;
+            te->setPlainText("Changed text");
+            QFocusEvent out(QEvent::FocusOut);
+            QApplication::sendEvent(te, &out);
+        }, [](const Timeline& t) { return t.clips[2].text == "Changed text"; });
+        const size_t u = A::undo(r.w).size();
+        CK(u >= 1);
+        A::shuttle(r.w, 0);
+    }
+    {
+        ctx = "edit storm during playback";
+        playSetup(r, 0);
+        for (int i = 0; i < 120; ++i) {
+            r.tv()->toggleTrack(0, 1);
+            if (i % 3 == 0) r.key(Qt::Key_Z, Qt::ControlModifier);
+            if (i % 5 == 0) r.key(Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier);
+            QTest::qWait(2);
+        }
+        CK(waitUntil([&] { return r.synced(); }, 500));
+        CK(A::playing(r.w));
+        A::shuttle(r.w, 0);
+    }
+}
+
+static void playSeekTests(PlayRig& r) {
+    ctx = "seek while paused";
+    r.load(playFixture(), 0);
+    QTest::qWait(200);
+    const auto seekWait = [&](double t) {
+        const size_t n0 = r.n();
+        A::seek(r.w, t);
+        const bool ok = r.frameAfter(n0);
+        CK(ok);
+        if (ok) NR(r.ts.back(), t);
+        return ok;
+    };
+    seekWait(1.0);
+    CK(r.lums.back() > 8);
+    seekWait(1.0);                                         // the same time again renders again
+    {
+        const size_t n0 = r.n();
+        r.tv()->toggleTrack(0, 1);                         // an edit renders by itself, no seek
+        CK(r.frameAfter(n0) && r.lums.back() < 3);
+    }
+    seekWait(1.0);
+    CK(r.lums.back() < 3);
+    seekWait(1.01);                                        // same output frame (30 fps), after an edit
+    CK(r.lums.back() < 3);
+    {
+        const size_t n0 = r.n();
+        r.key(Qt::Key_Z, Qt::ControlModifier);             // undo
+        CK(r.frameAfter(n0) && r.lums.back() > 8);
+    }
+    seekWait(1.02);
+    CK(r.lums.back() > 8);
+    r.tv()->toggleTrack(0, 1);
+    seekWait(1.02);
+    CK(r.lums.back() < 3);
+    r.tv()->toggleTrack(0, 1);
+    seekWait(1.03);
+    CK(r.lums.back() > 8);
+    {
+        const size_t n0 = r.n();
+        A::seek(r.w, 2.0);
+        A::seek(r.w, 2.01);                                // two seeks at once: the newest one wins
+        CK(waitUntil([&] { return r.n() > n0 && std::abs(r.ts.back() - 2.01) < 1e-9; }, 1500));
+    }
+    ctx = "stop playback renders the stop frame";
+    r.w.startPlayback();
+    QTest::qWait(300);
+    const size_t n0 = r.n();
+    A::shuttle(r.w, 0);
+    CK(!A::playing(r.w) && !A::timerOn(r.w));
+    CK(waitUntil([&] { return r.n() > n0 && std::abs(r.ts.back() - A::head(r.w)) < 1e-9; }, 1500));
+}
+
+static void feedUnitTests() {
+    ctx = "PlaybackFeed";
+    for (double fps : {24.0, 25.0, 29.97, 30.0, 48.0, 50.0, 59.94, 60.0, 120.0}) {
+        ctx = QString("PlaybackFeed fps %1").arg(fps);
+        PlaybackFeed f;
+        f.restart();
+        bool allNew = true, repeat = true;
+        for (int k = 0; k < int(30 * fps); ++k) {
+            allNew &= f.newFrame(k / fps, fps);                       // exactly on a frame boundary
+            repeat &= !f.newFrame(k / fps + 0.25 / fps, fps) && !f.newFrame(k / fps + 0.9 / fps, fps);
+        }
+        CK(allNew);
+        CK(repeat);
+        for (double dt : {0.008, 0.016, 1.0 / 62.5, 0.0166}) {
+            if (dt * fps > 1) continue;
+            PlaybackFeed g;
+            g.restart();
+            long long last = -1, requests = 0;
+            for (int k = 0; k * dt < 20; ++k) {
+                const long long idx = static_cast<long long>(std::floor(k * dt * fps + 1e-6));
+                if (g.newFrame(k * dt, fps)) { CK(idx == last + 1); last = idx; ++requests; }
+            }
+            CK(requests == last + 1);                                  // no frame skipped, none twice
+        }
+    }
+    ctx = "PlaybackFeed negative and restart";
+    {
+        PlaybackFeed f;
+        f.restart();
+        CK(f.newFrame(0, 30));
+        CK(!f.newFrame(0.01, 30));
+        f.restart();
+        CK(f.newFrame(0.01, 30));                                      // the first call after a restart always counts
+        f.restart();
+        CK(f.newFrame(-0.5 / 30, 30));
+    }
+    ctx = "PlaybackFeed snapshot lifetime";
+    {
+        Timeline a = fixture();
+        PlaybackFeed f;
+        CK(f.refresh(a));
+        const auto s1 = f.snapshot();
+        a.clips.pop_back();
+        CK(!f.refresh(a));
+        CK(f.snapshot() == s1 && s1->clips.size() == 6);
+        f.invalidate();
+        CK(f.refresh(a));
+        const auto s2 = f.snapshot();
+        CK(s1 != s2 && s1->clips.size() == 6 && s2->clips.size() == 5);
+    }
+}
+
+static void playFpsTests(PlayRig& r) {
+    for (double fps : {24.0, 25.0, 29.97, 30.0, 60.0}) {
+        ctx = QString("playback at %1 fps").arg(fps);
+        Timeline t;
+        t.fps = fps;
+        t.magnetMain = false;
+        t.clips.push_back(mclip(longClip(), 0));
+        r.load(t, 0);
+        QTest::qWait(200);
+        const size_t n0 = r.n();
+        int ticks = 0;
+        const QMetaObject::Connection tc = QObject::connect(&A::timer(r.w), &QTimer::timeout, &r.w, [&] { ++ticks; });
+        r.w.startPlayback();
+        QTest::qWait(2500);
+        const size_t n1 = r.n();
+        QObject::disconnect(tc);
+        A::shuttle(r.w, 0);
+        long long dups = 0, skips = 0, back = 0;
+        for (size_t i = n0 + 1; i < n1; ++i) {
+            const long long a = static_cast<long long>(std::floor(r.ts[i - 1] * fps + 1e-6)), b = static_cast<long long>(std::floor(r.ts[i] * fps + 1e-6));
+            dups += b == a;
+            back += b < a;
+            skips += b > a + 1;
+        }
+        const double count = double(n1 - n0), expect = 2.5 * fps;
+        double ms = 0;
+        for (size_t i = n0; i < n1; ++i) ms += r.renderMs[i] / count;
+        std::printf("INFO %.2f fps: %.0f frames in 2.5 s (expected %.0f), duplicates %lld, skipped %lld, mean render %.1f ms, GUI ticks %d\n", fps, count, expect, dups, skips, ms, ticks);
+        CK(dups == 0);
+        CK(back == 0);
+        CK(count <= 1.05 * expect);
+        if (ms < 0.6 * 1000 / fps && ticks / 2.5 > 1.1 * fps) {   // render thread and GUI timer keep up: nothing may be dropped
+            CK(count >= 0.8 * expect);
+            CK(skips <= std::max(2.0, 0.05 * count));
+        }
+    }
+}
+
+static void playShuttleTests(PlayRig& r) {
+    ctx = "J reverse shuttle";
+    r.load(playFixture(), 3.0);
+    QTest::qWait(200);
+    size_t n0 = r.n();
+    A::shuttle(r.w, -2);
+    QTest::qWait(700);
+    CK(A::stepOn(r.w) && A::rate(r.w) == -2);
+    CK(A::head(r.w) < 2.5 && A::head(r.w) > 0.5);
+    CK(r.n() - n0 >= 8);
+    CK(r.lums.back() > 8);
+    int up = 0;
+    for (size_t i = n0 + 1; i < r.n(); ++i) up += r.ts[i] > r.ts[i - 1] + 1e-9;
+    CK(up == 0);
+    n0 = r.n();
+    A::shuttle(r.w, 0);                                    // K
+    CK(!A::stepOn(r.w) && A::rate(r.w) == 0);
+    CK(waitUntil([&] { return r.n() > n0 && std::abs(r.ts.back() - A::head(r.w)) < 1e-9; }, 1500));
+
+    ctx = "L fast shuttle";
+    r.load(playFixture(), 1.0);
+    QTest::qWait(200);
+    n0 = r.n();
+    A::shuttle(r.w, 4);
+    QTest::qWait(600);
+    CK(A::stepOn(r.w) && A::head(r.w) > 2.5);
+    CK(r.n() - n0 >= 8);
+    int down = 0;
+    for (size_t i = n0 + 1; i < r.n(); ++i) down += r.ts[i] < r.ts[i - 1] - 1e-9;
+    CK(down == 0);
+    A::shuttle(r.w, 0);
+
+    ctx = "L shuttle stops at the end";
+    r.load(playFixture(), 0);
+    const double dur = r.tl().duration();
+    A::seek(r.w, dur - 0.5);
+    A::shuttle(r.w, 8);
+    CK(waitUntil([&] { return !A::stepOn(r.w); }, 2000));
+    NR(A::head(r.w), dur);
+    CK(A::rate(r.w) == 0);
+
+    ctx = "J shuttle stops at the start";
+    A::seek(r.w, 0.3);
+    A::shuttle(r.w, -8);
+    CK(waitUntil([&] { return !A::stepOn(r.w); }, 2000));
+    NR(A::head(r.w), 0);
+    CK(A::rate(r.w) == 0);
+
+    ctx = "L at rate 1 plays";
+    A::seek(r.w, 0.5);
+    n0 = r.n();
+    A::shuttle(r.w, 1);
+    CK(A::playing(r.w));
+    QTest::qWait(500);
+    CK(r.n() - n0 >= 8);
+    A::shuttle(r.w, 0);
+    CK(!A::playing(r.w));
+}
+
+static void playEndTests(PlayRig& r) {
+    ctx = "playback reaches the end";
+    Timeline t;
+    t.magnetMain = false;
+    t.clips.push_back(mclip(longClip(), 0));
+    r.load(t, 0);
+    const double dur = r.tl().duration();
+    A::seek(r.w, dur - 0.4);
+    QTest::qWait(200);
+    r.w.startPlayback();
+    CK(waitUntil([&] { return !A::playing(r.w); }, 3000));
+    NR(A::head(r.w), dur);
+    CK(!A::timerOn(r.w));
+    QTest::qWait(400);
+    const size_t n = r.n();
+    QTest::qWait(300);
+    CK(r.n() == n);                                        // nothing renders any more
+    CK(std::abs(r.ts.back() - dur) < 1e-9);
+    r.w.startPlayback();                                   // play at the end: from the start
+    CK(A::head(r.w) < 0.05);
+    QTest::qWait(400);
+    CK(A::playing(r.w) && A::head(r.w) > 0.1);
+    A::shuttle(r.w, 0);
+}
+
+// ---- timeline playhead repaint: every pixel that differs between two full paints lies in what was repainted
+
+struct PaintSpy : QObject {
+    QRegion r;
+    bool on = false;
+    bool eventFilter(QObject*, QEvent* e) override {
+        if (on && e->type() == QEvent::Paint) r += static_cast<QPaintEvent*>(e)->region();
+        return false;
+    }
+};
+
+static void paintCheck(TimelineView* tv, PaintSpy& spy, const char* label, const std::function<void()>& act, int settleMs = 80) {
+    ctx = QString("playhead repaint: ") + label;
+    QTest::qWait(60);
+    const QImage a = tv->grab().toImage();
+    spy.r = QRegion();
+    spy.on = true;
+    act();
+    QTest::qWait(settleMs);
+    spy.on = false;
+    const QImage b = tv->grab().toImage();
+    int diff = 0, outside = 0;
+    for (int y = 0; y < a.height(); ++y)
+        for (int x = 0; x < a.width(); ++x)
+            if (a.pixel(x, y) != b.pixel(x, y)) { ++diff; outside += !spy.r.contains(QPoint(x, y)); }
+    const QRect bounds = spy.r.boundingRect();
+    std::printf("INFO repaint '%s': %d pixels changed, repainted %dx%d of %dx%d\n", label, diff, bounds.width(), bounds.height(), tv->width(), tv->height());
+    CK(diff > 0);
+    CK(outside == 0);
+    if (outside) std::printf("INFO %s: %d of %d changed pixels were not repainted\n", label, outside, diff);
+}
+
+static void playheadRepaintTests(PlayRig& r) {
+    r.load(playFixture(), 0);
+    TimelineView* tv = r.tv();
+    PaintSpy spy;
+    tv->installEventFilter(&spy);
+    tv->setZoom(100);
+    tv->setPlayhead(0.5, false);
+    paintCheck(tv, spy, "step inside the view", [&] { tv->setPlayhead(0.5 + 1 / 30.0, true); });
+    paintCheck(tv, spy, "sub-pixel step", [&] { tv->setPlayhead(0.5 + 1 / 30.0 + 0.003, true); });
+    paintCheck(tv, spy, "step back", [&] { tv->setPlayhead(0.4, true); });
+    paintCheck(tv, spy, "jump without follow", [&] { tv->setPlayhead(1.7, false); });
+    tv->setPlayhead(0, false);
+    tv->scroll = 0;
+    tv->update();
+    const double edge = (tv->width() - 40 - TimelineView::HDR) / tv->zoom();
+    tv->setPlayhead(edge - 0.1, false);
+    paintCheck(tv, spy, "auto-scroll glide", [&] { tv->setPlayhead(edge + 0.05, true); }, 500);
+    paintCheck(tv, spy, "next step after the glide", [&] { tv->setPlayhead(edge + 0.05 + 1 / 30.0, true); });
+    paintCheck(tv, spy, "auto-scroll jump", [&] { tv->setPlayhead(edge + 4, true); }, 500);
+    paintCheck(tv, spy, "back to the start", [&] { tv->setPlayhead(0, true); }, 500);
+    paintCheck(tv, spy, "zoom then step", [&] { tv->setZoom(40); tv->setPlayhead(2.0, true); });
+    paintCheck(tv, spy, "zoom in then step", [&] { tv->setZoom(250); tv->setPlayhead(2.0 + 1 / 30.0, true); }, 500);
+    tv->setZoom(100);
+    tv->setPlayhead(1.0, false);
+    ctx = "playhead repaint: 60 steps";
+    for (int i = 0; i < 60; ++i)
+        paintCheck(tv, spy, "playback step", [&] { tv->setPlayhead(1.0 + (i + 1) / 30.0, true); }, 40);
+    tv->removeEventFilter(&spy);
+}
+
+// ---- background priority
+
+static int lowThreads() {
+    int n = 0;
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    THREADENTRY32 e{};
+    e.dwSize = sizeof e;
+    for (BOOL ok = Thread32First(s, &e); ok; ok = Thread32Next(s, &e))
+        if (e.th32OwnerProcessID == GetCurrentProcessId())
+            if (HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, e.th32ThreadID)) {
+                const int p = GetThreadPriority(h);
+                n += p != THREAD_PRIORITY_ERROR_RETURN && p < 0;
+                CloseHandle(h);
+            }
+    CloseHandle(s);
+    return n;
+}
+
+static int ffmpegChildren() {
+    int n = 0;
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    PROCESSENTRY32W e{};
+    e.dwSize = sizeof e;
+    for (BOOL ok = Process32FirstW(s, &e); ok; ok = Process32NextW(s, &e))
+        n += _wcsicmp(e.szExeFile, L"ffmpeg.exe") == 0 && e.th32ParentProcessID == GetCurrentProcessId();
+    CloseHandle(s);
+    return n;
+}
+
+static QString freshClip(const char* tag, const char* size, int secs) {
+    const QString p = dataDir() + QString("/tmp/qa_%1_%2.mp4").arg(tag).arg(QDateTime::currentMSecsSinceEpoch());
+    QProcess ff;
+    ff.start(ffmpegPath(), {"-y", "-v", "error", "-f", "lavfi", "-i", QString("testsrc2=size=%1:rate=30").arg(size), "-t", QString::number(secs),
+                            "-c:v", "mpeg4", "-q:v", "4", "-pix_fmt", "yuv420p", p});
+    ff.waitForFinished(120000);
+    return ff.exitCode() == 0 && QFileInfo::exists(p) ? p : QString();
+}
+
+static std::set<QString> cacheFiles() {
+    std::set<QString> s;
+    QDirIterator it(dataDir() + "/cache", QDir::Files, QDirIterator::Subdirectories);
+    while (it.hasNext()) s.insert(it.next());
+    return s;
+}
+
+static void priorityTests() {
+    ctx = "BackgroundScope";
+    int before = -99, inside = -99, nested = -99, afterNested = -99, after = -99;
+    std::thread([&] {
+        before = GetThreadPriority(GetCurrentThread());
+        {
+            BackgroundScope a;
+            inside = GetThreadPriority(GetCurrentThread());
+            { BackgroundScope b; nested = GetThreadPriority(GetCurrentThread()); }
+            afterNested = GetThreadPriority(GetCurrentThread());
+        }
+        after = GetThreadPriority(GetCurrentThread());
+    }).join();
+    std::printf("INFO thread priority: normal %d, background %d\n", before, inside);
+    CK(inside < before);
+    CK(nested < before);
+    CK(afterNested < before);                                // a nested scope must not end the outer one
+    CK(after == before);
+    {
+        QThreadPool pool;
+        pool.setMaxThreadCount(1);
+        int in = -99, out = -99, pre = -99;
+        pool.start([&] { pre = GetThreadPriority(GetCurrentThread()); { BackgroundScope b; in = GetThreadPriority(GetCurrentThread()); } out = GetThreadPriority(GetCurrentThread()); });
+        pool.waitForDone();
+        CK(in < pre && out == pre);
+    }
+    ctx = "GUI thread priority";
+    const int gui = GetThreadPriority(GetCurrentThread());
+    const DWORD cls = GetPriorityClass(GetCurrentProcess());
+    const int lowBefore = lowThreads();
+    {
+        const QString cache = dataDir() + "/tmp/qa_prio_cache";
+        QDir(cache).removeRecursively();
+        MediaLibrary lib(cache);
+        CK(waitUntil([&] { return lowThreads() >= lowBefore + 2; }, 3000));      // GPU and CPU proxy workers
+        lib.add(mediaFile(1));
+        lib.add(mediaFile(2));
+        CK(waitUntil([&] { return lib.at(0).probed && lib.at(1).probed; }, 15000));
+        CK(GetThreadPriority(GetCurrentThread()) == gui);
+        CK(GetPriorityClass(GetCurrentProcess()) == cls);
+    }
+    QDir(dataDir() + "/tmp/qa_prio_cache").removeRecursively();
+    CK(GetThreadPriority(GetCurrentThread()) == gui);
+
+    ctx = "child process priority";
+    for (int fromBackground = 0; fromBackground < 2; ++fromBackground) {
+        DWORD got = 0;
+        bool started = false;
+        ULONG ecoMask = 0;
+        bool ecoKnown = false;
+        const auto run = [&] {
+            QProcess p;
+            started = startBackgroundProcess(p, ffmpegPath(), {"-v", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30", "-t", "30", "-f", "null", "-"});
+            if (started)
+                if (HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, DWORD(p.processId()))) {
+                    got = GetPriorityClass(h);
+                    using GetInfo = BOOL(WINAPI*)(HANDLE, int, LPVOID, DWORD);
+                    static const GetInfo getInfo = reinterpret_cast<GetInfo>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetProcessInformation")));
+                    struct { ULONG version, controlMask, stateMask; } st{1, 0, 0};
+                    ecoKnown = getInfo && getInfo(h, 4, &st, sizeof st);
+                    ecoMask = st.stateMask;
+                    CloseHandle(h);
+                }
+            p.kill();
+            p.waitForFinished(5000);
+        };
+        if (fromBackground) std::thread([&] { BackgroundScope b; run(); }).join();
+        else run();
+        CK(started);
+        CK(got == BELOW_NORMAL_PRIORITY_CLASS);
+        if (ecoKnown) CK(ecoMask & 1);
+        else std::printf("INFO EcoQoS state cannot be read on this Windows\n");
+    }
+    ctx = "child process that cannot start";
+    {
+        QProcess p;
+        QElapsedTimer t;
+        t.start();
+        CK(!startBackgroundProcess(p, dataDir() + "/tmp/no_such_program.exe", {}));
+        CK(t.elapsed() < 3000);
+    }
+}
+
+static void orphanTests() {
+    ctx = "no ffmpeg left after shutdown";
+    const QString src = freshClip("orphan", "1920x1080", 40);
+    CK(!src.isEmpty());
+    if (src.isEmpty()) return;
+    const QString cache = dataDir() + "/tmp/qa_orphan_cache";
+    QDir(cache).removeRecursively();
+    CK(ffmpegChildren() == 0);
+    {
+        auto lib = std::make_unique<MediaLibrary>(cache);
+        lib->add(src);
+        CK(waitUntil([&] { return ffmpegChildren() > 0; }, 30000));
+        QElapsedTimer t;
+        t.start();
+        lib.reset();
+        std::printf("INFO library shutdown with a running proxy job: %lld ms\n", t.elapsed());
+        CK(t.elapsed() < 5000);
+    }
+    CK(waitUntil([&] { return ffmpegChildren() == 0; }, 3000));
+    for (const QFileInfo& f : QDir(cache + "/proxies").entryInfoList(QDir::Files)) CK(!f.fileName().contains(".part."));
+    QDir(cache).removeRecursively();
+    QFile::remove(src);
+}
+
+static void proxySwitchTests(PlayRig& r) {
+    ctx = "proxy and reversed copy become ready during playback";
+    const std::set<QString> cacheBefore = cacheFiles();
+    const QDateTime started = QDateTime::currentDateTime().addSecs(-2);
+    const QString big = freshClip("proxy", "1920x1080", 30);
+    const QString small = freshClip("rev", "640x360", 12);
+    CK(!big.isEmpty() && !small.isEmpty());
+    if (big.isEmpty() || small.isEmpty()) return;
+    const std::vector<int> ids = r.w.importFiles({big, small});
+    MediaLibrary& lib = A::lib(r.w);
+    CK(waitUntil([&] { return lib.at(ids[0]).probed && lib.at(ids[1]).probed; }, 20000));
+
+    Timeline t;
+    t.magnetMain = false;
+    t.clips.push_back(mclip(big, 0));
+    r.load(t, 0);
+    CK(lib.at(ids[0]).proxy.isEmpty());                      // the fresh file has no proxy yet: the test is meaningful
+    r.w.startPlayback();
+    const size_t n0 = r.n();
+    CK(waitUntil([&] { return !lib.at(ids[0]).proxy.isEmpty(); }, 60000));
+    CK(A::playing(r.w));
+    const QString proxy = lib.at(ids[0]).proxy;
+    CK(waitUntil([&] { return A::pathMap(r.w).value(big) == proxy; }, 500));
+    CK(waitUntil([&] {
+        QMutexLocker l(&A::renderer(r.w).m);
+        return A::renderer(r.w).map.value(big) == proxy && !A::renderer(r.w).mapChanged;     // the render thread took it
+    }, 1000));
+    const size_t n1 = r.n();
+    QTest::qWait(300);
+    CK(r.n() > n1 + 3 && r.lums.back() > 8 && A::playing(r.w));
+    CK(n1 > n0);
+    A::shuttle(r.w, 0);
+
+    Clip c = mclip(small, 0);
+    c.reversed = true;
+    c.in = 0;
+    c.out = 12;
+    t.clips = {c};
+    r.load(t, 0);
+    r.w.startPlayback();
+    CK(lib.reverseState(c) != ReverseState::Ready);
+    CK(waitUntil([&] { return lib.reverseState(c) == ReverseState::Ready; }, 60000));
+    CK(A::playing(r.w));
+    CK(waitUntil([&] { return A::pathMap(r.w).value(c.reverseKey()) == lib.reversedFile(c); }, 500));
+    CK(waitUntil([&] {
+        QMutexLocker l(&A::renderer(r.w).m);
+        return A::renderer(r.w).map.value(c.reverseKey()) == lib.reversedFile(c) && !A::renderer(r.w).mapChanged;
+    }, 1000));
+    const size_t n2 = r.n();
+    QTest::qWait(300);
+    CK(r.n() > n2 + 3 && A::playing(r.w));
+    A::shuttle(r.w, 0);
+    r.load(Timeline(), 0);
+    QTest::qWait(300);
+
+    for (const QString& f : cacheFiles())
+        if (!cacheBefore.count(f) && QFileInfo(f).lastModified() >= started) QFile::remove(f);
+    QFile::remove(big);
+    QFile::remove(small);
+}
+
+// The preview thread must be able to end after it rendered through an FFmpeg filter graph (blur, sharpen, vignette, LUT, key).
+// A hang here keeps the loader lock and blocks every later thread exit, so it runs in a child process: qa_test --renderer-exit.
+static int rendererExitChild() {
+    PreviewRenderer pr;
+    std::atomic<bool> got{false};
+    QObject::connect(&pr, &PreviewRenderer::frameReady, &pr, [&](const QImage&, qint64, double) { got = true; }, Qt::DirectConnection);
+    pr.start();
+    Timeline t;
+    Clip c = mclip(longClip(), 0);
+    if (QCoreApplication::arguments().size() < 3) { c.fx.blur = 0.5; c.fx.vignette = 0.5; }
+    t.clips.push_back(c);
+    pr.request(std::make_shared<const Timeline>(t), 0.5, {640, 360}, true, false);
+    if (!waitUntil([&] { return got.load(); }, 10000)) return 2;
+    pr.stop();
+    return 0;
+}
+
+static void rendererExitTest() {
+    ctx = "preview thread exit after a filter graph";
+    QProcess p;
+    p.start(QCoreApplication::applicationFilePath(), {"--renderer-exit"});
+    const bool finished = p.waitForFinished(30000);
+    if (!finished) p.kill();
+    CK(finished && p.exitCode() == 0);
+}
+
+static PlayRig* rig;
+
+static void playbackTests() {
+    feedUnitTests();
+    priorityTests();
+    orphanTests();
+    rendererExitTest();
+    const int gui = GetThreadPriority(GetCurrentThread());
+    rig = new PlayRig("play");
+    PlayRig& r = *rig;
+    playEditTests(r);
+    playSeekTests(r);
+    playFpsTests(r);
+    playShuttleTests(r);
+    playEndTests(r);
+    playheadRepaintTests(r);
+    proxySwitchTests(r);
+    ctx = "GUI thread priority after playback";
+    CK(GetThreadPriority(GetCurrentThread()) == gui);
+}
+
 int main(int argc, char** argv) {
     qputenv("QT_QPA_PLATFORM", "offscreen");
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     QApplication app(argc, argv);
     useDataTemp();
     theme::apply();
     installEditKeysGuard(qApp);
+    if (argc > 1 && QString(argv[1]) == "--renderer-exit") std::_Exit(rendererExitChild());
     modelTests();
     cropTests();
     keymapTests();
@@ -1129,7 +1893,8 @@ int main(int argc, char** argv) {
         commandTests(r);
     }
     windowTests();
-    if (fails) { std::printf("qa_test: %d checks FAILED\n", fails); return 1; }
-    std::printf("qa_test OK\n");
-    return 0;
+    playbackTests();
+    if (fails) std::printf("qa_test: %d checks FAILED\n", fails);
+    else std::printf("qa_test OK\n");
+    std::_Exit(fails ? 1 : 0);                             // the playback window stays open: closing it can hang (see rendererExitTest)
 }

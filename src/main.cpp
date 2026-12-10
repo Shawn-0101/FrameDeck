@@ -18,6 +18,18 @@
 #include <deque>
 #define NOMINMAX
 #include <windows.h>
+#include <timeapi.h>
+
+// 1 ms Windows timer resolution while playback runs; the default 15.6 ms cannot tick twice per 60 fps frame.
+struct FineTimer {
+    bool on = false;
+    void set(bool v) {
+        if (v == on) return;
+        on = v;
+        if (v) timeBeginPeriod(1); else timeEndPeriod(1);
+    }
+    ~FineTimer() { set(false); }
+};
 
 // Frames are decoded at this widget's pixel size (pixelBox), so paintEvent draws them 1:1.
 // Letting Qt shrink a bigger frame instead aliases thin highlights into white specks.
@@ -608,6 +620,7 @@ private:
     }
 
     void commit(Timeline before) {
+        feed.invalidate();
         undo.push_back(std::move(before));
         redo.clear();
         modified = true;
@@ -849,11 +862,15 @@ private:
         playAct->setIcon(theme::icon(playing ? "pause" : "play"));
         if (playing) {
             if (playhead >= tl.duration()) playhead = 0;
-            audio.setTimeline(std::make_shared<Timeline>(tl));
+            feed.invalidate();
+            syncSnapshot();                            // the audio thread gets the document
+            feed.restart();
             audio.play(playhead);
-            timer.start();
+            fineTimer.set(true);
+            timer.start(std::clamp(int(500 / tl.fps), 4, 16));   // at least two ticks per output frame
         } else {
             timer.stop();
+            fineTimer.set(false);
             audio.stop();
             requestFrame(true);                        // exact frame where playback stopped
         }
@@ -864,7 +881,9 @@ private:
         if (playhead >= tl.duration()) { playhead = tl.duration(); togglePlay(); }
         inspector->setPlayhead(playhead);
         timeline->setPlayhead(playhead, true);
-        requestFrame(true);
+        if (timeline->editing()) feed.invalidate();   // a drag changes the document live, before its commit
+        syncSnapshot();
+        if (feed.newFrame(playhead, tl.fps)) sendFrame(true);   // 60 ticks a second, one render per output frame
     }
 
     // Starts the reversed copies the timeline needs and tells the preview thread which proxies and copies exist.
@@ -879,13 +898,23 @@ private:
         if (map != pathMap) renderer.setPathMap(pathMap = map);
     }
 
-    void requestFrame(bool exact) {
+    // Replaces the snapshot the preview and audio threads read, when the document may have changed.
+    void syncSnapshot() {
+        if (!feed.refresh(tl)) return;
         syncPathMap();
-        auto snap = std::make_shared<Timeline>(tl);   // cheap: clip strings are shared, not copied
-        if (playing) audio.setTimeline(snap);
+        if (playing) audio.setTimeline(feed.snapshot());
+    }
+
+    void requestFrame(bool exact) {
+        feed.invalidate();
+        syncSnapshot();
+        sendFrame(exact);
+    }
+
+    void sendFrame(bool exact) {
         // canvas aspect, fitted into the preview's pixel size, then scaled by the quality setting
         QSize size = QSize(tl.width, tl.height).scaled(view()->pixelBox(), Qt::KeepAspectRatio) * quality;
-        renderer.request(snap, playhead, size.expandedTo({2, 2}), exact, playing);
+        renderer.request(feed.snapshot(), playhead, size.expandedTo({2, 2}), exact, playing);
         auto fmt = [](double t) { return QString("%1:%2").arg(int(t) / 60, 2, 10, QChar('0')).arg(t - int(t) / 60 * 60, 5, 'f', 2, QChar('0')); };
         timeLabel->setText(fmt(playhead) + " / " + fmt(tl.duration()));
     }
@@ -915,6 +944,7 @@ private:
     Timeline tl;
     MediaLibrary lib;
     PreviewRenderer renderer;
+    PlaybackFeed feed;
     AudioPlayer audio;
     PreviewWidget* preview;
     MediaPanel* panel;
@@ -942,6 +972,7 @@ private:
     std::vector<Timeline> undo, redo;
     QHash<QString, QString> pathMap;                 // what the preview thread was last told
     QTimer timer, stepTimer;
+    FineTimer fineTimer;
     QElapsedTimer stepClock;
     Keymap keys;
     QHash<QString, QString> tipBase;                 // tool tip text without the key

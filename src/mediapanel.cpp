@@ -134,6 +134,7 @@ public:
         const QString file = dir + "/" + QCryptographicHash::hash((fi.absoluteFilePath() + '|' + QString::number(fi.size()) + '|' +
             QString::number(fi.lastModified().toMSecsSinceEpoch())).toUtf8(), QCryptographicHash::Sha1).toHex().left(24) + ".png";
         pool.start([=] {
+            BackgroundScope background;
             QImage strip;
             if (!strip.load(file) || strip.size() != QSize(kScrubW * kScrubFrames, kScrubH)) strip = build(source, dur, file);
             QMetaObject::invokeMethod(ctx, [=] {

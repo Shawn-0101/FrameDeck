@@ -73,6 +73,7 @@ public:
     bool setRangeIn(double t);                    // false: not inside the timeline, or not before the out point; the same value again is a no-op (true)
     bool setRangeOut(double t);                   // false: not after the in point; the same value again is a no-op (true)
     void clearRange();
+    bool editing() const { return drag == Move || drag == TrimL || drag == TrimR; }   // a clip drag or trim is in progress
     bool hasRange() const { return tl->rangeIn >= 0 || tl->rangeOut >= 0; }
     std::pair<double, double> range() const;      // lo <= hi, inside 0..duration
     // Adds a clip at c.start on c.track when the kind fits and the track is unlocked; a taken slot
