@@ -44,7 +44,7 @@ TimelineView::TimelineView(Timeline* tl, MediaLibrary* lib, QWidget* parent)
     scrollAnim.setDuration(200);
     scrollAnim.setEasingCurve(theme::easeOut());
     connect(&scrollAnim, &QVariantAnimation::valueChanged, this, [this](const QVariant& v) { scroll = v.toDouble(); update(); });
-    connect(lib, &MediaLibrary::scrubReady, this, [this] { update(); });
+    connect(lib, &MediaLibrary::scrubReady, this, [this](const QString& path) { filmstrips.remove(path); update(); });
 }
 
 int filmstripFrame(const Clip& c, double u, double dur) {

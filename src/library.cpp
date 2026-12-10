@@ -193,7 +193,7 @@ void MediaLibrary::requestScrub(const QString& path) {
     scrubBusy.insert(path);
     const QString source = playPath(path);
     const double dur = items[idx].dur;
-    const QString file = cacheDir + "/scrub/" + cacheKey(path) + ".png";
+    const QString file = cacheDir + "/scrub/" + cacheKey(path) + (source != path ? ".proxy" : "") + ".png";   // a proxy strip has exact frames
     scrubPool.start([=] {
         BackgroundScope background;
         QImage strip;
@@ -201,6 +201,7 @@ void MediaLibrary::requestScrub(const QString& path) {
         QMetaObject::invokeMethod(this, [=] {
             scrubBusy.remove(path);
             if (cancel) return;
+            if (playPath(path) != source) { requestScrub(path); return; }   // its proxy arrived meanwhile
             if (strip.isNull()) scrubFailed.insert(path);   // not asked again until the file's proxy changes
             else strips.insert(path, new QImage(strip), int(strip.sizeInBytes() / 1024));
             emit scrubReady(path);
@@ -292,7 +293,12 @@ void MediaLibrary::update(int idx, ProxyState s, double p, const QString& file) 
         if (wasActive) batchDoneSec += m.dur;
     }
     emit proxyProgress(idx);
-    if (s == ProxyState::Ready) { scrubFailed.remove(items[idx].path); emit proxyReady(idx); }
+    if (s == ProxyState::Ready) {
+        const QString path = items[idx].path;
+        scrubFailed.remove(path);
+        if (strips.remove(path)) requestScrub(path);   // rebuild from the proxy: exact frames instead of keyframes
+        emit proxyReady(idx);
+    }
 }
 
 void MediaLibrary::worker(bool gpu) {
