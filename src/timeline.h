@@ -70,7 +70,9 @@ public:
     bool trimToPlayhead(bool left);               // selected clips (else the Main clip under the playhead): drop the part left / right of it; Main closes the gap when the magnet is on
     bool tooClose() const { return refusedClose; }   // after a false from the two above: the playhead was on a clip, less than a frame from its edge
     bool toggleSelected();                        // selected clips off, or all on when none of them is on
-    bool groupSelected();                         // two or more clips into one group
+    bool canGroup() const;                        // two or more clips that are not one group yet
+    bool canUngroup() const;
+    bool groupSelected();                         // into one group
     bool ungroupSelected();
     bool nudgeSelected(int frames);
     bool moveSelectedTracks(int up);              // +1 = one row up, -1 = one row down; kinds, locks and overlaps respected
@@ -145,7 +147,7 @@ private:
     QPixmap stripFor(const QString& path, int tileW, int h);   // the scrub frames side by side, null until made
     void paintStatic(QPainter& p);
     void updatePlayhead(int oldX);
-    void packAndGlide(const std::vector<double>& from);   // pack Main, then glide clips from these starts
+    void packAndGlide(const std::vector<double>& from, bool keepOrder = false);   // pack Main, then glide clips from these starts
     void scrollTo(double target);                 // smooth, for playback follow
     void setHover(int clip, int trackBtn, int btn);
 

@@ -207,6 +207,11 @@ public:
             auto* m = new QMenu(this);
             m->setAttribute(Qt::WA_DeleteOnClose);
             m->addActions({aToggle, aGroup, aUngroup, aDetach});
+            const Clip& c = tl.clips[timeline->selected()];
+            aGroup->setEnabled(timeline->canGroup());
+            aUngroup->setEnabled(timeline->canUngroup());
+            aDetach->setEnabled(c.kind == ClipKind::Video && !c.still);
+            connect(m, &QMenu::aboutToHide, this, [=] { for (QAction* a : {aGroup, aUngroup, aDetach}) a->setEnabled(true); });   // the shortcuts explain what is missing
             m->popup(pos);
         });
         act("nudgeBack", "Nudge back", nullptr, [this] { need(timeline->nudgeSelected(-1), "Cannot nudge: select a clip with room (Main clips stay packed while the magnet is on)"); });

@@ -510,6 +510,41 @@ int main(int argc, char** argv) {
         f.drag(f.at(8, 1) - QPoint(3, 0), f.at(6.5, 1)); // a clip without a file is still trimmed itself
         CHECK(f.n == 3 && f.tl.clips[t].length() < 2.7);
     }
+    {   // magnet: a clip that is made longer keeps its place in the row, at both edges; a drag of nothing is no undo step
+        F f;
+        f.tl.magnetMain = true;
+        f.add(ClipKind::Image, 0, 0, 0);
+        const int b = f.add(ClipKind::Video, 5, 1, 0), c = f.add(ClipKind::Image, 6, 0, 0);
+        f.drag(f.at(5, 0) - QPoint(3, 0), f.at(12, 0));
+        CHECK(f.n == 1 && f.tl.clips[0].start == 0 && std::abs(f.tl.clips[0].end() - 12) < 0.05 && f.tl.clips[b].start == f.tl.clips[0].end());
+        const double at = f.tl.clips[c].start, len = f.tl.clips[c].length();
+        f.drag(f.at(at, 0) + QPoint(3, 0), f.at(at - 9, 0));
+        CHECK(f.n == 2 && std::abs(f.tl.clips[c].start - at) < 1e-6 && std::abs(f.tl.clips[c].length() - len - 9) < 0.1);
+        CHECK(f.tl.clips[b].start < f.tl.clips[c].start);
+        const QPoint p = f.at(1, 0);
+        f.drag(p, p + QPoint(0, 1));
+        CHECK(f.n == 2);
+    }
+    {   // a grouped title that is dragged along with its Main clip onto another title goes to a free track
+        F f;
+        f.tl.magnetMain = true;
+        f.add(ClipKind::Video, 0, 3, 0);
+        const int v = f.add(ClipKind::Video, 3, 2, 0), t = f.add(ClipKind::Text, 6, 1, 1);
+        f.add(ClipKind::Text, 3, 1, 1);
+        f.tl.clips[v].group = f.tl.clips[t].group = 1;
+        f.drag(f.at(4, 0), f.at(0.4, 0));
+        CHECK(f.n == 1 && f.tl.clips[v].start == 0);
+        CHECK(!f.tl.overlaps(f.tl.clips[t].track, f.tl.clips[t].start, f.tl.clips[t].end(), t) && f.tl.clips[t].track == 2);
+    }
+    {   // the edge follows the mouse: a title gets longer, and a 2x clip keeps its other edge
+        F f;
+        const int t = f.add(ClipKind::Text, 2, 3, 1), v = f.add(ClipKind::Video, 1, 8, 0);
+        f.tl.clips[t].still = true; f.tl.clips[t].srcDur = 0; f.tl.clips[v].speed = 2;
+        f.drag(f.at(5, 1) - QPoint(3, 0), f.at(9, 1));
+        CHECK(f.n == 1 && std::abs(f.tl.clips[t].end() - 9) < 0.05 && f.tl.clips[t].start == 2);
+        f.drag(f.at(1, 0) + QPoint(3, 0), f.at(2, 0));
+        CHECK(f.n == 2 && std::abs(f.tl.clips[v].start - 2) < 0.05 && std::abs(f.tl.clips[v].end() - 5) < 1e-6);
+    }
     {   // split with the blade and at the playhead
         F f;
         link(f);

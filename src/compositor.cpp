@@ -8,6 +8,7 @@
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <emmintrin.h>
 #include <list>
 #include <memory>
 #include <vector>
@@ -110,12 +111,19 @@ bool buildGraph(Graph& gr, const QString& desc, QSize size) {
     return ok;
 }
 
-// Per-thread cache of built filter graphs (most recent first).
-std::list<Graph>& graphCache() { thread_local std::list<Graph> c; return c; }
+struct VignetteEntry { QSize size; double angle; std::vector<quint16> factor; };
+struct MaskEntry { QSize size; Mask m; QImage img; };
 
-// Runs a Format_ARGB32 image through the filter chain `desc`; a null image means the chain could not be built.
+// What each rendering thread keeps between frames, most recent first. ~ReaderPool deletes it while the thread still
+// runs: at thread exit it is too late, MinGW has freed thread_local objects by then and FFmpeg would join its slice
+// threads under the Windows loader lock.
+struct RenderCache { std::list<Graph> graphs; std::list<VignetteEntry> vignettes; std::list<MaskEntry> masks; };
+thread_local RenderCache* threadCache = nullptr;
+RenderCache& renderCache() { if (!threadCache) threadCache = new RenderCache; return *threadCache; }
+
+// Runs a Format_ARGB32 or opaque Format_RGB32 image through the filter chain `desc`; a null image means the chain could not be built.
 QImage runGraph(const QImage& img, const QString& desc) {
-    std::list<Graph>& cache = graphCache();
+    std::list<Graph>& cache = renderCache().graphs;
     const QString key = desc + QString("@%1x%2").arg(img.width()).arg(img.height());
     auto it = std::find_if(cache.begin(), cache.end(), [&](const Graph& e) { return e.key == key; });
     if (it != cache.end()) cache.splice(cache.begin(), cache, it);
@@ -135,7 +143,7 @@ QImage runGraph(const QImage& img, const QString& desc) {
     // KEEP_REF: the frame is not refcounted, so the graph copies the pixels instead of keeping our pointer.
     if (av_buffersrc_add_frame_flags(gr.src, f, AV_BUFFERSRC_FLAG_KEEP_REF) >= 0 && av_buffersink_get_frame(gr.sink, o) >= 0
         && o->width == img.width() && o->height == img.height()) {
-        res = QImage(img.size(), QImage::Format_ARGB32);
+        res = QImage(img.size(), img.format());
         for (int y = 0; y < img.height(); ++y) memcpy(res.scanLine(y), o->data[0] + y * o->linesize[0], size_t(img.width()) * 4);
     }
     av_frame_free(&f);
@@ -143,9 +151,75 @@ QImage runGraph(const QImage& img, const QString& desc) {
     return res;
 }
 
+// Darkens the corners by cos^4 of the lens angle (radians; larger = darker), as ffmpeg's "vignette" filter does.
+void applyVignette(QImage& img, double angle) {
+    const int w = img.width(), h = img.height();
+    std::list<VignetteEntry>& cache = renderCache().vignettes;
+    auto it = std::find_if(cache.begin(), cache.end(), [&](const VignetteEntry& e) { return e.size == img.size() && e.angle == angle; });
+    if (it != cache.end()) cache.splice(cache.begin(), cache, it);
+    else {
+        std::vector<quint16> f(size_t(w) * h);
+        const double toAngle = angle / std::hypot(w / 2.0, h / 2.0);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                const double c = std::cos(toAngle * std::hypot(x - w / 2.0, y - h / 2.0)), c2 = c * c;
+                f[size_t(y) * w + x] = quint16(c2 * c2 * 65535 + 0.5);
+            }
+        cache.push_front({img.size(), angle, std::move(f)});
+        if (cache.size() > 4) cache.pop_back();
+    }
+    const __m128i zero = _mm_setzero_si128(), half = _mm_set1_epi16(128), alpha = _mm_set1_epi32(int(0xff000000));
+    for (int y = 0; y < h; ++y) {
+        const quint16* f = cache.front().factor.data() + size_t(y) * w;
+        QRgb* px = reinterpret_cast<QRgb*>(img.scanLine(y));
+        const auto four = [&](QRgb* p, const quint16* k) {   // 4 pixels: colour * factor, alpha kept
+            const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+            __m128i m = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(k));
+            m = _mm_unpacklo_epi16(m, m);
+            const __m128i lo = _mm_mulhi_epu16(_mm_unpacklo_epi8(zero, v), _mm_unpacklo_epi32(m, m));
+            const __m128i hi = _mm_mulhi_epu16(_mm_unpackhi_epi8(zero, v), _mm_unpackhi_epi32(m, m));
+            const __m128i r = _mm_packus_epi16(_mm_srli_epi16(_mm_add_epi16(lo, half), 8), _mm_srli_epi16(_mm_add_epi16(hi, half), 8));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(p), _mm_or_si128(_mm_andnot_si128(alpha, r), _mm_and_si128(alpha, v)));
+        };
+        int x = 0;
+        for (; x + 4 <= w; x += 4) four(px + x, f + x);
+        if (x < w) {
+            QRgb p[4] = {};
+            quint16 k[4] = {};
+            std::copy(px + x, px + w, p);
+            std::copy(f + x, f + w, k);
+            four(p, k);
+            std::copy(p, p + (w - x), px + x);
+        }
+    }
+}
+
+// Gaussian blur. A wide blur leaves no fine detail, so it is made at 1/2 or 1/4 size: same picture, much less work.
+QImage blurred(const QImage& img, double sigma) {
+    const int w = img.width(), h = img.height();
+    if (w < 2 || h < 2) return img;   // gblur cannot do these
+    const auto gauss = [](const QImage& im, double r) { return runGraph(im, "gblur=sigma=" + QString::number(std::max(0.1, r), 'f', 4)); };
+    const int ds = std::min(w, h) < 32 ? 1 : sigma >= 10 ? 4 : sigma >= 4 ? 2 : 1;
+    if (ds == 1) return gauss(img, sigma);
+    // The edge pixels are repeated outwards first, or the smaller picture would mix them with their neighbours.
+    const int pad = ds * int(std::ceil(3 * sigma / ds)), pw = (w + 2 * pad + ds - 1) / ds * ds, ph = (h + 2 * pad + ds - 1) / ds * ds;
+    QImage big(pw, ph, img.format());
+    for (int y = 0; y < ph; ++y) {
+        const QRgb* from = reinterpret_cast<const QRgb*>(img.constScanLine(std::clamp(y - pad, 0, h - 1)));
+        QRgb* to = reinterpret_cast<QRgb*>(big.scanLine(y));
+        std::fill(to, to + pad, from[0]);
+        std::copy(from, from + w, to + pad);
+        std::fill(to + pad + w, to + pw, from[w - 1]);
+    }
+    const QImage small = gauss(big.scaled(big.size() / ds, Qt::IgnoreAspectRatio, Qt::SmoothTransformation).convertToFormat(img.format()), sigma / ds);
+    if (small.isNull()) return {};
+    return small.scaled(big.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation).copy(pad, pad, w, h).convertToFormat(img.format());
+}
+
 // `sigma` is the blur radius in pixels of this image. A failing filter or LUT file leaves that step out.
 QImage applyFx(QImage img, const Effects& fx, double sigma) {
-    img = img.convertToFormat(QImage::Format_ARGB32);
+    const bool opaque = !img.hasAlphaChannel() && !fx.chromaKey;   // opaque pictures skip the alpha conversions
+    img = img.convertToFormat(opaque ? QImage::Format_RGB32 : QImage::Format_ARGB32);
     const auto num = [](double v) { return QString::number(v, 'f', 4); };
 
     if (!fx.lut.isEmpty() && QFileInfo(fx.lut).isFile()) {
@@ -165,16 +239,13 @@ QImage applyFx(QImage img, const Effects& fx, double sigma) {
         }
     }
 
-    QStringList f;
-    if (fx.blur > 0) f << "gblur=sigma=" + num(std::max(0.1, sigma));
-    if (fx.sharpen > 0) f << "unsharp=luma_msize_x=5:luma_msize_y=5:luma_amount=" + num(2 * fx.sharpen);
-    // vignette has no alpha plane, so the key is made on its own and its alpha is copied over afterwards
-    if (fx.vignette > 0) f << "vignette=angle=" + num(std::clamp(fx.vignette, 0.0, 1.0));   // lens angle in radians: larger = darker corners;
+    // The key is made from the picture before these effects; its alpha is copied over at the end.
     QImage out = img;
-    if (!f.isEmpty()) {
-        const QImage r = runGraph(img, f.join(','));
-        if (!r.isNull()) out = r;
-    }
+    if (fx.blur > 0)
+        if (const QImage r = blurred(out, sigma); !r.isNull()) out = r;
+    if (fx.sharpen > 0)
+        if (const QImage r = runGraph(out, "unsharp=luma_msize_x=5:luma_msize_y=5:luma_amount=" + num(2 * fx.sharpen)); !r.isNull()) out = r;
+    if (fx.vignette > 0) applyVignette(out, std::clamp(fx.vignette, 0.0, 1.0));
     if (fx.chromaKey) {
         const QImage k = runGraph(img, QString("colorkey=color=0x%1:similarity=%2:blend=%3")
                                            .arg(fx.keyColor.rgb() & 0xffffff, 6, 16, QChar('0'))
@@ -188,7 +259,7 @@ QImage applyFx(QImage img, const Effects& fx, double sigma) {
             }
         }
     }
-    return out.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+    return opaque ? out : out.convertToFormat(QImage::Format_ARGB32_Premultiplied);
 }
 
 // Box blur (radius r, `passes` times, edges clamped) over all four channels of a 32-bit image.
@@ -213,13 +284,10 @@ void boxBlur(QImage& im, int r, int passes = 2) {
     }
 }
 
-struct MaskEntry { QSize size; Mask m; QImage img; };
-std::list<MaskEntry>& maskCache() { thread_local std::list<MaskEntry> c; return c; }
-
 // Alpha mask for an image of `size`, white where the clip stays visible. Static masks are built once per
 // thread (preview and export render at the same time).
 QImage maskImage(QSize size, const Mask& m) {
-    std::list<MaskEntry>& cache = maskCache();
+    std::list<MaskEntry>& cache = renderCache().masks;
     const auto same = [&](const MaskEntry& e) {
         return e.size == size && e.m.shape == m.shape && e.m.cx == m.cx && e.m.cy == m.cy && e.m.w == m.w && e.m.h == m.h
             && e.m.angle == m.angle && e.m.feather == m.feather && e.m.invert == m.invert;
@@ -433,11 +501,9 @@ bool transitionPair(const Timeline& tl, int i, double t, int& a, int& b) {
 
 }  // namespace
 
-// FFmpeg graphs must be freed here, on the rendering thread while it still runs: freeing them in the
-// thread-exit destructors joins their slice threads under the Windows loader lock and deadlocks.
 ReaderPool::~ReaderPool() {
-    graphCache().clear();
-    maskCache().clear();
+    delete threadCache;   // see RenderCache; another pool on this thread makes a new one when it needs it
+    threadCache = nullptr;
 }
 
 QImage renderFrame(const Timeline& tl, double t, QSize size, FrameSource& src, bool exact) {

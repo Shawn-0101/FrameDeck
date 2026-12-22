@@ -349,6 +349,82 @@ int main() {
         CHECK(t.clips[4].start == 3 && t.clips[5].start == 3 && t.clips[5].kind == ClipKind::Audio && t.clips[4].group == t.clips[5].group);
     }
 
+    {   // two pairs in ONE group: each sound follows its own video
+        Timeline t = pairs();
+        t.clips[2].group = t.clips[3].group = 1;
+        t.clips[0].out = t.clips[1].out = 2;
+        CHECK(t.packMain() && t.clips[1].start == 0 && t.clips[2].start == 2 && t.clips[3].start == 2 && t.clips[3].track == 3);
+        t = pairs();                                   // the same file twice: matched by source time and place
+        for (Clip& c : t.clips) { c.path = "a"; c.group = 1; }
+        t.clips[2].in = t.clips[3].in = 1; t.clips[2].out = t.clips[3].out = 5; t.clips[2].srcDur = t.clips[3].srcDur = 5;
+        t.clips[0].out = t.clips[1].out = 2;
+        CHECK(t.packMain() && t.clips[2].start == 2 && t.clips[3].start == 2 && t.clips[1].start == 0);
+    }
+    {   // a freeze frame of a grouped upper clip pushes that clip, the Main clip stays
+        Timeline t;
+        t.clips = {Clip::media(ClipKind::Video, "a", 5, 0, 0), Clip::media(ClipKind::Video, "b", 5, 0, 1)};
+        t.clips[0].group = t.clips[1].group = 1;
+        CHECK(t.freezeFrame(1, 2));
+        for (size_t i = 0; i < t.clips.size(); ++i) CHECK(!t.overlaps(t.clips[i].track, t.clips[i].start, t.clips[i].end(), int(i)));
+        CHECK(t.trackEnd(0) == 5 && t.trackEnd(1) == 7);
+    }
+    {   // a locked Main track is not packed; keepOrder ignores how long the clips are
+        Timeline t;
+        t.clips = {Clip::media(ClipKind::Video, "a", 9, 0, 0), Clip::media(ClipKind::Video, "b", 1, 3, 0)};
+        t.tracks[0].locked = true;
+        CHECK(!t.packMain() && t.clips[1].start == 3);
+        t.tracks[0].locked = false;
+        CHECK(t.packMain(true) && t.clips[0].start == 0 && t.clips[1].start == 9);
+        Clip tiny = Clip::media(ClipKind::Video, "v", 6, 0, 0);
+        tiny.in = 5.96;
+        tiny.moveEdge(0.05, false);
+        CHECK(tiny.out <= 6);
+    }
+    {   // moving an edge: the other edge stays and the picture keeps its time, at any speed
+        const auto eq = [](double a, double b) { return std::abs(a - b) < 1e-6; };
+        for (const double speed : {1.0, 2.0, 0.5}) for (const bool rev : {false, true}) {
+            Clip o = Clip::media(ClipKind::Video, "v", 20, 10, 0);
+            o.in = 6; o.out = 14; o.speed = speed; o.reversed = rev;
+            const double end = o.end();
+            for (const double t : {9.0, 11.0}) {
+                Clip c = o;
+                c.moveEdge(t, true);
+                CHECK(eq(c.start, t) && eq(c.end(), end) && eq(c.origAt(11.5), o.origAt(11.5)));
+            }
+            for (const double d : {-1.0, 1.0}) {
+                Clip c = o;
+                c.moveEdge(end + d, false);
+                CHECK(eq(c.start, 10) && eq(c.end(), end + d) && eq(c.origAt(11.5), o.origAt(11.5)));
+            }
+            Clip c = o;                                // the source ends, and 0.1 s stays
+            c.moveEdge(-100, true); c.moveEdge(1000, false);
+            CHECK(c.start >= 0 && c.in >= -1e-9 && c.out <= 20 + 1e-9 && eq(rev ? c.in : c.out, rev ? 0 : 20));
+            c = o; c.moveEdge(1000, true);
+            CHECK(eq(c.length(), 0.1) && eq(c.end(), end));
+            c = o; c.moveEdge(-5, false);
+            CHECK(eq(c.length(), 0.1) && eq(c.start, 10));
+        }
+        Clip img = Clip::media(ClipKind::Image, "i", 0, 10, 0);   // no source limit, but nothing before 0
+        img.moveEdge(60, false);
+        CHECK(eq(img.end(), 60) && img.in == 0);
+        img.moveEdge(-3, true);
+        CHECK(img.start == 0 && eq(img.end(), 60));
+        Clip fr = Clip::media(ClipKind::Video, "v", 20, 10, 0);   // a freeze frame keeps its picture
+        fr.still = true; fr.in = 5; fr.out = 7;
+        fr.moveEdge(9, true);
+        CHECK(fr.in == 5 && eq(fr.length(), 3) && eq(fr.end(), 12));
+        Clip k = Clip::media(ClipKind::Video, "v", 20, 10, 0);    // keyframes stay on the picture
+        k.in = 5; k.out = 15;
+        for (const double t : {2.0, 6.0}) { Keyframe kf; kf.t = t; kf.tf.x = t / 10; k.keys.push_back(kf); }
+        for (const double t : {8.0, 11.0, 14.0, 17.0}) {
+            Clip c = k;
+            c.moveEdge(t, true);
+            CHECK(c.keys.front().t >= 0);
+            for (const double at : {17.5, 18.5}) CHECK(eq(c.tfAt(at).x, k.tfAt(at).x));
+            if (t < 15) CHECK(eq(c.tfAt(15).x, k.tfAt(15).x));
+        }
+    }
+
     std::puts("model_test OK");
     return 0;
 }

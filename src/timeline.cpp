@@ -60,8 +60,8 @@ double TimelineView::shownStart(int i) const {
 }
 
 // Offsets are measured from the new place; a glide that is still running is retargeted, never restarted from the end.
-void TimelineView::packAndGlide(const std::vector<double>& from) {
-    tl->packMain();
+void TimelineView::packAndGlide(const std::vector<double>& from, bool keepOrder) {
+    tl->packMain(keepOrder);
     if (theme::reducedMotion() || from.size() != tl->clips.size()) return;
     std::vector<double> off(from.size());
     bool any = false;
@@ -406,9 +406,12 @@ bool TimelineView::trimToPlayhead(bool left) {
 }
 
 // True when no clip start differs from the snapshot.
-static bool sameStarts(const Timeline& a, const Timeline& b) {
-    for (size_t i = 0; i < a.clips.size(); ++i)
-        if (std::abs(a.clips[i].start - b.clips[i].start) > 1e-9 || a.clips[i].track != b.clips[i].track) return false;
+// No clip was moved or trimmed between a and b, which have the same clips.
+static bool samePlaces(const Timeline& a, const Timeline& b) {
+    for (size_t i = 0; i < a.clips.size(); ++i) {
+        const Clip &c = a.clips[i], &d = b.clips[i];
+        if (std::abs(c.start - d.start) > 1e-9 || c.track != d.track || std::abs(c.in - d.in) > 1e-9 || std::abs(c.out - d.out) > 1e-9) return false;
+    }
     return true;
 }
 
@@ -422,9 +425,16 @@ bool TimelineView::toggleSelected() {
     return true;
 }
 
-bool TimelineView::groupSelected() {
+bool TimelineView::canGroup() const { return editable().size() >= 2 && !oneGroup(); }
+
+bool TimelineView::canUngroup() const {
     const std::vector<int> ids = editable();
-    if (ids.size() < 2 || oneGroup()) return false;
+    return std::any_of(ids.begin(), ids.end(), [this](int i) { return tl->clips[i].group; });
+}
+
+bool TimelineView::groupSelected() {
+    if (!canGroup()) return false;
+    const std::vector<int> ids = editable();
     Timeline b = *tl;
     const int g = tl->newGroup();
     for (int i : ids) tl->clips[i].group = g;
@@ -433,10 +443,9 @@ bool TimelineView::groupSelected() {
 }
 
 bool TimelineView::ungroupSelected() {
-    const std::vector<int> ids = editable();
-    if (std::none_of(ids.begin(), ids.end(), [this](int i) { return tl->clips[i].group; })) return false;
+    if (!canUngroup()) return false;
     Timeline b = *tl;
-    for (int i : ids) tl->clips[i].group = 0;
+    for (int i : editable()) tl->clips[i].group = 0;
     finish(b);
     return true;
 }
@@ -454,7 +463,7 @@ bool TimelineView::nudgeSelected(int frames) {
         if (!(tl->magnetMain && c.track == 0) && tl->overlaps(c.track, c.start, c.end(), i)) { *tl = b; return false; }
     }
     if (tl->magnetMain) tl->packMain();                       // Main stays packed: a nudge there changes nothing
-    if (sameStarts(*tl, b)) return false;
+    if (samePlaces(*tl, b)) { *tl = std::move(b); return false; }   // without the rounding differences
     finish(b);
     return true;
 }
@@ -1077,20 +1086,10 @@ void TimelineView::mouseMoveEvent(QMouseEvent* e) {
             bool ok = tr >= 0 && !tl->tracks[tr].locked && (tl->tracks[tr].kind == TrackKind::Visual) == c.visual();
             c.track = ok ? tr : orig.track;
         }
-    } else if (drag == TrimL) for (size_t k = 0; k < dragIds.size(); ++k) {
-        const Clip& orig = origs[k];
-        Clip& c = tl->clips[dragIds[k]];
-        // a reversed clip shows the end of its range first: its left edge trims `out`
-        double lo = std::max(0.0, orig.reversed ? orig.start - (orig.srcDur - orig.out) : orig.start - orig.in);
-        double s = std::clamp(snap(t), lo, std::max(lo, orig.end() - 0.1));
-        if (orig.reversed) c.out = orig.out - (s - orig.start); else c.in = orig.in + (s - orig.start);
-        c.start = s;
-    } else if (drag == TrimR) for (size_t k = 0; k < dragIds.size(); ++k) {
-        const Clip& orig = origs[k];
-        Clip& c = tl->clips[dragIds[k]];
-        double lo = orig.start + 0.1;
-        double e2 = std::clamp(snap(t), lo, std::max(lo, orig.start + (orig.reversed ? orig.out : orig.srcDur - orig.in)));
-        if (orig.reversed) c.in = orig.out - (e2 - orig.start); else c.out = orig.in + (e2 - orig.start);
+    } else for (size_t k = 0; k < dragIds.size(); ++k) {
+        Clip c = origs[k];
+        c.moveEdge(snap(t), drag == TrimL);
+        tl->clips[dragIds[k]] = c;
     }
     changed = true;
     update();
@@ -1123,9 +1122,12 @@ void TimelineView::mouseReleaseEvent(QMouseEvent* e) {
             if (tl->magnetMain) {
                 std::vector<double> from;
                 for (const Clip& c : tl->clips) from.push_back(c.start);
-                packAndGlide(from);
+                const bool trimMain = drag != Move && std::any_of(dragIds.begin(), dragIds.end(), [this](int i) { return tl->clips[i].track == 0; });
+                if (trimMain) for (size_t k = 0; k < dragIds.size(); ++k) tl->clips[dragIds[k]].start = origs[k].start;   // its place in the row
+                packAndGlide(from, drag != Move);
             }
-            if (commit) commit(std::move(before));
+            if (samePlaces(*tl, before)) *tl = std::move(before);   // without the rounding differences
+            else if (commit) commit(std::move(before));
             setMinimumHeight(R + H * tl->trackCount() + 56);   // a partner may have got a new track
         }
         emit edited();

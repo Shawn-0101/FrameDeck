@@ -6,8 +6,10 @@
 #include <QGuiApplication>
 #include <QPainter>
 #include <QTemporaryDir>
+#include <QThread>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <chrono>
 
 #define CHECK(x) do { if (!(x)) { std::printf("FAIL line %d: %s\n", __LINE__, #x); return 1; } } while (0)
@@ -359,6 +361,59 @@ int main(int argc, char** argv) {
     long sum = 0;
     for (int y = 0; y < mid.height(); ++y) for (int x = 0; x < mid.width(); ++x) sum += qGray(mid.pixel(x, y));
     CHECK(!mid.isNull() && sum / (mid.width() * mid.height()) > 10);
+
+    // Every exported frame is the frame of its own time: closer to the preview at that time than to the frames beside it.
+    // 720p and more than 600 frames, because h264_qsv once failed there after some 300.
+    {
+        Timeline m;
+        m.width = 1280; m.height = 720;
+        for (const int n : {1, 3, 5, 7, 9, 11, 13, 15}) {   // the odd clips move all the time
+            const QString p = clips + QString("clip%1.mp4").arg(n, 2, 10, QChar('0'));
+            m.clips.push_back(vid(p, VideoReader(p).duration(), m.duration(), 0));
+            m.clips.back().out = 2.8;
+        }
+        ExportSettings sm = s; sm.path = dir.filePath("long.mp4"); sm.width = 1280; sm.height = 720; sm.videoKbps = 6000;
+        const QString e720 = exportTimeline(m, sm, [](double) {}, cancel);
+        if (!e720.isEmpty()) std::printf("export error: %s\n", qPrintable(e720));
+        CHECK(e720.isEmpty());
+        VideoReader out(sm.path);
+        CHECK(std::abs(out.duration() - m.duration()) < 0.05);
+        ReaderPool src(6, false);
+        const auto diff = [](const QImage& a, const QImage& b) {
+            double d = 0;
+            for (int y = 0; y < a.height(); ++y) for (int x = 0; x < a.width(); ++x) {
+                const QRgb p = a.pixel(x, y), q = b.pixel(x, y);
+                d += std::abs(qRed(p) - qRed(q)) + std::abs(qGreen(p) - qGreen(q)) + std::abs(qBlue(p) - qBlue(q));
+            }
+            return d / (a.width() * a.height() * 3);
+        };
+        double worst = 0;
+        for (int i = 1; i < 671; i += 19) {
+            const QImage got = out.frameAt(i / 30.0, {320, 180}, true);
+            double d[3];
+            for (int k = 0; k < 3; ++k) d[k] = diff(renderFrame(m, (i + k - 1) / 30.0, {320, 180}, src, true), got);
+            if (!(d[1] < d[0] && d[1] < d[2])) std::printf("  frame %d: %.2f, neighbours %.2f and %.2f\n", i, d[1], d[0], d[2]);
+            CHECK(d[1] < d[0] && d[1] < d[2]);
+            worst = std::max(worst, d[1]);
+        }
+        std::printf("  export vs preview: worst mean difference %.2f of 255\n", worst);
+        CHECK(worst < 6);
+        Timeline one = m;                              // a length of exactly n frames gives n frames
+        one.clips.resize(1);
+        one.clips[0].out = 5 / 30.0;
+        CHECK(exportTimeline(one, sm, [](double) {}, cancel).isEmpty() && std::abs(VideoReader(sm.path).duration() - 5 / 30.0) < 0.01);
+    }
+    // a render thread that ends leaves nothing behind that could crash
+    for (int i = 0; i < 40; ++i) {
+        std::unique_ptr<QThread> th(QThread::create([&] {
+            Timeline g = e;
+            g.clips[0].fx.blur = 0.5; g.clips[0].fx.vignette = 0.5; g.clips[0].mask.shape = MaskShape::Ellipse;
+            ReaderPool src(2, false);
+            renderFrame(g, 0.5, {160, 90}, src, true);
+        }));
+        th->start();
+        th->wait();
+    }
 
     // cancel after a few frames
     ExportSettings sc = s; sc.path = dir.filePath("cancel.mp4");

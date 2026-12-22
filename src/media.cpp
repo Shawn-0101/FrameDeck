@@ -79,11 +79,20 @@ QImage VideoReader::frameAt(double t, QSize box, bool exact) {
     bool hasFrame = lastPts >= 0;
     // Target a little ahead of what we have (playback, slow scrub): keep decoding, no seek.
     bool forward = hasFrame && t >= lastPts - eps && t - lastPts < 1.0;
+    if (hasFrame && exact && !forward && t > lastPts) {   // further ahead: a seek helps only if a keyframe lies in between
+        const AVIndexEntry* key = avformat_index_get_entry_from_timestamp(fmt->streams[vs], int64_t((t + t0) / tb), AVSEEK_FLAG_BACKWARD);
+        forward = key && key->timestamp * tb - t0 <= lastPts;
+    }
     if (!forward) {
-        av_seek_frame(fmt, vs, int64_t((t + t0) / tb), AVSEEK_FLAG_BACKWARD);
-        avcodec_flush_buffers(dec);
-        lastPts = -1;
-        if (!decodeOne()) return {};
+        // Some files (MPEG-TS with B-frames) land behind t: then start further back, even before 0 for the first keyframe.
+        for (double back = 0;; back = back > 0 ? back * 4 : 1) {
+            av_seek_frame(fmt, vs, int64_t((t - back + t0) / tb), AVSEEK_FLAG_BACKWARD);
+            avcodec_flush_buffers(dec);
+            lastPts = -1;
+            const bool got = decodeOne();
+            if (got && (!exact || lastPts <= t + eps)) break;
+            if (t - back <= -2) { if (got) break; return {}; }
+        }
         if (!exact) return toImage(box);
     }
     while (lastPts < t - eps)

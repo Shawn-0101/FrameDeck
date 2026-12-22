@@ -11,7 +11,7 @@ struct ExportSettings {
 };
 
 // Renders every frame with renderFrame() from the ORIGINAL media at full size (never proxies),
-// pipes raw frames into ffmpeg.exe (H.264 via libopenh264), muxes the renderAudioWav() mix (AAC).
+// pipes raw frames into ffmpeg.exe (H.264 on the graphics card, else libopenh264), muxes the renderAudioWav() mix (AAC).
 // Blocks the calling thread. progress gets 0..1. Stops early when cancel becomes true and removes
 // the partial file. Refuses to overwrite a file the timeline uses. Returns "" or the error text.
 QString exportTimeline(const Timeline& tl, const ExportSettings& s,

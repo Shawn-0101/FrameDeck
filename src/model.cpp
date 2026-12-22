@@ -160,6 +160,23 @@ static void cutKeys(std::vector<Keyframe>& left, std::vector<Keyframe>& right, d
     right.insert(right.begin(), at);
 }
 
+void Clip::moveEdge(double t, bool left) {
+    const bool endless = still || srcDur <= 0;
+    const double least = std::min(0.1, length());
+    if (left) {
+        const double room = still ? start : (reversed ? (endless ? start * speed : srcDur - out) : in) / speed;
+        const double lo = std::max(0.0, start - room), d = std::clamp(t, lo, std::max(lo, end() - least)) - start;
+        if (d > 0 && !keys.empty()) { std::vector<Keyframe> gone = keys; cutKeys(gone, keys, d); }
+        else for (Keyframe& k : keys) k.t -= d;
+        if (still) out -= d; else if (reversed) out -= d * speed; else in += d * speed;
+        start += d;
+    } else {
+        const double lo = start + least, room = (reversed ? in : srcDur - out) / speed;
+        const double e = std::max(t, lo), d = (still || (endless && !reversed) ? e : std::min(e, std::max(lo, end() + room))) - end();
+        if (still) out += d; else if (reversed) in -= d * speed; else out += d * speed;
+    }
+}
+
 bool Timeline::split(int index, double t, double minPiece) {
     if (index < 0 || index >= int(clips.size())) return false;
     Clip& a = clips[index];
@@ -238,23 +255,39 @@ std::vector<double> Timeline::starts() const {
 }
 
 void Timeline::syncGroups(const std::vector<double>& was) {
-    std::map<int, int> lead;                         // group -> its lowest visual clip
-    for (size_t i = 0; i < clips.size(); ++i) {
-        const Clip& c = clips[i];
-        if (!c.group || !c.visual()) continue;
-        const auto [it, added] = lead.emplace(c.group, int(i));
-        if (!added && c.track < clips[it->second].track) it->second = int(i);
-    }
+    std::map<int, std::vector<int>> groups;          // members, visual clips from the lowest track up, then sounds
+    for (size_t i = 0; i < clips.size(); ++i) if (clips[i].group) groups[clips[i].group].push_back(int(i));
+    std::vector<double> moved(clips.size());
+    for (size_t i = 0; i < clips.size(); ++i) moved[i] = clips[i].start - was[i];
+    // The source time at timeline time 0: equal for a video and its own sound.
+    const auto origin = [&](int i) { const Clip& c = clips[i]; return c.reversed ? c.out + was[i] * c.speed : c.in - was[i] * c.speed; };
     std::vector<int> partners;
-    for (size_t i = 0; i < clips.size(); ++i) {
-        const auto it = lead.find(clips[i].group);
-        if (it == lead.end() || clips[i].track == clips[it->second].track || tracks[clips[i].track].locked) continue;
-        partners.push_back(int(i));
-        const double d = clips[it->second].start - was[it->second], to = was[i] + d;
-        if (std::abs(to - clips[i].start) < 1e-9) continue;
-        clips[i].start = was[i];
-        if (to < 0) trim(int(i), -d, true);          // -d is the time that lands on 0
-        clips[i].start = std::max(0.0, clips[i].start + d);
+    for (auto& [id, members] : groups) {
+        std::stable_sort(members.begin(), members.end(), [this](int a, int b) {
+            const Clip &x = clips[a], &y = clips[b];
+            return x.visual() != y.visual() ? x.visual() : x.track < y.track;
+        });
+        for (int p : members) {
+            const Clip& c = clips[p];
+            if (tracks[c.track].locked) continue;
+            int lead = -1;
+            double best = 0;
+            for (int l : members) {
+                const Clip& o = clips[l];
+                if (!o.visual() || (c.visual() && o.track >= c.track)) break;
+                double score = std::min(was[p] + c.length(), was[l] + o.length()) - std::max(was[p], was[l]);   // overlap, or minus the gap
+                if (!c.path.isEmpty() && c.path == o.path && c.reversed == o.reversed && std::abs(origin(p) - origin(l)) < 0.01) score += 1e6;
+                if (lead < 0 || score > best + 1e-9) { lead = l; best = score; }
+            }
+            if (lead < 0) continue;
+            partners.push_back(p);
+            if (c.visual() && std::abs(moved[lead]) < 1e-9) continue;   // a picture that the edit itself moved stays there when the one below did not move
+            const double d = moved[p] = moved[lead], to = was[p] + d;
+            if (std::abs(to - clips[p].start) < 1e-9) continue;
+            clips[p].start = was[p];
+            if (to < 0) trim(p, -d, true);           // -d is the time that lands on 0
+            clips[p].start = std::max(0.0, clips[p].start + d);
+        }
     }
     for (int i : partners) {
         const Clip c = clips[i];
@@ -262,12 +295,14 @@ void Timeline::syncGroups(const std::vector<double>& was) {
     }
 }
 
-bool Timeline::packMain() {
+bool Timeline::packMain(bool keepOrder) {
+    if (tracks.empty() || tracks[0].locked) return false;
     const std::vector<double> was = starts();
     std::vector<int> ids;
     for (size_t i = 0; i < clips.size(); ++i) if (clips[i].track == 0) ids.push_back(int(i));
     // Centre order: a clip dropped past a neighbour's middle goes behind it.
-    std::stable_sort(ids.begin(), ids.end(), [this](int a, int b) {
+    std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) {
+        if (keepOrder) return clips[a].start < clips[b].start;
         return clips[a].start + clips[a].length() / 2 < clips[b].start + clips[b].length() / 2;
     });
     bool moved = false;

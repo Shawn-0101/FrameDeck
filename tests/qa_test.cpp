@@ -1335,9 +1335,9 @@ static void playSeekTests(PlayRig& r) {
     const auto seekWait = [&](double t) {
         const size_t n0 = r.n();
         A::seek(r.w, t);
-        const bool ok = r.frameAfter(n0);
+        // a frame that was requested before the seek may still arrive first
+        const bool ok = waitUntil([&] { return r.n() > n0 && std::abs(r.ts.back() - t) < 1e-6; }, 3000);
         CK(ok);
-        if (ok) NR(r.ts.back(), t);
         return ok;
     };
     seekWait(1.0);

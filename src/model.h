@@ -151,6 +151,9 @@ struct Clip {
 
     double length() const { return still ? out - in : (out - in) / speed; }
     double end() const { return start + length(); }
+    // Moves the left / right edge to timeline time t, as far as the source and a minimum of 0.1 s allow. The other edge
+    // stays, and the picture and its keyframes keep their time.
+    void moveEdge(double t, bool left);
     double srcAt(double t) const { return still ? in : reversed ? (t - start) * speed : in + (t - start) * speed; }
     // Source time shown at t (the original file, also when reversed).
     double origAt(double t) const { return reversed && !still ? out - (t - start) * speed : srcAt(t); }
@@ -206,12 +209,14 @@ struct Timeline {
     int newGroup() const;                             // an unused group id
     void regroup(size_t first);                       // clips from index `first` on are copies: give their groups new ids
     std::vector<double> starts() const;               // of all clips, for syncGroups
-    // After an edit that moved clips along one track: the partners of a group's lowest visual clip, on other unlocked
-    // tracks, move from their old start (`was`) by as much as that clip did. What would lie before 0 is cut off; a
-    // taken slot moves the partner to a free track.
+    // After an edit that moved clips along one track: the other members of their groups, on unlocked tracks, move from
+    // their old start (`was`) by as much as the visual clip they belong to: the one they come from (same file and time),
+    // else the one they lie over. What would lie before 0 is cut off; a taken slot moves the member to a free track.
     void syncGroups(const std::vector<double>& was);
     int freeTrack(TrackKind kind, int from, double s, double e);   // first unlocked track from index `from` free in [s, e); adds one if none
-    bool packMain();                                  // Main clips in centre order, back to back from 0, groups follow; true if any moved
+    // Main clips back to back from 0, groups follow; true if any moved. Order: by clip centre, so a clip dropped past a
+    // neighbour's middle goes behind it; keepOrder: by start, after a trim. A locked Main track stays as it is.
+    bool packMain(bool keepOrder = false);
     void rippleDelete(int index);                     // remove and pull later clips on that track left
     // Each returns -1 / false and changes nothing when the clip's track is locked (or the clip does not fit).
     int addText(double t);                            // 3 s text on the first free visual track above Main; returns its index
