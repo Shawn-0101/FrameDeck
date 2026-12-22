@@ -424,7 +424,7 @@ bool transitionPair(const Timeline& tl, int i, double t, int& a, int& b) {
     };
     for (int j = 0; j < int(tl.clips.size()); ++j) {
         const Clip& o = tl.clips[j];
-        if (j == i || o.track != c.track) continue;
+        if (j == i || o.track != c.track || !o.enabled) continue;
         if (c.transition != Transition::None && std::abs(o.end() - c.start) < 1e-6 && inWindow(o, c)) { a = j; b = i; return true; }
         if (o.transition != Transition::None && std::abs(c.end() - o.start) < 1e-6 && inWindow(c, o)) { a = i; b = j; return true; }
     }

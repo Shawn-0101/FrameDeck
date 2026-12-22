@@ -199,6 +199,16 @@ public:
         });
 
         // clip
+        QAction* aToggle = act("toggleClip", "Clip on / off", nullptr, [this] { need(timeline->toggleSelected(), "Select a clip first"); });
+        QAction* aGroup = act("group", "Group", nullptr, [this] { need(timeline->groupSelected(), "Select two or more clips that are not one group yet"); });
+        tipBase["group"] = "Group: link the selected clips, for example a video and its audio, so they move together";
+        QAction* aUngroup = act("ungroup", "Ungroup", nullptr, [this] { need(timeline->ungroupSelected(), "Select a grouped clip first"); });
+        connect(timeline, &TimelineView::clipMenuRequested, this, [=](QPoint pos) {
+            auto* m = new QMenu(this);
+            m->setAttribute(Qt::WA_DeleteOnClose);
+            m->addActions({aToggle, aGroup, aUngroup, aDetach});
+            m->popup(pos);
+        });
         act("nudgeBack", "Nudge back", nullptr, [this] { need(timeline->nudgeSelected(-1), "Cannot nudge: select a clip with room (Main clips stay packed while the magnet is on)"); });
         act("nudgeFwd", "Nudge forward", nullptr, [this] { need(timeline->nudgeSelected(1), "Cannot nudge: select a clip with room (Main clips stay packed while the magnet is on)"); });
         act("trackUp", "Track up", nullptr, [this] { need(timeline->moveSelectedTracks(1), "Cannot move up: no track of that kind, locked, or the space is taken"); });
@@ -851,7 +861,7 @@ private:
         if (i < 0) { theme::toast(this, "Nothing to split at the playhead"); return; }
         if (tl.tracks[tl.clips[i].track].locked) { theme::toast(this, "This track is locked"); return; }
         Timeline before = tl;
-        if (tl.split(i, playhead)) { commit(std::move(before)); inspector->showClip(timeline->selected()); timeline->update(); }
+        if (tl.splitLinked(i, playhead)) { commit(std::move(before)); inspector->showClip(timeline->selected()); timeline->update(); }
         else theme::toast(this, "Too close to the clip edge");
     }
 

@@ -1,6 +1,7 @@
 #include "model.h"
 #include <algorithm>
 #include <cmath>
+#include <map>
 
 double Timeline::duration() const {
     double d = 0;
@@ -36,7 +37,7 @@ std::vector<int> Timeline::visualStackAt(double t) const {
     std::vector<int> out;
     for (int tr = 0; tr < trackCount(); ++tr) {
         if (tracks[tr].kind != TrackKind::Visual || tracks[tr].hidden) continue;
-        if (int i = clipAt(tr, t); i >= 0 && clips[i].visual()) out.push_back(i);
+        if (int i = clipAt(tr, t); i >= 0 && clips[i].visual() && clips[i].enabled) out.push_back(i);
     }
     return out;
 }
@@ -201,7 +202,68 @@ bool Timeline::trim(int index, double t, bool left, double minPiece) {
     return true;
 }
 
+int Timeline::newGroup() const {
+    int g = 0;
+    for (const Clip& c : clips) g = std::max(g, c.group);
+    return g + 1;
+}
+
+void Timeline::regroup(size_t first) {
+    std::map<int, int> ids;
+    int next = newGroup();
+    for (size_t i = first; i < clips.size(); ++i) {
+        if (!clips[i].group) continue;
+        const auto [it, added] = ids.emplace(clips[i].group, next);
+        next += added;
+        clips[i].group = it->second;
+    }
+}
+
+bool Timeline::splitLinked(int index, double t) {
+    if (!split(index, t)) return false;
+    const int g = clips[index].group;
+    if (!g) return true;
+    for (size_t i = 0, n = clips.size(); i < n; ++i)
+        if (clips[i].group == g && !tracks[clips[i].track].locked) split(int(i), t);
+    const int right = newGroup();
+    for (Clip& c : clips)
+        if (c.group == g && c.start >= t - 1e-6 && !tracks[c.track].locked) c.group = right;
+    return true;
+}
+
+std::vector<double> Timeline::starts() const {
+    std::vector<double> s;
+    for (const Clip& c : clips) s.push_back(c.start);
+    return s;
+}
+
+void Timeline::syncGroups(const std::vector<double>& was) {
+    std::map<int, int> lead;                         // group -> its lowest visual clip
+    for (size_t i = 0; i < clips.size(); ++i) {
+        const Clip& c = clips[i];
+        if (!c.group || !c.visual()) continue;
+        const auto [it, added] = lead.emplace(c.group, int(i));
+        if (!added && c.track < clips[it->second].track) it->second = int(i);
+    }
+    std::vector<int> partners;
+    for (size_t i = 0; i < clips.size(); ++i) {
+        const auto it = lead.find(clips[i].group);
+        if (it == lead.end() || clips[i].track == clips[it->second].track || tracks[clips[i].track].locked) continue;
+        partners.push_back(int(i));
+        const double d = clips[it->second].start - was[it->second], to = was[i] + d;
+        if (std::abs(to - clips[i].start) < 1e-9) continue;
+        clips[i].start = was[i];
+        if (to < 0) trim(int(i), -d, true);          // -d is the time that lands on 0
+        clips[i].start = std::max(0.0, clips[i].start + d);
+    }
+    for (int i : partners) {
+        const Clip c = clips[i];
+        if (overlaps(c.track, c.start, c.end(), i)) clips[i].track = freeTrack(tracks[c.track].kind, c.visual() ? 1 : 0, c.start, c.end());
+    }
+}
+
 bool Timeline::packMain() {
+    const std::vector<double> was = starts();
     std::vector<int> ids;
     for (size_t i = 0; i < clips.size(); ++i) if (clips[i].track == 0) ids.push_back(int(i));
     // Centre order: a clip dropped past a neighbour's middle goes behind it.
@@ -215,6 +277,7 @@ bool Timeline::packMain() {
         clips[i].start = t;
         t += clips[i].length();
     }
+    syncGroups(was);
     return moved;
 }
 
@@ -226,12 +289,11 @@ void Timeline::rippleDelete(int index) {
         if (c.track == gone.track && c.start >= gone.end() - 1e-6) c.start -= gone.length();
 }
 
-// First unlocked track of `kind` from index `from` that is free in [s, e); a new track is added if none.
-static int freeTrack(Timeline& tl, TrackKind kind, int from, double s, double e) {
-    for (int tr = from; tr < tl.trackCount(); ++tr)
-        if (tl.tracks[tr].kind == kind && !tl.tracks[tr].locked && !tl.overlaps(tr, s, e, -1)) return tr;
-    tl.tracks.push_back(Track{kind});
-    return tl.trackCount() - 1;
+int Timeline::freeTrack(TrackKind kind, int from, double s, double e) {
+    for (int tr = from; tr < trackCount(); ++tr)
+        if (tracks[tr].kind == kind && !tracks[tr].locked && !overlaps(tr, s, e, -1)) return tr;
+    tracks.push_back(Track{kind});
+    return trackCount() - 1;
 }
 
 int Timeline::addText(double t) {
@@ -241,7 +303,7 @@ int Timeline::addText(double t) {
     c.still = true;
     c.out = 3;
     c.start = t;
-    c.track = freeTrack(*this, TrackKind::Visual, 1, t, t + 3);
+    c.track = freeTrack(TrackKind::Visual, 1, t, t + 3);
     clips.push_back(c);
     return int(clips.size()) - 1;
 }
@@ -252,7 +314,7 @@ bool Timeline::freezeFrame(int index, double t, double len) {
     Clip frame = clips[index];
     frame.in = frame.origAt(t);
     frame.reversed = false;
-    if (!split(index, t)) return false;
+    if (!splitLinked(index, t)) return false;
     frame.out = frame.in + len;
     frame.start = t;
     frame.still = true;
@@ -261,8 +323,10 @@ bool Timeline::freezeFrame(int index, double t, double len) {
     frame.fadeIn = frame.fadeOut = 0;
     frame.transition = Transition::None;
     frame.anim = ClipAnim{};
+    const std::vector<double> was = starts();
     for (Clip& c : clips)
         if (c.track == frame.track && c.start >= t - 1e-6) c.start += len;
+    syncGroups(was);
     clips.push_back(frame);
     return true;
 }
@@ -272,10 +336,11 @@ int Timeline::detachAudio(int index) {
         tracks[clips[index].track].locked) return -1;
     Clip a = clips[index];
     a.kind = ClipKind::Audio;
+    a.group = 0;
     a.transition = Transition::None;
     a.tf = Transform{};
     a.color = ColorAdjust{};
-    a.track = freeTrack(*this, TrackKind::Audio, 0, a.start, a.end());
+    a.track = freeTrack(TrackKind::Audio, 0, a.start, a.end());
     clips[index].muted = true;
     clips.push_back(a);
     return int(clips.size()) - 1;

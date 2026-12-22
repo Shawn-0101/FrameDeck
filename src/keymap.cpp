@@ -54,6 +54,9 @@ const std::vector<KeyCmd>& Keymap::commands() {
         {"bladeMode", "Split (blade) mode", "Tools", "B", nullptr},
         {"cancel", "Cancel / leave full screen / back to select mode", "Tools", "Esc", nullptr},
 
+        {"toggleClip", "Clip on / off", "Clip", "V", nullptr},
+        {"group", "Group clips", "Clip", "Ctrl+G", nullptr},
+        {"ungroup", "Ungroup clips", "Clip", "Ctrl+Shift+G", nullptr},
         {"nudgeBack", "Nudge selected clips 1 frame back", "Clip", "Alt+Left", nullptr},
         {"nudgeFwd", "Nudge selected clips 1 frame forward", "Clip", "Alt+Right", nullptr},
         {"trackUp", "Move selected clips one track up", "Clip", "Ctrl+Up", nullptr},

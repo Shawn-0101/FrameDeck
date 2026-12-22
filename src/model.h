@@ -99,6 +99,8 @@ struct Clip {
     double in = 0, out = 0;  // source range; for still clips out-in is the length and `in` is the frame shown
     double start = 0;        // position on the timeline
     int track = 0;           // index into Timeline::tracks
+    bool enabled = true;     // off = not drawn and not heard, but it keeps its place
+    int group = 0;           // clips with the same id are selected and moved together, 0 = none
     double srcDur = 0;       // source length (trim limit); 0 = unlimited (images, text)
     double speed = 1;        // Video / Audio; audio pitch follows the speed
     bool still = false;      // freeze frame, image or text: show source time `in` for out-in seconds
@@ -198,10 +200,21 @@ struct Timeline {
     // animations and transition.
     bool trim(int index, double t, bool left) { return trim(index, t, left, 1 / fps); }
     bool trim(int index, double t, bool left, double minPiece);
-    bool packMain();                                  // Main clips in centre order, back to back from 0; true if any moved
+    // split() for the clip and its group: members on unlocked tracks are cut at t too, and all members from t on
+    // become a group of their own.
+    bool splitLinked(int index, double t);
+    int newGroup() const;                             // an unused group id
+    void regroup(size_t first);                       // clips from index `first` on are copies: give their groups new ids
+    std::vector<double> starts() const;               // of all clips, for syncGroups
+    // After an edit that moved clips along one track: the partners of a group's lowest visual clip, on other unlocked
+    // tracks, move from their old start (`was`) by as much as that clip did. What would lie before 0 is cut off; a
+    // taken slot moves the partner to a free track.
+    void syncGroups(const std::vector<double>& was);
+    int freeTrack(TrackKind kind, int from, double s, double e);   // first unlocked track from index `from` free in [s, e); adds one if none
+    bool packMain();                                  // Main clips in centre order, back to back from 0, groups follow; true if any moved
     void rippleDelete(int index);                     // remove and pull later clips on that track left
     // Each returns -1 / false and changes nothing when the clip's track is locked (or the clip does not fit).
     int addText(double t);                            // 3 s text on the first free visual track above Main; returns its index
     bool freezeFrame(int index, double t, double len = 2);   // split at t, insert a `len` s still of that frame, push later clips right
-    int detachAudio(int index);                       // audio copy on the first free audio track, video muted; returns the new clip index
+    int detachAudio(int index);                       // ungrouped audio copy on the first free audio track, video muted; returns the new clip index
 };

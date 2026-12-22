@@ -1,3 +1,5 @@
+#include "audio.h"
+#include "compositor.h"
 #include "library.h"
 #include "media.h"
 #include "theme.h"
@@ -423,6 +425,206 @@ int main(int argc, char** argv) {
         c = Clip::media(ClipKind::Video, "x.mp4", 12, 0, 0);
         c.still = true; c.in = 7; c.out = 10;            // freeze frame: the same frame along the whole clip
         CHECK(filmstripFrame(c, 0, 12) == 7 && filmstripFrame(c, 2.9, 12) == 7);
+    }
+
+    // two linked pairs: videos 0 and 2 on Main, their audio 1 and 3 on track 3
+    const auto link = [](F& f) {
+        for (int i = 0; i < 2; ++i) {
+            const int v = f.add(ClipKind::Video, i * 4, 4, 0), a = f.add(ClipKind::Audio, i * 4, 4, 3);
+            f.tl.clips[v].group = f.tl.clips[a].group = i + 1;
+        }
+    };
+    using V = std::vector<int>;
+    {   // clip on / off
+        F f;
+        f.add(ClipKind::Video, 0, 2, 0); f.add(ClipKind::Video, 0, 2, 1);
+        CHECK(!f.v.toggleSelected() && f.n == 0);
+        f.v.setSelected(0);
+        const QImage on = f.v.grab().toImage();
+        CHECK(f.v.toggleSelected() && !f.tl.clips[0].enabled && f.tl.clips[1].enabled && f.n == 1 && f.last.clips[0].enabled);
+        CHECK(f.v.grab().toImage() != on);               // dimmed
+        f.v.selectAll();                                 // mixed: all off, then all on
+        CHECK(f.v.toggleSelected() && !f.tl.clips[0].enabled && !f.tl.clips[1].enabled);
+        CHECK(f.v.toggleSelected() && f.tl.clips[0].enabled && f.tl.clips[1].enabled && f.n == 3);
+        f.tl.tracks[0].locked = f.tl.tracks[1].locked = true;
+        CHECK(!f.v.toggleSelected() && f.n == 3);
+    }
+    {   // group and ungroup commands
+        F f;
+        f.add(ClipKind::Video, 0, 2, 0); f.add(ClipKind::Audio, 0, 2, 3); f.add(ClipKind::Video, 5, 2, 0);
+        f.v.setSelected(0);
+        CHECK(!f.v.groupSelected() && !f.v.ungroupSelected() && f.n == 0);
+        f.click(f.at(1, 0)); f.click(f.at(1, 3), Qt::ControlModifier);
+        CHECK(f.v.groupSelected() && f.tl.clips[0].group == 1 && f.tl.clips[1].group == 1 && f.tl.clips[2].group == 0);
+        CHECK(f.n == 1 && f.last.clips[0].group == 0 && !f.v.groupSelected() && f.n == 1);
+        f.v.selectAll();
+        CHECK(f.v.groupSelected() && f.tl.clips[0].group == f.tl.clips[2].group && f.n == 2);   // a bigger group takes the smaller one in
+        CHECK(f.v.ungroupSelected() && f.tl.clips[0].group == 0 && f.tl.clips[2].group == 0 && f.n == 3);
+    }
+    {   // the pressed clip is the primary one, so the inspector edits that clip; its group is selected with it
+        F f;
+        link(f);
+        QSignalSpy sel(&f.v, &TimelineView::selectionChanged);
+        f.click(f.at(1, 0));
+        CHECK(f.v.selected() == 0 && f.v.selection() == (V{0, 1}) && sel.last()[0].toInt() == 0);
+        f.click(f.at(1, 3));
+        CHECK(f.v.selected() == 1 && f.v.selection() == (V{0, 1}) && sel.last()[0].toInt() == 1);
+        f.click(f.at(5, 0));
+        CHECK(f.v.selected() == 2 && f.v.selection() == (V{2, 3}));
+        f.v.setSelected(0);
+        CHECK(f.v.selected() == 0);
+        CHECK(f.v.selectNeighbor(1) && f.v.selected() == 2);
+        f.click(f.at(1, 3), Qt::ControlModifier);        // Ctrl+click adds and removes whole groups
+        CHECK(f.v.selected() == 1 && f.v.selection() == (V{0, 1, 2, 3}));
+        f.click(f.at(1, 0), Qt::ControlModifier);
+        CHECK(f.v.selection() == (V{2, 3}));
+        f.tl.tracks[3].locked = true;
+        f.click(f.at(1, 0));
+        CHECK(f.v.selection() == V{0});
+        f.tl.tracks[3].locked = false;
+        QSignalSpy menu(&f.v, &TimelineView::clipMenuRequested);
+        QTest::mouseClick(&f.v, Qt::RightButton, {}, f.at(5, 3));
+        CHECK(menu.count() == 1 && f.v.selected() == 3 && f.v.selection() == (V{2, 3}));
+        QTest::mouseClick(&f.v, Qt::RightButton, {}, f.at(5, 1));
+        CHECK(menu.count() == 1 && f.n == 0);
+    }
+    {   // drag, nudge, track change
+        F f;
+        link(f);
+        f.drag(f.at(6, 3), f.at(8, 3));
+        CHECK(f.n == 1 && f.tl.clips[2].start == f.tl.clips[3].start && std::abs(f.tl.clips[2].start - 6) < 0.03);
+        CHECK(f.v.nudgeSelected(1) && f.tl.clips[2].start == f.tl.clips[3].start && f.n == 2);
+        f.drag(f.at(8, 0), f.at(8, 1));                  // the pressed clip changes track, the audio cannot
+        CHECK(f.tl.clips[2].track == 1 && f.tl.clips[3].track == 3 && f.n == 3);
+        CHECK(f.v.moveSelectedTracks(1) && f.tl.clips[2].track == 2 && f.tl.clips[3].track == 3);
+    }
+    {   // edge trim: a partner from the same file that shares the edge follows, a title does not
+        F f;
+        link(f);
+        const int t = f.add(ClipKind::Text, 4, 4, 1);
+        f.tl.clips[t].path.clear(); f.tl.clips[t].group = 2;
+        f.drag(f.at(8, 0) - QPoint(3, 0), f.at(7, 0));
+        CHECK(f.n == 1 && f.tl.clips[2].out < 3.2 && f.tl.clips[3].out == f.tl.clips[2].out && f.tl.clips[t].length() == 4);
+        f.drag(f.at(4, 3) + QPoint(3, 0), f.at(5, 3));
+        CHECK(f.n == 2 && f.tl.clips[3].in > 0.8 && f.tl.clips[2].in == f.tl.clips[3].in && f.tl.clips[2].start == f.tl.clips[3].start);
+        f.drag(f.at(8, 1) - QPoint(3, 0), f.at(6.5, 1)); // a clip without a file is still trimmed itself
+        CHECK(f.n == 3 && f.tl.clips[t].length() < 2.7);
+    }
+    {   // split with the blade and at the playhead
+        F f;
+        link(f);
+        f.v.setBlade(true);
+        f.click(f.at(2, 0));
+        CHECK(f.n == 1 && f.tl.clips.size() == 6 && f.last.clips.size() == 4);
+        CHECK(f.tl.clips[0].group == 1 && f.tl.clips[1].group == 1 && f.tl.clips[4].group == 3 && f.tl.clips[5].group == 3);
+        f.v.setPlayhead(6, false);
+        CHECK(f.v.splitAllAtPlayhead() && f.tl.clips.size() == 8 && f.n == 2);
+        CHECK(f.tl.clips[6].group == 4 && f.tl.clips[7].group == 4 && f.tl.clips[2].group == 2);
+    }
+    {   // paste and duplicate: copies are a group of their own and stay in sync
+        F f;
+        f.tl.magnetMain = true;
+        link(f);
+        f.v.setSelected(0);
+        f.v.duplicateSelected();
+        CHECK(f.n == 1 && f.tl.clips.size() == 6 && f.tl.clips[4].group == 3 && f.tl.clips[5].group == 3);
+        CHECK(f.tl.clips[4].start == f.tl.clips[5].start && f.tl.clips[2].start == f.tl.clips[3].start && f.tl.duration() == 12);
+        for (size_t i = 0; i < f.tl.clips.size(); ++i) CHECK(!f.tl.overlaps(f.tl.clips[i].track, f.tl.clips[i].start, f.tl.clips[i].end(), int(i)));
+        f.v.copySelected();
+        f.v.setPlayhead(12, false);
+        f.v.paste();
+        CHECK(f.tl.clips.size() == 8 && f.tl.clips[6].group == 4 && f.tl.clips[7].group == 4 && f.tl.clips[6].start == f.tl.clips[7].start);
+    }
+    // syncGroups through the commands; every command is one undo step whose snapshot has the old places
+    const auto undoOk = [](const F& f) { return f.n == 1 && f.last.clips[2].start == 4 && f.last.clips[3].start == 4 && f.last.trackCount() == 5; };
+    for (const bool magnet : {true, false}) {            // ripple delete of a pair: the later pair closes up once
+        F f;
+        f.tl.magnetMain = magnet;
+        link(f);
+        f.v.setSelected(0);
+        f.v.rippleDeleteSelected();
+        CHECK(f.tl.clips.size() == 2 && f.tl.clips[0].start == 0 && f.tl.clips[1].start == 0 && undoOk(f));
+        F g;                                             // only the video is deleted: the later audio follows, to a free track
+        g.tl.magnetMain = magnet;
+        link(g);
+        g.tl.clips[0].group = g.tl.clips[1].group = 0;
+        g.v.setSelected(0);
+        g.v.rippleDeleteSelected();
+        CHECK(g.tl.clips[1].start == 0 && g.tl.clips[2].start == 0 && g.tl.clips[2].track == 4 && undoOk(g));
+        F h;                                             // a locked partner stays
+        h.tl.magnetMain = magnet;
+        link(h);
+        h.tl.tracks[3].locked = true;
+        h.v.setSelected(0);
+        h.v.rippleDeleteSelected();
+        CHECK(h.tl.clips.size() == 3 && h.tl.clips[1].start == 0 && h.tl.clips[0].start == 0 && h.tl.clips[2].start == 4 && undoOk(h));
+    }
+    {   // delete and trim with the magnet
+        F f;
+        f.tl.magnetMain = true;
+        link(f);
+        f.v.setSelected(0);
+        f.v.deleteSelected();
+        CHECK(f.tl.clips[0].start == 0 && f.tl.clips[1].start == 0 && undoOk(f));
+        F g;
+        g.tl.magnetMain = true;
+        link(g);
+        g.v.setPlayhead(1, false);
+        CHECK(g.v.trimToPlayhead(true) && undoOk(g));    // nothing selected: the Main clip and its partner
+        CHECK(g.tl.clips[0].start == 0 && g.tl.clips[1].start == 0 && g.tl.clips[0].in == 1 && g.tl.clips[1].in == 1);
+        CHECK(g.tl.clips[2].start == 3 && g.tl.clips[3].start == 3);
+        F h;                                             // reorder by dragging
+        h.tl.magnetMain = true;
+        link(h);
+        h.drag(h.at(2, 0), h.at(7.5, 0));
+        CHECK(h.tl.clips[2].start == 0 && h.tl.clips[3].start == 0 && h.tl.clips[0].start == 4 && h.tl.clips[1].start == 4 && undoOk(h));
+        CHECK(h.tl.clips[1].track == 3 && h.tl.clips[3].track == 3);
+        F k;                                             // the sound lands on an ungrouped sound: it goes to a free track
+        k.tl.magnetMain = true;
+        link(k);
+        k.tl.clips[2].group = k.tl.clips[3].group = 0;
+        k.drag(k.at(2, 0), k.at(7.5, 0));
+        CHECK(k.tl.clips[0].start == 4 && k.tl.clips[1].start == 4 && k.tl.clips[1].track == 4 && k.tl.clips[3].start == 4 && undoOk(k));
+    }
+    {   // a file dropped into Main pushes the later pair, sound included
+        F f;
+        f.tl.magnetMain = true;
+        link(f);
+        const int m = library.add(dataDir() + "/testmedia/clips/clip01.mp4");
+        CHECK(QTest::qWaitFor([&] { return library.at(m).ready; }, 20000));
+        QMimeData md;
+        md.setData("application/x-framedeck-media", QByteArray::number(m));
+        QDragEnterEvent enter(f.at(4.2, 0), Qt::CopyAction, &md, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(&f.v, &enter);
+        QDropEvent drop(QPointF(f.at(4.2, 0)), Qt::CopyAction, &md, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(&f.v, &drop);
+        CHECK(f.tl.clips.size() == 5 && f.tl.clips[4].start == 4 && f.tl.clips[0].start == 0 && f.tl.clips[1].start == 0);
+        CHECK(f.tl.clips[2].start > 5 && f.tl.clips[2].start == f.tl.clips[3].start && undoOk(f));
+
+        // a disabled clip is silent, and does not show in a transition with its neighbour
+        auto t = std::make_shared<Timeline>();
+        t->clips = {Clip::media(ClipKind::Video, library.at(m).path, library.at(m).dur, 0, 0)};
+        std::vector<float> o(4800 * 2);
+        const auto loud = [&] {
+            AudioMixer mix;
+            mix.setTimeline(t);
+            mix.mix(1, o.data(), 4800);
+            return std::any_of(o.begin(), o.end(), [](float x) { return std::abs(x) > 0.01f; });
+        };
+        CHECK(loud());
+        t->clips[0].enabled = false;
+        CHECK(!loud());
+        Timeline x;
+        x.addText(0); x.addText(3);
+        x.clips[1].track = x.clips[0].track;
+        x.clips[0].style.box = Qt::red; x.clips[1].style.box = Qt::blue;
+        x.clips[1].transition = Transition::Crossfade; x.clips[1].transitionDur = 1;
+        x.clips[0].enabled = false;
+        ReaderPool pool(2, false);
+        const QImage img = renderFrame(x, 3.1, {320, 180}, pool, true);
+        bool red = false;
+        for (int py = 0; py < 180; ++py) for (int px = 0; px < 320; ++px) { const QRgb c = img.pixel(px, py); red |= qRed(c) > 60 && qGreen(c) < 40 && qBlue(c) < 40; }
+        CHECK(!red);
     }
 
     std::puts("timeline_test OK");

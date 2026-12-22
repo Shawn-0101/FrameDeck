@@ -260,7 +260,7 @@ void AudioMixer::mix(double t, float* out, int frames) {
     const auto now = Impl::Clock::now();
     if (d->tl) for (const Clip& c : d->tl->clips) {
         if (c.kind != ClipKind::Video && c.kind != ClipKind::Audio) continue;
-        if (c.muted || c.still || c.path.isEmpty()) continue;
+        if (!c.enabled || c.muted || c.still || c.path.isEmpty()) continue;
         if (c.track >= 0 && c.track < d->tl->trackCount() && d->tl->tracks[c.track].muted) continue;
         // exact per-sample range of the clip inside this window
         int i0 = int(std::clamp<int64_t>(std::llround((c.start - t) * kAudioRate), 0, frames));

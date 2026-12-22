@@ -69,6 +69,8 @@ QJsonObject clipJson(const Clip& c) {
     j["out"] = c.out;
     j["start"] = c.start;
     j["track"] = c.track;
+    j["enabled"] = c.enabled;
+    j["group"] = c.group;
     j["srcDur"] = c.srcDur;
     j["speed"] = c.speed;
     j["still"] = c.still;
@@ -284,6 +286,7 @@ bool parseClip(const QJsonObject& o, Clip& c, QString& err) {
         && readStr(o, "path", c.path, err)
         && readNum(o, "in", c.in, err) && readNum(o, "out", c.out, err)
         && readNum(o, "start", c.start, err) && readInt(o, "track", c.track, err)
+        && readBool(o, "enabled", c.enabled, err) && readInt(o, "group", c.group, err)
         && readNum(o, "srcDur", c.srcDur, err) && readNum(o, "speed", c.speed, err)
         && readBool(o, "still", c.still, err)
         && readNum(o, "volume", c.volume, err) && readBool(o, "muted", c.muted, err)
@@ -393,6 +396,7 @@ bool parseTimeline(const QJsonObject& o, Timeline& t, QString& err) {
             return false;
         }
         if (!(c.denoise >= 0 && c.denoise <= 1)) { err = QString("clips[%1]: denoise must be 0..1").arg(i); return false; }
+        if (c.group < 0 || c.group > 1000000000) { err = QString("clips[%1]: group must be 0..1000000000").arg(i); return false; }   // room for new ids
         if (!(c.speed > 0)) { err = QString("clips[%1]: speed must be greater than 0").arg(i); return false; }
         if (c.out < c.in) { err = QString("clips[%1]: out is before in").arg(i); return false; }
     }

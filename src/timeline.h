@@ -69,6 +69,9 @@ public:
     bool splitAllAtPlayhead();                    // every clip on an unlocked track under the playhead
     bool trimToPlayhead(bool left);               // selected clips (else the Main clip under the playhead): drop the part left / right of it; Main closes the gap when the magnet is on
     bool tooClose() const { return refusedClose; }   // after a false from the two above: the playhead was on a clip, less than a frame from its edge
+    bool toggleSelected();                        // selected clips off, or all on when none of them is on
+    bool groupSelected();                         // two or more clips into one group
+    bool ungroupSelected();
     bool nudgeSelected(int frames);
     bool moveSelectedTracks(int up);              // +1 = one row up, -1 = one row down; kinds, locks and overlaps respected
     bool volumeStep(double db);                   // selected video / audio clips, keyframes included
@@ -88,7 +91,7 @@ public:
     bool hasRange() const { return tl->rangeIn >= 0 || tl->rangeOut >= 0; }
     std::pair<double, double> range() const;      // lo <= hi, inside 0..duration
     // Adds a clip at c.start on c.track when the kind fits and the track is unlocked; a taken slot
-    // moves it to the track end. No commit: the caller owns the undo step.
+    // moves it to the track end, a grouped clip to a free track instead (it stays in sync with its group). No commit: the caller owns the undo step.
     bool addClip(Clip c);
 
     std::function<void(Timeline before)> commit;   // undo snapshot after an edit
@@ -96,6 +99,7 @@ public:
 signals:
     void seekRequested(double t, bool exact);
     void edited();
+    void clipMenuRequested(QPoint globalPos);   // right click on a clip, which is selected now
     void selectionChanged(int index);   // click, delete, undo; -1 = nothing
     void zoomChanged(double pixelsPerSecond);   // any zoom: wheel, keys, fit, setZoom
     void filesDropped(const QStringList& paths);   // files/folders from Explorer
@@ -131,6 +135,8 @@ private:
     void zoomAt(double factor, double x);
     void setSel(std::vector<int> v, int primary = -1);
     std::vector<int> editable() const;            // selection without stale or locked clips
+    std::vector<int> withGroups(std::vector<int> v) const;   // v plus the unlocked members of its groups, sorted
+    bool oneGroup() const;                        // the selection is a single group
     bool onClip(const Clip& c) const;
     void finish(Timeline& before);                // commit + notify
     void headerClick(QPointF pos);

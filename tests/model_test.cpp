@@ -83,7 +83,7 @@ int main() {
     v.in = 1; v.speed = 2; v.volume = 0.5; v.fadeIn = 0.3; v.fadeOut = 0.4;
     d.clips.push_back(v);
     int ai = d.detachAudio(0);
-    CHECK(ai == 1 && d.clips[0].muted && !d.clips[1].muted);
+    CHECK(ai == 1 && d.clips[0].muted && !d.clips[1].muted && d.clips[0].group == 0 && d.clips[1].group == 0);
     const Clip& au = d.clips[ai];
     CHECK(au.kind == ClipKind::Audio && au.track == 3 && au.path == "v" && au.in == 1 && au.out == 8);
     CHECK(au.start == 3 && au.speed == 2 && au.volume == 0.5 && au.fadeIn == 0.3 && au.fadeOut == 0.4);
@@ -275,6 +275,78 @@ int main() {
         CHECK(s.clips[0].anim.in == Anim::Fade && s.clips[0].anim.out == Anim::None);
         CHECK(s.clips[1].anim.in == Anim::None && s.clips[1].anim.out == Anim::Zoom);
         CHECK(eq(animate(s.clips[1], id, 4, &rv).opacity, 1) && eq(animate(s.clips[0], id, 3.99, &rv).opacity, 1));   // nothing replays at the cut
+    }
+
+    {   // a disabled clip is not in the picture but keeps its place
+        Timeline t;
+        t.clips = {Clip::media(ClipKind::Video, "a", 4, 0, 0), Clip::media(ClipKind::Video, "b", 4, 0, 1)};
+        t.clips[1].enabled = false;
+        CHECK(t.visualStackAt(1) == std::vector<int>{0} && t.topClipAt(1) == 0);
+        CHECK(t.clipAt(1, 1) == 1 && t.overlaps(1, 1, 2, -1));
+        t.clips[0].enabled = false;
+        CHECK(t.topClipAt(1) == -1 && t.duration() == 4);
+        CHECK(t.split(0, 2) && !t.clips[2].enabled);
+    }
+    // groups: two linked pairs, video on Main and its audio on track 3
+    const auto pairs = [] {
+        Timeline t;
+        t.clips = {Clip::media(ClipKind::Video, "a", 4, 0, 0), Clip::media(ClipKind::Audio, "a", 4, 0, 3),
+                   Clip::media(ClipKind::Video, "b", 4, 4, 0), Clip::media(ClipKind::Audio, "b", 4, 4, 3)};
+        t.clips[0].group = t.clips[1].group = 1;
+        t.clips[2].group = t.clips[3].group = 2;
+        return t;
+    };
+    {   // split: the right halves and the members behind the cut form a new group
+        Timeline t = pairs();
+        t.clips.push_back(Clip::media(ClipKind::Image, "later", 0, 10, 1));
+        t.clips[4].group = 1;
+        CHECK(t.splitLinked(1, 1.5) && t.clips.size() == 7);
+        CHECK(t.clips[0].group == 1 && t.clips[1].group == 1 && t.clips[0].length() == 1.5 && t.clips[1].length() == 1.5);
+        CHECK(t.clips[5].group == 3 && t.clips[6].group == 3 && t.clips[4].group == 3 && t.clips[5].start == 1.5 && t.clips[6].start == 1.5);
+        CHECK(t.clips[2].group == 2 && t.clips[2].length() == 4);
+        CHECK(!t.splitLinked(0, 0.01) && t.clips.size() == 7);
+        t = pairs();                                   // a locked partner is not cut and keeps its group
+        t.tracks[3].locked = true;
+        CHECK(t.splitLinked(0, 1) && t.clips.size() == 5 && t.clips[1].length() == 4 && t.clips[1].group == 1 && t.clips[4].group == 3);
+    }
+    {   // copies get their own groups
+        Timeline t = pairs();
+        for (int i = 0; i < 4; ++i) t.clips.push_back(t.clips[i]);
+        t.clips.push_back(Clip::media(ClipKind::Video, "x", 1, 20, 0));
+        t.regroup(4);
+        CHECK(t.clips[4].group == 3 && t.clips[5].group == 3 && t.clips[6].group == 4 && t.clips[7].group == 4);
+        CHECK(t.clips[0].group == 1 && t.clips[2].group == 2 && t.clips[8].group == 0);
+    }
+    {   // packing Main takes the partners along
+        Timeline t = pairs();
+        t.clips.erase(t.clips.begin(), t.clips.begin() + 2);
+        CHECK(t.packMain() && t.clips[0].start == 0 && t.clips[1].start == 0);
+        t = pairs();
+        t.tracks[3].locked = true;                     // a locked partner stays
+        t.clips.erase(t.clips.begin());
+        CHECK(t.packMain() && t.clips[1].start == 0 && t.clips[2].start == 4);
+        t = pairs();                                   // the partner starts 1 s before its video: that second is cut off at 0
+        t.clips.erase(t.clips.begin(), t.clips.begin() + 2);
+        t.clips[1].start = 3;
+        CHECK(t.packMain() && t.clips[1].start == 0 && t.clips[1].in == 1 && t.clips[1].out == 4 && t.clips.size() == 2);
+        t = pairs();                                   // a partner that would end before 0 stops there
+        t.clips.erase(t.clips.begin(), t.clips.begin() + 2);
+        t.clips[1].start = 0; t.clips[1].out = 2;
+        CHECK(t.packMain() && t.clips[1].start == 0 && t.clips[1].length() == 2);
+        t = pairs();                                   // its slot is taken by an ungrouped clip: next audio track
+        t.clips[1].group = 0;
+        t.clips.erase(t.clips.begin());
+        CHECK(t.packMain() && t.clips[0].start == 0 && t.clips[0].track == 3 && t.clips[2].start == 0 && t.clips[2].track == 4);
+        t = pairs();                                   // both on Main: each keeps its packed place
+        t.clips[2].group = 1;
+        t.clips[0].out = 3;
+        CHECK(t.packMain() && t.clips[2].start == 3 && t.clips[1].start == 0);
+    }
+    {   // freeze frame: linked sound pauses with the picture, and the later pair follows
+        Timeline t = pairs();
+        CHECK(t.freezeFrame(0, 1) && t.clips.size() == 7);
+        CHECK(t.clips[1].end() == 1 && t.clips[2].start == 6 && t.clips[3].start == 6);
+        CHECK(t.clips[4].start == 3 && t.clips[5].start == 3 && t.clips[5].kind == ClipKind::Audio && t.clips[4].group == t.clips[5].group);
     }
 
     std::puts("model_test OK");

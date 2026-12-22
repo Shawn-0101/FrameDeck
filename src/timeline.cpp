@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iterator>
+#include <set>
 
 static const char* kMime = "application/x-framedeck-media";
 
@@ -207,10 +208,25 @@ void TimelineView::scrubTo(double x, bool exact) {
     emit seekRequested(ph, exact);
 }
 
-void TimelineView::setSel(std::vector<int> v, int primary) {
+std::vector<int> TimelineView::withGroups(std::vector<int> v) const {
+    std::set<int> groups;
+    for (int i : v) if (i >= 0 && i < int(tl->clips.size()) && tl->clips[i].group) groups.insert(tl->clips[i].group);
+    if (!groups.empty())
+        for (size_t i = 0; i < tl->clips.size(); ++i)
+            if (groups.count(tl->clips[i].group) && !tl->tracks[tl->clips[i].track].locked) v.push_back(int(i));
     std::sort(v.begin(), v.end());
     v.erase(std::unique(v.begin(), v.end()), v.end());
-    selv = std::move(v);
+    return v;
+}
+
+bool TimelineView::oneGroup() const {
+    if (sel < 0 || sel >= int(tl->clips.size()) || !tl->clips[sel].group) return false;
+    return std::all_of(selv.begin(), selv.end(), [this](int i) { return i < int(tl->clips.size()) && tl->clips[i].group == tl->clips[sel].group; });
+}
+
+void TimelineView::setSel(std::vector<int> v, int primary) {
+    if (primary < 0 && !v.empty()) primary = *std::max_element(v.begin(), v.end());   // not a group member added below
+    selv = withGroups(std::move(v));
     sel = std::binary_search(selv.begin(), selv.end(), primary) ? primary : selv.empty() ? -1 : selv.back();
     setMinimumHeight(R + H * tl->trackCount() + 56);   // an undo may have changed the track count
     update();
@@ -278,7 +294,10 @@ void TimelineView::rippleDeleteSelected() {
     std::vector<int> ids = editable();
     if (ids.empty()) return;
     Timeline b = *tl;
+    std::vector<double> was;
+    for (size_t i = 0; i < b.clips.size(); ++i) if (!std::binary_search(ids.begin(), ids.end(), int(i))) was.push_back(b.clips[i].start);
     for (auto it = ids.rbegin(); it != ids.rend(); ++it) tl->rippleDelete(*it);
+    tl->syncGroups(was);
     setSel({});
     finish(b);
 }
@@ -296,7 +315,10 @@ bool TimelineView::addClip(Clip c) {
     if (c.track < 0 || c.track >= tl->trackCount() || tl->tracks[c.track].locked ||
         (tl->tracks[c.track].kind == TrackKind::Visual) != c.visual()) return false;
     const bool packed = tl->magnetMain && c.track == 0;      // Main packs itself: a taken slot is an insert
-    if (!packed && tl->overlaps(c.track, c.start, c.end(), -1)) c.start = tl->trackEnd(c.track);
+    if (!packed && tl->overlaps(c.track, c.start, c.end(), -1)) {
+        if (c.group) c.track = tl->freeTrack(tl->tracks[c.track].kind, c.visual() ? 1 : 0, c.start, c.end());
+        else c.start = tl->trackEnd(c.track);
+    }
     tl->clips.push_back(c);
     return true;
 }
@@ -307,6 +329,7 @@ void TimelineView::paste() {
     size_t first = tl->clips.size();
     for (Clip c : clipboard) { c.start += ph; addClip(c); }
     if (tl->clips.size() == first) return;
+    tl->regroup(first);
     if (tl->magnetMain) tl->packMain();
     std::vector<int> added;
     for (size_t i = first; i < tl->clips.size(); ++i) added.push_back(int(i));
@@ -325,6 +348,7 @@ void TimelineView::duplicateSelected() {
     size_t first = tl->clips.size();
     for (const Clip& c : copies) addClip(c);
     if (tl->clips.size() == first) return;
+    tl->regroup(first);
     if (tl->magnetMain) tl->packMain();
     std::vector<int> added;
     for (size_t i = first; i < tl->clips.size(); ++i) added.push_back(int(i));
@@ -358,7 +382,7 @@ bool TimelineView::splitAllAtPlayhead() {
     for (size_t i = 0, n = tl->clips.size(); i < n; ++i) {    // split() appends: only the clips that were here
         if (tl->tracks[tl->clips[i].track].locked) continue;
         const bool on = onClip(tl->clips[i]);
-        if (tl->split(int(i), ph)) any = true; else refusedClose |= on;
+        if (tl->splitLinked(int(i), ph)) any = true; else refusedClose |= on;
     }
     if (!any) return false;
     finish(b);
@@ -366,7 +390,7 @@ bool TimelineView::splitAllAtPlayhead() {
 }
 
 bool TimelineView::trimToPlayhead(bool left) {
-    const std::vector<int> ids = selv.empty() ? std::vector<int>{tl->clipAt(0, ph)} : editable();
+    const std::vector<int> ids = selv.empty() ? withGroups({tl->clipAt(0, ph)}) : editable();
     Timeline b = *tl;
     bool any = false;
     refusedClose = false;
@@ -385,6 +409,35 @@ bool TimelineView::trimToPlayhead(bool left) {
 static bool sameStarts(const Timeline& a, const Timeline& b) {
     for (size_t i = 0; i < a.clips.size(); ++i)
         if (std::abs(a.clips[i].start - b.clips[i].start) > 1e-9 || a.clips[i].track != b.clips[i].track) return false;
+    return true;
+}
+
+bool TimelineView::toggleSelected() {
+    const std::vector<int> ids = editable();
+    if (ids.empty()) return false;
+    Timeline b = *tl;
+    const bool on = std::none_of(ids.begin(), ids.end(), [this](int i) { return tl->clips[i].enabled; });
+    for (int i : ids) tl->clips[i].enabled = on;
+    finish(b);
+    return true;
+}
+
+bool TimelineView::groupSelected() {
+    const std::vector<int> ids = editable();
+    if (ids.size() < 2 || oneGroup()) return false;
+    Timeline b = *tl;
+    const int g = tl->newGroup();
+    for (int i : ids) tl->clips[i].group = g;
+    finish(b);
+    return true;
+}
+
+bool TimelineView::ungroupSelected() {
+    const std::vector<int> ids = editable();
+    if (std::none_of(ids.begin(), ids.end(), [this](int i) { return tl->clips[i].group; })) return false;
+    Timeline b = *tl;
+    for (int i : ids) tl->clips[i].group = 0;
+    finish(b);
     return true;
 }
 
@@ -407,7 +460,7 @@ bool TimelineView::nudgeSelected(int frames) {
 }
 
 bool TimelineView::moveSelectedTracks(int up) {
-    const std::vector<int> ids = editable(), ord = order();
+    const std::vector<int> ids = oneGroup() ? std::vector<int>{sel} : editable(), ord = order();   // video and audio cannot go the same way
     if (ids.empty()) return false;
     Timeline b = *tl;
     for (int i : ids) {
@@ -687,7 +740,7 @@ void TimelineView::paintStatic(QPainter& p) {
         const QColor kc = kindColor(c.kind);
 
         p.save();
-        p.setOpacity(locked ? 0.5 : 1);
+        p.setOpacity(!c.enabled ? 0.3 : locked ? 0.5 : 1);
         p.setClipPath(body);
         p.fillRect(r, isSel ? kc.lighter(125) : kc);
         const bool video = c.kind == ClipKind::Video;
@@ -907,6 +960,11 @@ void TimelineView::mousePressEvent(QMouseEvent* e) {
             Timeline b = *tl;
             tl->markers.erase(tl->markers.begin() + m);
             finish(b);
+        } else if (const int tr = trackAtY(int(pos.y())); tr >= 0 && !tl->tracks[tr].locked) {
+            const int hit = clipAtPos(tr, pos.x());
+            if (hit < 0) return;
+            setSel(std::binary_search(selv.begin(), selv.end(), hit) ? selv : std::vector<int>{hit}, hit);
+            emit clipMenuRequested(e->globalPosition().toPoint());
         }
         return;
     }
@@ -923,7 +981,7 @@ void TimelineView::mousePressEvent(QMouseEvent* e) {
     if (bladeOn) {                                // blade: a click on a clip cuts it there, nothing else
         if (hit >= 0) {
             Timeline b = *tl;
-            if (tl->split(hit, snap(xToT(pos.x())))) finish(b);
+            if (tl->splitLinked(hit, snap(xToT(pos.x())))) finish(b);
             else theme::toast(window(), "Too close to the clip edge");
         }
         return;
@@ -939,8 +997,10 @@ void TimelineView::mousePressEvent(QMouseEvent* e) {
     }
     if (ctrl) {
         std::vector<int> v = selv;
-        auto it = std::find(v.begin(), v.end(), hit);
-        if (it != v.end()) v.erase(it); else v.push_back(hit);
+        if (std::binary_search(v.begin(), v.end(), hit)) {
+            const std::vector<int> off = withGroups({hit});
+            v.erase(std::remove_if(v.begin(), v.end(), [&](int i) { return std::binary_search(off.begin(), off.end(), i); }), v.end());
+        } else v.push_back(hit);
         setSel(v, hit);
         return;
     }
@@ -955,6 +1015,12 @@ void TimelineView::mousePressEvent(QMouseEvent* e) {
     drag = pos.x() - x0 < 7 ? TrimL : x1 - pos.x() < 7 ? TrimR : Move;
     if (drag != Move) setSel({hit});
     dragIds = selv;
+    if (drag != Move)                             // partners from the same file that share the edge are trimmed with it
+        dragIds.erase(std::remove_if(dragIds.begin(), dragIds.end(), [&](int i) {
+            const Clip& c = tl->clips[i];
+            return i != hit && (c.path.isEmpty() || c.path != orig.path ||
+                                std::abs(drag == TrimL ? c.start - orig.start : c.end() - orig.end()) > 1e-6);
+        }), dragIds.end());
     origs.clear();
     for (int i : dragIds) origs.push_back(tl->clips[i]);
     grabOff = xToT(pos.x()) - orig.start;
@@ -1005,21 +1071,23 @@ void TimelineView::mouseMoveEvent(QMouseEvent* e) {
         for (const Clip& o : origs) lo = std::min(lo, o.start);
         double dt = std::max(s - orig.start, -lo);   // the group keeps its offsets and stays right of 0
         for (size_t k = 0; k < dragIds.size(); ++k) tl->clips[dragIds[k]].start = origs[k].start + dt;
-        if (dragIds.size() == 1) {                   // track change only for a single clip, kind must fit
+        if (dragIds.size() == 1 || oneGroup()) {     // track change only for the pressed clip, kind must fit
             Clip& c = tl->clips[prim];
             int tr = trackAtY(int(pos.y()));
             bool ok = tr >= 0 && !tl->tracks[tr].locked && (tl->tracks[tr].kind == TrackKind::Visual) == c.visual();
             c.track = ok ? tr : orig.track;
         }
-    } else if (drag == TrimL) {
-        Clip& c = tl->clips[prim];
+    } else if (drag == TrimL) for (size_t k = 0; k < dragIds.size(); ++k) {
+        const Clip& orig = origs[k];
+        Clip& c = tl->clips[dragIds[k]];
         // a reversed clip shows the end of its range first: its left edge trims `out`
         double lo = std::max(0.0, orig.reversed ? orig.start - (orig.srcDur - orig.out) : orig.start - orig.in);
         double s = std::clamp(snap(t), lo, std::max(lo, orig.end() - 0.1));
         if (orig.reversed) c.out = orig.out - (s - orig.start); else c.in = orig.in + (s - orig.start);
         c.start = s;
-    } else if (drag == TrimR) {
-        Clip& c = tl->clips[prim];
+    } else if (drag == TrimR) for (size_t k = 0; k < dragIds.size(); ++k) {
+        const Clip& orig = origs[k];
+        Clip& c = tl->clips[dragIds[k]];
         double lo = orig.start + 0.1;
         double e2 = std::clamp(snap(t), lo, std::max(lo, orig.start + (orig.reversed ? orig.out : orig.srcDur - orig.in)));
         if (orig.reversed) c.in = orig.out - (e2 - orig.start); else c.out = orig.in + (e2 - orig.start);
@@ -1043,10 +1111,12 @@ void TimelineView::mouseReleaseEvent(QMouseEvent* e) {
         band = QRect();
         update();
     } else if (drag != None && changed) {
+        std::set<int> onMain;                     // groups dragged along Main: packing places their partners
+        for (int i : dragIds) if (tl->magnetMain && tl->clips[i].track == 0 && tl->clips[i].group) onMain.insert(tl->clips[i].group);
         bool bad = false;
         for (int i : dragIds) {
             const Clip& c = tl->clips[i];
-            bad |= !(tl->magnetMain && c.track == 0) && tl->overlaps(c.track, c.start, c.end(), i);   // no overlaps on one track; Main reorders instead
+            bad |= !(tl->magnetMain && c.track == 0) && !onMain.count(c.group) && tl->overlaps(c.track, c.start, c.end(), i);   // no overlaps on one track; Main reorders instead
         }
         if (bad) for (size_t k = 0; k < dragIds.size(); ++k) tl->clips[dragIds[k]] = origs[k];
         else {
@@ -1056,6 +1126,7 @@ void TimelineView::mouseReleaseEvent(QMouseEvent* e) {
                 packAndGlide(from);
             }
             if (commit) commit(std::move(before));
+            setMinimumHeight(R + H * tl->trackCount() + 56);   // a partner may have got a new track
         }
         emit edited();
         update();
@@ -1147,7 +1218,9 @@ void TimelineView::dropEvent(QDropEvent* e) {
         if (insert) {
             double len = 0;
             for (size_t k = n0; k < tl->clips.size(); ++k) if (tl->clips[k].track == 0) { len += tl->clips[k].length(); from[k] = dropT; }
+            const std::vector<double> was = tl->starts();
             for (size_t k = 0; k < n0; ++k) if (tl->clips[k].track == 0 && tl->clips[k].start >= ins - 1e-6) tl->clips[k].start += len;
+            tl->syncGroups(was);
         }
         if (tl->magnetMain) packAndGlide(from);
         finish(old);
