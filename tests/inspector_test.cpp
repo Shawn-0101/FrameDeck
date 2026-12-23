@@ -62,6 +62,7 @@ int main(int argc, char** argv) {
     CHECK(tl.clips[0].muted && commits == 5);
 
     // speed: overlap refused, valid change accepted
+    tl.magnetMain = false;                               // a packed Main track makes room instead
     FIND(sp, QDoubleSpinBox, "speedSpin");
     sp->setValue(0.5);                                   // 20 s long, next clip starts at 10 s
     NEAR(tl.clips[0].speed, 1);

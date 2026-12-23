@@ -260,6 +260,44 @@ int main(int argc, char** argv) {
 
     { Clip st = w; st.still = true; st.out = 2; mixAt(tlWith({st}), 0); CHECK(peak(o, 0, N) == 0); }   // still clips are silent
 
+    // ---- compound clips and speed curves
+    {
+        Timeline plain;
+        plain.linkMain = false;
+        Clip v0 = v; v0.start = 0.2;
+        plain.clips = {v0, w};
+        Timeline comp = plain;
+        CHECK(comp.makeCompound({0, 1}) == 0 && comp.clips.size() == 1);
+        std::vector<float> a(48000 * 2), b(48000 * 2);
+        AudioMixer m1, m2;
+        m1.setTimeline(std::make_shared<const Timeline>(plain));
+        m2.setTimeline(std::make_shared<const Timeline>(comp));
+        m1.mix(0.1, a.data(), 48000);
+        m2.mix(0.1, b.data(), 48000);
+        double worst = 0;
+        for (size_t i = 0; i < a.size(); ++i) worst = std::max(worst, double(std::fabs(a[i] - b[i])));
+        NEAR(worst, 0, 1e-4);
+        comp.clips[0].volume = 0.5;
+        m2.setTimeline(std::make_shared<const Timeline>(comp));
+        m2.mix(0.1, b.data(), 48000);
+        NEAR(rms(b, 9600, 38000), rms(a, 9600, 38000) / 2, 0.005);
+
+        Clip c = w;                                            // 1 kHz tone: speed 1 to 3 over its 2 s
+        c.curve = {{0, 1}, {2, 3}};
+        AudioMixer m3;
+        m3.setTimeline(tlWith({c}));
+        const int n = int(c.length() * kAudioRate);
+        std::vector<float> s(size_t(n) * 2);
+        m3.mix(0, s.data(), n);
+        const auto pitch = [&](int from, int len) { int k = 0; for (int i = from + 1; i < from + len; ++i) k += (s[size_t(i) * 2] >= 0) != (s[size_t(i - 1) * 2] >= 0); return k / 2.0 / len * kAudioRate; };
+        NEAR(pitch(0, 2400), 1000 * c.speedAt(0.025), 60);
+        NEAR(pitch(n / 2, 2400), 1000 * c.speedAt((n / 2 + 1200.0) / kAudioRate), 60);
+        NEAR(pitch(n - 2400, 2400), 1000 * c.speedAt(c.length() - 0.025), 80);
+        double jump = 0;                                       // no clicks where the blocks meet
+        for (int i = 1; i < n - 10; ++i) jump = std::max(jump, double(std::fabs(s[size_t(i) * 2] - s[size_t(i - 1) * 2])));
+        CHECK(jump < 0.5 * 2 * 3.1416 * 3000 / kAudioRate * 1.4);
+    }
+
     // ---- other speeds and backwards
     {
         AudioMixer m;

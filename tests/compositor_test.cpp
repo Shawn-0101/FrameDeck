@@ -439,6 +439,50 @@ int main(int argc, char** argv) {
     ExportSettings sw = s; sw.path = clips + "clip01.mp4";
     CHECK(!exportTimeline(e, sw, [](double) {}, cancel).isEmpty());
 
+    // adjustment layers: like the same colours on each clip; a mask and the strength limit it
+    {
+        Timeline a = canvas();
+        a.background = QColor(100, 100, 100);
+        a.clips = {vid("orange", 2, 0, 0)};
+        Timeline own = a;
+        const int k = a.addAdjustment(0);
+        CHECK(draw(a) == draw(own));                        // nothing set, nothing changed
+        a.clips[k].color.saturation = 0; a.clips[k].fx.vignette = 0.5;
+        own.clips[0].color.saturation = 0; own.clips[0].fx.vignette = 0.5;
+        const QImage x = draw(a), y = draw(own), plain = draw([&] { Timeline t = a; t.clips.pop_back(); return t; }());
+        for (QPoint p : {QPoint(80, 45), QPoint(5, 5), QPoint(150, 80)}) CHECK(near(x.pixel(p), qRed(y.pixel(p)), qGreen(y.pixel(p)), qBlue(y.pixel(p)), 2));
+        CHECK(x != plain);
+        a.clips[k].fx.vignette = 0; a.clips[k].tf.opacity = 0.5;
+        const QRgb h = draw(a).pixel(80, 45), g = qRgb(qRed(y.pixel(80, 45)), 0, 0), o = plain.pixel(80, 45);
+        (void)g;
+        CHECK(qRed(h) < qRed(o) && qRed(h) > qGreen(h) && qBlue(h) > qBlue(o));
+        a.clips[k].tf.opacity = 1; a.clips[k].mask.shape = MaskShape::Rect; a.clips[k].mask.w = a.clips[k].mask.h = 0.4;
+        CHECK(draw(a).pixel(5, 5) == o && draw(a).pixel(80, 45) != o);
+        a.clips[k].start = 1;
+        CHECK(draw(a) == plain);
+    }
+
+    // compound clips look like their parts, let the rest show through, and can be scaled as one
+    {
+        Timeline a = canvas();
+        a.linkMain = false;
+        a.clips = {vid("blue", 4, 0, 0), vid("red", 2, 0, 1), vid("white", 2, 0, 2)};
+        a.clips[1].tf.scale = 0.5; a.clips[2].tf.scale = 0.2; a.clips[2].tf.x = 0.3;
+        const QImage flat = draw(a);
+        const int k = a.makeCompound({1, 2});
+        CHECK(k == 1);
+        const QImage c = draw(a);
+        int off = 0;
+        for (int y = 0; y < 90; ++y) for (int x = 0; x < 160; ++x) off += !near(c.pixel(x, y), qRed(flat.pixel(x, y)), qGreen(flat.pixel(x, y)), qBlue(flat.pixel(x, y)), 6);
+        CHECK(off < 40);                                    // only edge pixels differ
+        a.clips[k].tf.scale = 0.5;
+        const QImage half = draw(a);
+        CHECK(near(half.pixel(80, 45), 255, 0, 0) && near(half.pixel(80, 45 - 16), 0, 0, 255) && near(half.pixel(104, 45), 255, 255, 255));
+        CHECK(near(draw(a, 3).pixel(80, 45), 0, 0, 255));
+        a.clips[k].color.saturation = 0;
+        CHECK(qRed(draw(a).pixel(80, 45)) == qGreen(draw(a).pixel(80, 45)));
+    }
+
     // sound only and GIF
     for (const char* name : {"fmt.mp3", "fmt.wav", "fmt.gif"}) {
         ExportSettings f = s;

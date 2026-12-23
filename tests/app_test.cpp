@@ -564,13 +564,13 @@ int main(int argc, char** argv) {
         setup();
         tv->setSelected(1);
         AppTestAccess::seek(mw, 1.0);
-        AppTestAccess::keys(mw).setKeys("split", {QKeySequence("Alt+G")});
-        CHECK(mw.findChild<QAction*>("split")->toolTip().contains("Alt+G"));
+        AppTestAccess::keys(mw).setKeys("split", {QKeySequence("Alt+Q")});
+        CHECK(mw.findChild<QAction*>("split")->toolTip().contains("Alt+Q"));
         press(Qt::Key_B, Qt::ControlModifier);
         CHECK(tl.clips.size() == 3);
-        press(Qt::Key_G, Qt::AltModifier);
+        press(Qt::Key_Q, Qt::AltModifier);
         CHECK(tl.clips.size() == 4);
-        CHECK(Keymap(kd).keys("split") == QList<QKeySequence>{QKeySequence("Alt+G")});
+        CHECK(Keymap(kd).keys("split") == QList<QKeySequence>{QKeySequence("Alt+Q")});
         AppTestAccess::keys(mw).reset("split");
         AppTestAccess::seek(mw, 2.0);
         press(Qt::Key_B, Qt::ControlModifier);
@@ -597,10 +597,10 @@ int main(int argc, char** argv) {
             QTest::keyClick(c, k, m);
         };
         CHECK(chip("split", 0) && chip("split", 0)->text() == "Ctrl+B" && chip("split", 1)->text() == "+");
-        rebind("split", 0, Qt::Key_G, Qt::AltModifier);
-        CHECK(km.keys("split") == QList<QKeySequence>{QKeySequence("Alt+G")});
+        rebind("split", 0, Qt::Key_Q, Qt::AltModifier);
+        CHECK(km.keys("split") == QList<QKeySequence>{QKeySequence("Alt+Q")});
         rebind("split", 0, Qt::Key_Q, {});                       // taken by "Delete left of playhead"
-        CHECK(km.keys("split") == QList<QKeySequence>{QKeySequence("Alt+G")});
+        CHECK(km.keys("split") == QList<QKeySequence>{QKeySequence("Alt+Q")});
         auto* msg = d.findChild<QLabel*>("conflict");
         CHECK(msg && msg->text().contains("Delete left of playhead") && msg->text().contains("Replace?"));
         QTest::mouseClick(d.findChild<QPushButton*>("replace"), Qt::LeftButton);

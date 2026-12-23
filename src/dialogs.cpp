@@ -38,30 +38,6 @@ double prevCut(const Timeline& tl, double t) {
     return best;
 }
 
-Timeline cropToRange(const Timeline& src, double in, double out) {
-    Timeline t = src;
-    t.rangeIn = t.rangeOut = -1;
-    if (out <= in) { t.clips.clear(); t.markers.clear(); return t; }
-    constexpr double eps = 1e-6;
-    for (size_t i = t.clips.size(); i-- > 0;) {          // from the back: erasing keeps the lower indexes
-        const Clip& c = t.clips[i];
-        if (std::min(c.end(), out) - std::max(c.start, in) < 1 / t.fps - 1e-9) { t.clips.erase(t.clips.begin() + i); continue; }
-        const bool cutLeft = c.start < in - eps, cutRight = c.end() > out + eps;
-        if (cutLeft) t.trim(int(i), in, true, eps);
-        if (cutRight) t.trim(int(i), out, false, eps);
-        Clip& k = t.clips[i];                            // what was cut off must not play again at the new edge
-        if (cutLeft) { k.anim.in = Anim::None; k.fadeIn = 0; k.transition = Transition::None; }
-        if (cutRight) { k.anim.out = Anim::None; k.fadeOut = 0; }
-    }
-    for (Clip& c : t.clips) c.start = std::max(0.0, c.start - in);
-    for (size_t i = 0; i < t.clips.size(); ++i)
-        if (t.clips[i].transition != Transition::None && t.prevAdjacent(int(i)) < 0) t.clips[i].transition = Transition::None;
-    std::vector<Marker> m;
-    for (const Marker& x : t.markers) if (x.t >= in && x.t <= out) m.emplace_back(x.t - in, x.color);
-    t.markers = m;
-    return t;
-}
-
 ExportDialog::ExportDialog(const Timeline& timeline, const QString& path, QWidget* parent, std::pair<double, double> r)
     : QDialog(parent), tl(timeline), range(r) {
     setWindowTitle("Export video");

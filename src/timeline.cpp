@@ -27,6 +27,8 @@ static QColor kindColor(ClipKind k) {
         case ClipKind::Video: return theme::clipVideo;
         case ClipKind::Image: return theme::clipImage;
         case ClipKind::Audio: return theme::clipAudio;
+        case ClipKind::Adjust: return theme::clipAdjust;
+        case ClipKind::Compound: return theme::clipCompound;
         default: return theme::clipText;
     }
 }
@@ -483,6 +485,39 @@ bool TimelineView::canUngroup() const {
     return std::any_of(ids.begin(), ids.end(), [this](int i) { return tl->clips[i].group; });
 }
 
+bool TimelineView::compoundSelected() {
+    Timeline b = *tl;
+    const int i = tl->makeCompound(editable());
+    if (i < 0) return false;
+    if (tl->magnetMain) tl->packMain();
+    setSel({i});
+    finish(b);
+    reveal(i);
+    return true;
+}
+
+bool TimelineView::breakSelected() {
+    if (sel < 0 || sel >= int(tl->clips.size())) return false;
+    Timeline b = *tl;
+    const size_t first = tl->clips.size() - 1;
+    if (!tl->breakCompound(sel)) return false;
+    if (tl->magnetMain) tl->packMain();
+    std::vector<int> parts;
+    for (size_t i = first; i < tl->clips.size(); ++i) parts.push_back(int(i));
+    setSel(parts);
+    finish(b);
+    return true;
+}
+
+int TimelineView::addAdjustment() {
+    Timeline b = *tl;
+    const int i = tl->addAdjustment(ph);
+    setSel({i});
+    finish(b);
+    reveal(i);
+    return i;
+}
+
 bool TimelineView::groupSelected() {
     if (!canGroup()) return false;
     const std::vector<int> ids = editable();
@@ -563,7 +598,7 @@ bool TimelineView::volumeStep(double db) {
     bool found = false;
     for (int i : editable()) {
         Clip& c = tl->clips[i];
-        if (c.kind != ClipKind::Video && c.kind != ClipKind::Audio) continue;
+        if (c.kind != ClipKind::Video && c.kind != ClipKind::Audio && c.kind != ClipKind::Compound) continue;
         found = true;
         scale(c.volume);
         for (Keyframe& k : c.keys) scale(k.volume);
@@ -600,7 +635,7 @@ bool TimelineView::slowZoom() {
     };
     std::vector<int> ids;
     for (int i : editable())
-        if (const Clip& c = tl->clips[i]; (c.kind == ClipKind::Video || c.kind == ClipKind::Image) && now(c) >= 0) ids.push_back(i);
+        if (const Clip& c = tl->clips[i]; (c.kind == ClipKind::Video || c.kind == ClipKind::Image || c.kind == ClipKind::Compound) && now(c) >= 0) ids.push_back(i);
     if (ids.empty()) return false;
     Timeline b = *tl;
     const int next = (now(tl->clips[ids[0]]) + 1) % 3;
@@ -855,10 +890,9 @@ void TimelineView::paintStatic(QPainter& p) {
             const int xa = std::max(r.left() + 1, HDR), xb = std::min(r.right(), width());
             if (!pk.empty() && !audio) p.fillRect(QRect(xa, r.top() + r.height() / 2, xb - xa, r.height() / 2 - 1), theme::withAlpha(theme::bg0, 110));
             p.setPen(theme::withAlpha(theme::t0, 190));
-            const double span = c.speed / pps;                       // source seconds per pixel
             std::vector<QLine> bars;
             for (int x = xa; x < xb && !pk.empty(); ++x) {
-                const double s = c.reversed ? c.out - (xToT(x) - sx) * c.speed - span : c.in + (xToT(x) - sx) * c.speed;
+                const double at = c.start + xToT(x) - sx, a = c.origAt(at), b = c.origAt(at + 1 / pps), s = std::min(a, b), span = std::abs(b - a);
                 const int i0 = std::max(0, int(s * 100)), i1 = std::min(int(pk.size()) - 1, int((s + span) * 100));
                 float m = 0;
                 for (int k = i0; k <= i1; k += std::max(1, (i1 - i0) / 8)) m = std::max(m, pk[k]);   // at most ~9 reads per pixel
@@ -867,13 +901,14 @@ void TimelineView::paintStatic(QPainter& p) {
             }
             p.drawLines(bars.data(), int(bars.size()));              // one batch; antialiased so bars stay even at any scale
         }
-        if (c.kind == ClipKind::Text && r.width() > 20) {
+        const QString words = c.kind == ClipKind::Text ? c.text : c.kind == ClipKind::Adjust ? "Adjustment" : c.kind == ClipKind::Compound ? "Compound clip" : "";
+        if (!words.isEmpty() && r.width() > 20) {
             QFont f = normal;
             f.setBold(true);
             f.setPixelSize(15);
             p.setFont(f);
             p.setPen(theme::t0);
-            p.drawText(r.adjusted(8, 4, -8, -16), Qt::AlignLeft | Qt::AlignVCenter, p.fontMetrics().elidedText(c.text, Qt::ElideRight, r.width() - 16));
+            p.drawText(r.adjusted(8, 4, -8, -16), Qt::AlignLeft | Qt::AlignVCenter, p.fontMetrics().elidedText(words, Qt::ElideRight, r.width() - 16));
             p.setFont(normal);
         }
         p.fillRect(QRect(r.left(), r.top(), r.width(), 2), kc.lighter(170));   // kind bar
@@ -891,7 +926,7 @@ void TimelineView::paintStatic(QPainter& p) {
             g.setColorAt(0, theme::withAlpha(Qt::black, 0));
             g.setColorAt(1, theme::withAlpha(Qt::black, 120));
             p.fillRect(QRect(r.left(), r.bottom() - 20, r.width(), 21), g);
-            const QString label = p.fontMetrics().elidedText((c.kind == ClipKind::Text ? "Text" : QFileInfo(c.path).fileName()) + "  " + fmtTime(c.length()),
+            const QString label = p.fontMetrics().elidedText((c.kind == ClipKind::Text ? "Text" : c.nested ? QString("%1 clips").arg(c.nested->clips.size()) : QFileInfo(c.path).fileName()) + "  " + fmtTime(c.length()),
                                                              Qt::ElideRight, r.width() - 10);
             const QRect lr = r.adjusted(5, 0, -5, -2);
             p.setPen(theme::withAlpha(Qt::black, 150));
@@ -900,6 +935,7 @@ void TimelineView::paintStatic(QPainter& p) {
             p.drawText(lr, Qt::AlignLeft | Qt::AlignBottom, label);
         }
         QStringList tags;                             // badges, top right
+        if (!c.curve.empty()) tags << "curve";
         if (!c.still && c.speed != 1) tags << QString::number(c.speed, 'g', 3) + "x";
         if (c.reversed && !c.still) {
             const ReverseState rs = lib->reverseState(c);
@@ -1139,6 +1175,13 @@ void TimelineView::mousePressEvent(QMouseEvent* e) {
     for (int i : dragIds) origs.push_back(tl->clips[i]);
     grabOff = xToT(pos.x()) - orig.start;
     update();
+}
+
+void TimelineView::mouseDoubleClickEvent(QMouseEvent* e) {
+    const QPointF pos = e->position();
+    const int hit = e->button() == Qt::LeftButton && !bladeOn && pos.x() >= HDR && pos.y() >= R ? clipAtPos(trackAtY(int(pos.y())), pos.x()) : -1;
+    if (hit >= 0 && tl->clips[hit].nested) emit compoundOpened(hit);
+    else mousePressEvent(e);
 }
 
 void TimelineView::mouseMoveEvent(QMouseEvent* e) {

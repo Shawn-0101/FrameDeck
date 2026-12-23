@@ -1,12 +1,16 @@
 #pragma once
 #include <QColor>
 #include <QString>
+#include <functional>
+#include <memory>
 #include <vector>
 
 // The project data. Everything the preview shows and the export renders comes from here.
 // Times are seconds. Canvas positions are fractions of the canvas size.
 
-enum class ClipKind { Video, Image, Audio, Text };
+struct Timeline;
+// Adjust = its colour, effects and mask apply to everything below it; Compound = a timeline of its own, played as one clip.
+enum class ClipKind { Video, Image, Audio, Text, Adjust, Compound };
 enum class TrackKind { Visual, Audio };
 enum class Transition { None, Crossfade, FadeBlack, WipeLeft, SlideLeft };
 // Clip in / out animations. Slides enter from (and leave to) that side; Wipe and Typewriter reveal left to right.
@@ -93,6 +97,11 @@ struct Keyframe {
     double ease1 = 0, ease2 = 1;   // curve towards the next keyframe; (0, 1) = ease in-out (smoothstep)
 };
 
+// Speed at a source time (seconds); between two points it changes evenly, outside it stays.
+struct SpeedPoint { double s = 0, v = 1; };
+struct SpeedPreset { const char* name; std::vector<SpeedPoint> points; };   // s = 0..1 of the clip
+const std::vector<SpeedPreset>& speedPresets();      // the first is "None", without points
+
 struct Clip {
     ClipKind kind = ClipKind::Video;
     QString path;            // media file (empty for Text)
@@ -102,7 +111,9 @@ struct Clip {
     bool enabled = true;     // off = not drawn and not heard, but it keeps its place
     int group = 0;           // clips with the same id are selected and moved together, 0 = none
     double srcDur = 0;       // source length (trim limit); 0 = unlimited (images, text)
-    double speed = 1;        // Video / Audio; audio pitch follows the speed
+    double speed = 1;        // Video / Audio / Compound; audio pitch follows the speed
+    std::vector<SpeedPoint> curve;   // speed curve, sorted by s, multiplied with `speed`; empty = none. It belongs to the source, so cuts keep it.
+    std::shared_ptr<const Timeline> nested;   // Compound: its timeline (`in`..`out` is the part that plays)
     bool still = false;      // freeze frame, image or text: show source time `in` for out-in seconds
 
     double volume = 1;       // audio of this clip (Video or Audio), 0..2
@@ -150,14 +161,17 @@ struct Clip {
         return c;
     }
 
-    double length() const { return still ? out - in : (out - in) / speed; }
+    double length() const { return still ? out - in : played(in, out); }
+    double played(double a, double b) const;    // timeline seconds that source a..b takes
+    double sourceAfter(double s, double d) const;   // source time d timeline seconds after source time s
+    double speedAt(double t) const;             // at timeline time t
     double end() const { return start + length(); }
     // Moves the left / right edge to timeline time t, as far as the source and a minimum of 0.1 s allow. The other edge
     // stays, and the picture and its keyframes keep their time.
     void moveEdge(double t, bool left);
-    double srcAt(double t) const { return still ? in : reversed ? (t - start) * speed : in + (t - start) * speed; }
+    double srcAt(double t) const { return still ? in : !reversed ? sourceAfter(in, t - start) : curve.empty() ? (t - start) * speed : out - origAt(t); }
     // Source time shown at t (the original file, also when reversed).
-    double origAt(double t) const { return reversed && !still ? out - (t - start) * speed : srcAt(t); }
+    double origAt(double t) const { return reversed && !still ? sourceAfter(out, -(t - start)) : srcAt(t); }
     // Names the reversed copy: the ReaderPool path map key and the cache file are made from it.
     QString reverseKey() const { return path + "|rev|" + QString::number(in, 'f', 3) + "|" + QString::number(out, 'f', 3); }
     bool visual() const { return kind != ClipKind::Audio; }
@@ -243,5 +257,14 @@ struct Timeline {
     // Each returns -1 / false and changes nothing when the clip's track is locked (or the clip does not fit).
     int addText(double t);                            // 3 s text on the first free visual track above Main; returns its index
     bool freezeFrame(int index, double t, double len = 2);   // split at t, insert a `len` s still of that frame, push later clips right
+    int addAdjustment(double t, double len = 5);      // above everything that lies in that time; returns its index
+    // The clips become one compound clip (at least one must be a picture; none on a locked track). Returns its index or -1.
+    int makeCompound(std::vector<int> ids);
+    bool breakCompound(int index);                    // its clips again; false when its speed was changed
     int detachAudio(int index);                       // ungrouped audio copy on the first free audio track, video muted; returns the new clip index
 };
+
+Timeline cropToRange(const Timeline& tl, double in, double out);   // only [in, out], moved to start at 0 (clips cut at the edges, markers shifted)
+// Every clip, also those inside compound clips. editClips copies a nested timeline before it changes it.
+void visitClips(const Timeline& tl, const std::function<void(const Clip&)>& fn);
+void editClips(Timeline& tl, const std::function<void(Clip&)>& fn);

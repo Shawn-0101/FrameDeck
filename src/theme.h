@@ -13,7 +13,7 @@ namespace theme {
 inline const QColor bg0("#121214"), bg1("#1a1a1e"), bg2("#222227"), bg3("#2c2c33"), hover("#383840");
 inline const QColor t0("#e8e8ec"), t1("#a1a1aa"), t2("#6b6b75");
 inline const QColor accent("#3d8bfd"), accentHover("#5a9dfe"), accentPressed("#2f72d6"), danger("#ef5350"), warn("#ffa028");
-inline const QColor clipVideo("#2d5d7b"), clipImage("#1e7873"), clipAudio("#327341"), clipText("#6e4b8c");
+inline const QColor clipVideo("#2d5d7b"), clipImage("#1e7873"), clipAudio("#327341"), clipText("#6e4b8c"), clipAdjust("#7d5a2a"), clipCompound("#3f4f8f");
 
 inline const QColor markerColors[] = {warn, danger, "#4fbf67", accent, "#a77bf3", "#ee6fae"};
 

@@ -16,6 +16,86 @@ struct TextEdit : QPlainTextEdit {
     void focusOutEvent(QFocusEvent* e) override { QPlainTextEdit::focusOutEvent(e); if (onBlur) onBlur(); }
 };
 
+// The speed curve of a clip: time in the source from left to right, speed from 0.1x (bottom) to 10x (top).
+// Drag a point; double-click adds one, or removes the one under the mouse. The ends stay at the edges.
+class CurveEdit : public QWidget {
+public:
+    std::vector<SpeedPoint> points;                // s = 0..1
+    std::function<void()> changed;                 // at the end of a gesture
+    explicit CurveEdit(QWidget* parent = nullptr) : QWidget(parent) {
+        setFixedHeight(110);
+        setObjectName("speedCurve");
+        setToolTip("Drag the points up for faster, down for slower. Double-click adds or removes a point.");
+    }
+    QPointF at(const SpeedPoint& p) const { return {8 + p.s * (width() - 16), 8 + (1 - std::log10(p.v)) / 2 * (height() - 16)}; }
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.setPen(Qt::NoPen);
+        p.setBrush(theme::bg1);
+        p.drawRoundedRect(rect(), theme::kRadius, theme::kRadius);
+        p.setPen(QPen(theme::bg3, 1, Qt::DashLine));
+        p.drawLine(8, height() / 2, width() - 8, height() / 2);
+        p.setPen(theme::t2);
+        p.drawText(rect().adjusted(10, 4, -10, -4), Qt::AlignRight | Qt::AlignTop, "10x");
+        p.drawText(rect().adjusted(10, 4, -10, -4), Qt::AlignRight | Qt::AlignBottom, "0.1x");
+        QPainterPath path;
+        for (size_t i = 0; i < points.size(); ++i) {
+            if (!i) { path.moveTo(at(points[0])); continue; }
+            for (int k = 1; k <= 12; ++k) {
+                const SpeedPoint &a = points[i - 1], &b = points[i];
+                path.lineTo(at({a.s + (b.s - a.s) * k / 12, a.v + (b.v - a.v) * k / 12}));
+            }
+        }
+        p.setPen(QPen(theme::accent, 2));
+        p.setBrush(Qt::NoBrush);
+        p.drawPath(path);
+        for (size_t i = 0; i < points.size(); ++i) {
+            p.setPen(QPen(theme::bg0, 1));
+            p.setBrush(int(i) == held ? theme::t0 : theme::accent);
+            p.drawEllipse(at(points[i]), 5, 5);
+        }
+    }
+    void mousePressEvent(QMouseEvent* e) override { held = under(e->position()); moved = false; update(); }
+    void mouseMoveEvent(QMouseEvent* e) override {
+        if (held < 0) return;
+        const QPointF q = e->position();
+        SpeedPoint& p = points[held];
+        p.v = std::clamp(std::pow(10, 1 - 2 * (q.y() - 8) / (height() - 16)), 0.1, 10.0);
+        if (held > 0 && held + 1 < int(points.size()))
+            p.s = std::clamp((q.x() - 8) / (width() - 16), points[held - 1].s + 0.01, points[held + 1].s - 0.01);
+        moved = true;
+        update();
+    }
+    void mouseReleaseEvent(QMouseEvent*) override {
+        held = -1;
+        update();
+        if (moved && changed) changed();
+        moved = false;
+    }
+    void mouseDoubleClickEvent(QMouseEvent* e) override {
+        const int i = under(e->position());
+        if (i > 0 && i + 1 < int(points.size())) points.erase(points.begin() + i);
+        else if (i < 0 && points.size() < 20) {
+            const double s = std::clamp((e->position().x() - 8) / (width() - 16), 0.0, 1.0);
+            const auto next = std::upper_bound(points.begin(), points.end(), s, [](double x, const SpeedPoint& p) { return x < p.s; });
+            if (next == points.begin() || next == points.end() || s - (next - 1)->s < 0.01 || next->s - s < 0.01) return;
+            const SpeedPoint a = *(next - 1), b = *next;
+            points.insert(next, {s, a.v + (b.v - a.v) * (s - a.s) / (b.s - a.s)});
+        } else return;
+        update();
+        if (changed) changed();
+    }
+private:
+    int under(QPointF q) const {
+        for (size_t i = 0; i < points.size(); ++i) if (QLineF(at(points[i]), q).length() < 9) return int(i);
+        return -1;
+    }
+    int held = -1;
+    bool moved = false;
+};
+
 // Sections the user folded stay folded when the panel is rebuilt for another clip.
 std::set<QString>& folded() { static std::set<QString> s; return s; }
 
@@ -224,11 +304,16 @@ void Inspector::setPlayhead(double t) {
     if (!clip().keys.empty()) for (auto& f : valueSync) f();
 }
 
-bool Inspector::setSpeed(double v) {
+bool Inspector::setTiming(const std::function<void(Clip&)>& f) {
     Clip t = clip();
-    t.speed = v;
-    if (tl->overlaps(t.track, t.start, t.end(), idx)) return false;
-    edit([&] { clip().speed = v; });
+    f(t);
+    const bool packed = tl->magnetMain && t.track == 0;
+    if (!packed && tl->overlaps(t.track, t.start, t.end(), idx)) return false;
+    edit([&] {
+        const std::vector<int> ride = tl->riders(tl->starts());
+        clip() = t;
+        if (packed) tl->packMain(true, ride);
+    });
     return true;
 }
 
@@ -455,8 +540,8 @@ void Inspector::showClip(int index) {
     }
 
     const Clip& c = clip();
-    const bool text = c.kind == ClipKind::Text, audio = c.kind == ClipKind::Audio;
-    title->setText(text ? "Text clip" : audio ? "Audio clip" : c.kind == ClipKind::Image ? "Image clip" : "Video clip");
+    const bool text = c.kind == ClipKind::Text, audio = c.kind == ClipKind::Audio, adjust = c.kind == ClipKind::Adjust, compound = c.kind == ClipKind::Compound;
+    title->setText(adjust ? "Adjustment layer" : compound ? "Compound clip" : text ? "Text clip" : audio ? "Audio clip" : c.kind == ClipKind::Image ? "Image clip" : "Video clip");
 
     if (text) {
         auto* g = section(v, "Text", resetWith([this] { clip().style = TextStyle{}; }));
@@ -492,7 +577,15 @@ void Inspector::showClip(int index) {
         colorButton(g, "Background box", "boxColor", [this]() -> QColor& { return clip().style.box; }, true);
     }
 
-    if (!audio) {
+    if (adjust) {
+        auto* g = section(v, "Adjustment", resetWith([this] { tfTarget(true).opacity = 1; }), true);
+        slider(g, "Strength", "opacity", TFREF(opacity), 0, 100, 1, 100, " %");
+        auto* note = new QLabel("Colour, effects and mask change everything below this clip.");
+        note->setWordWrap(true);
+        g->addWidget(note, g->rowCount(), 0, 1, -1);
+    }
+
+    if (!audio && !adjust) {
         auto* g = section(v, "Transform", resetWith([this] {
             Transform& t = tfTarget(true);
             t.x = t.y = t.rotation = 0; t.scale = t.opacity = 1;
@@ -507,7 +600,7 @@ void Inspector::showClip(int index) {
         connect(bl, &QComboBox::currentIndexChanged, this, [this](int i) { if (i >= 0) edit([&] { clip().blend = Blend(i); }); });
     }
 
-    if (!audio) {
+    if (!audio && !adjust) {
         auto* g = section(v, "Animation", resetWith([this] { clip().anim = ClipAnim{}; }));
         QStringList names{"None", "Fade", "Slide left", "Slide right", "Slide up", "Slide down", "Zoom", "Pop", "Spin", "Wipe"};
         if (text) names << "Typewriter";             // index == int(Anim)
@@ -536,7 +629,9 @@ void Inspector::showClip(int index) {
     }
 
     if (!audio && !text) {
-        auto* g = section(v, "Crop", resetWith([this] {
+        QGridLayout* g = nullptr;
+        if (!adjust) {
+        g = section(v, "Crop", resetWith([this] {
             Transform& t = tfTarget(true);
             t.cropL = t.cropT = t.cropR = t.cropB = 0;
         }));
@@ -550,6 +645,8 @@ void Inspector::showClip(int index) {
         connect(fm, &QComboBox::currentIndexChanged, this, [this](int i) { if (i >= 0) edit([&] { clip().fill = Fill(i); }); });
         slider(g, "Blur amount", "fillBlur", REF(clip().fillBlur), 0, 100, 1, 100, " %");
         colorButton(g, "Fill colour", "fillColor", [this]() -> QColor& { return clip().fillColor; }, false);
+
+        }
 
         g = section(v, "Mask", resetWith([this] { clip().mask = Mask{}; }));
         auto* ms = addCombo(g, "Shape", "maskShape", {"None", "Rectangle", "Ellipse", "Heart", "Star", "Split"}, int(c.mask.shape));
@@ -615,13 +712,13 @@ void Inspector::showClip(int index) {
         slider(g, "LUT strength", "lutStrength", REF(clip().fx.lutStrength), 0, 100, 1, 100, " %");
     }
 
-    if ((c.kind == ClipKind::Video && !c.still) || audio) {
+    if ((c.kind == ClipKind::Video && !c.still) || audio || compound) {
         auto* msg = new QLabel;
         msg->setObjectName("speedMsg");
         msg->setStyleSheet(QString("color: %1;").arg(theme::danger.name()));
         msg->setWordWrap(true);
         auto* g = section(v, "Speed", [this, msg] {
-            if (setSpeed(1)) showClip(idx);
+            if (setTiming([](Clip& k) { k.speed = 1; k.curve.clear(); })) showClip(idx);
             else msg->setText("Not enough room: the longer clip would overlap the next clip.");
         });
         auto* b = new QDoubleSpinBox;
@@ -636,8 +733,37 @@ void Inspector::showClip(int index) {
         g->addWidget(new QLabel("Playback speed"), r, 0);
         g->addWidget(b, r, 1, 1, 2);
         g->addWidget(msg, r + 1, 0, 1, 3);
-        auto* rev = addCheck(g, "Reverse", "reversed", c.reversed);
-        connect(rev, &QCheckBox::toggled, this, [this](bool on) { edit([&] { clip().reversed = on; }); });
+        if (!compound) {
+            auto* rev = addCheck(g, "Reverse", "reversed", c.reversed);
+            connect(rev, &QCheckBox::toggled, this, [this](bool on) { edit([&] { clip().reversed = on; }); });
+        }
+        QStringList names;
+        for (const SpeedPreset& s : speedPresets()) names << s.name;
+        if (!c.curve.empty()) names << "Own curve";
+        auto* cb = addCombo(g, "Speed curve", "curvePreset", names, c.curve.empty() ? 0 : int(names.size()) - 1);
+        const auto apply = [this, msg](const std::vector<SpeedPoint>& pts) {
+            const bool ok = setTiming([&](Clip& k) {
+                k.curve.clear();
+                for (const SpeedPoint& s : pts) k.curve.push_back({k.in + s.s * (k.out - k.in), s.v});
+            });
+            if (ok) showClip(idx); else msg->setText("Not enough room: the longer clip would overlap the next clip.");
+        };
+        connect(cb, &QComboBox::currentIndexChanged, this, [this, apply, cb](int i) {
+            if (i < 0 || i >= int(speedPresets().size())) return;
+            QMetaObject::invokeMethod(this, [this, apply, i] { if (idx >= 0) apply(speedPresets()[i].points); }, Qt::QueuedConnection);   // the panel is rebuilt: not inside its own signal
+        });
+        if (!c.curve.empty() && c.out > c.in) {
+            auto* ce = new CurveEdit;
+            const auto v = [&](double s) { Clip k = c; k.speed = 1; k.reversed = false; k.in = 0; k.start = -k.played(0, s); return k.speedAt(0); };
+            ce->points.push_back({0, v(c.in)});
+            for (const SpeedPoint& s : c.curve) if (s.s > c.in + 1e-6 && s.s < c.out - 1e-6) ce->points.push_back({(s.s - c.in) / (c.out - c.in), s.v});
+            ce->points.push_back({1, v(c.out)});
+            ce->changed = [this, apply, ce] {
+                const std::vector<SpeedPoint> pts = ce->points;
+                QMetaObject::invokeMethod(this, [this, apply, pts] { if (idx >= 0) apply(pts); }, Qt::QueuedConnection);
+            };
+            g->addWidget(ce, g->rowCount(), 0, 1, 3);
+        }
         connect(b, &QDoubleSpinBox::valueChanged, this, [this, b, msg](double s) {
             if (setSpeed(s)) { msg->clear(); return; }
             QSignalBlocker bl(b);
@@ -646,7 +772,7 @@ void Inspector::showClip(int index) {
         });
     }
 
-    if (c.kind == ClipKind::Video || audio) {
+    if (c.kind == ClipKind::Video || audio || compound) {
         auto* g = section(v, "Audio", resetWith([this] {
             Clip& k = clip();
             volTarget(true) = 1; k.muted = false; k.fadeIn = k.fadeOut = 0; k.denoise = 0;

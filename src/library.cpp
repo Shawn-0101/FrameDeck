@@ -482,9 +482,10 @@ bool makeReversed(const Clip& c, const QString& cacheDir, const std::atomic<bool
 
 QHash<QString, QString> reversedMap(const Timeline& tl) {
     QHash<QString, QString> m;
-    for (const Clip& c : tl.clips)
+    visitClips(tl, [&](const Clip& c) {
         if (c.reversed && !c.still && !c.path.isEmpty())
             if (const QString f = reversedPath(c); QFile::exists(f)) m.insert(c.reverseKey(), f);
+    });
     return m;
 }
 

@@ -433,9 +433,36 @@ void drawFill(Canvas& c, const Clip& clip, const QImage& img, double opacity, QP
     c.p.restore();
 }
 
+QImage renderCanvas(const Timeline& tl, double t, QSize size, FrameSource& src, bool exact, bool transparent);
+
+// An adjustment layer: colour, effects and mask on the picture drawn so far; the clip's opacity is its strength.
+void adjustCanvas(Canvas& c, const Clip& clip, double t, double opacity) {
+    const double strength = std::clamp(animate(clip, clip.tfAt(t), t, nullptr).opacity * opacity, 0.0, 1.0);
+    auto* target = dynamic_cast<QImage*>(c.p.device());
+    if (!target || strength <= 0 || (clip.color.isIdentity() && clip.fx.isIdentity())) return;
+    QImage img = target->copy();
+    if (!clip.color.isIdentity()) img = colorAdjusted(img, clip.color);
+    if (!clip.fx.isIdentity()) img = applyFx(img, clip.fx, clip.fx.blur * 0.02 * c.size.height());
+    const bool masked = clip.mask.shape != MaskShape::None;
+    if (masked) {
+        img = img.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+        QPainter mp(&img);
+        mp.setCompositionMode(QPainter::CompositionMode_DestinationIn);
+        mp.drawImage(0, 0, maskImage(img.size(), clip.mask));
+    }
+    c.p.save();
+    const bool whole = strength >= 1 && !masked && !clip.fx.chromaKey;
+    c.p.setCompositionMode(whole ? QPainter::CompositionMode_Source
+                           : target->hasAlphaChannel() ? QPainter::CompositionMode_SourceAtop : QPainter::CompositionMode_SourceOver);
+    c.p.setOpacity(strength);
+    c.p.drawImage(0, 0, img);
+    c.p.restore();
+}
+
 // Draws one clip at timeline time t. A clip that is outside its range shows its edge frame.
 void drawLayer(Canvas& c, const Clip& clip, double t, double opacity = 1, QPointF shift = {}) {
     if (clip.kind == ClipKind::Text) return drawText(c, clip, t, opacity, shift);
+    if (clip.kind == ClipKind::Adjust) return adjustCanvas(c, clip, t, opacity);
     double reveal = 1;
     const Transform tf = animate(clip, clip.tfAt(t), t, &reveal);
     if (reveal <= 0) return;
@@ -444,8 +471,12 @@ void drawLayer(Canvas& c, const Clip& clip, double t, double opacity = 1, QPoint
     const QSize box(std::max(2, int(c.size.width() * s / keepW)), std::max(2, int(c.size.height() * s / keepH)));
     const bool rev = clip.reversed && !clip.still;
     QImage img;
+    if (clip.nested) {
+        const QSize inner = QSize(clip.nested->width, clip.nested->height).scaled(box, Qt::KeepAspectRatio).expandedTo({2, 2});
+        img = renderCanvas(*clip.nested, std::clamp(clip.srcAt(t), clip.in, std::max(clip.in, clip.out - 0.5 / clip.nested->fps)), inner, c.src, c.exact, true);
+    }
     if (rev) img = c.src.frame(clip.reverseKey(), std::clamp(clip.srcAt(t), 0.0, clip.out - clip.in), box, c.exact);
-    if (img.isNull())   // not reversed, or its copy is not ready yet: forward
+    if (img.isNull() && !clip.nested)   // not reversed, or its copy is not ready yet: forward
         img = c.src.frame(clip.path, std::clamp(rev ? clip.in + (t - clip.start) * clip.speed : clip.srcAt(t), clip.in, std::max(clip.in, clip.out)), box, c.exact);
     if (img.isNull()) return;
     const QRect r = QRect(qRound(tf.cropL * img.width()), qRound(tf.cropT * img.height()),
@@ -506,9 +537,13 @@ ReaderPool::~ReaderPool() {
     threadCache = nullptr;
 }
 
-QImage renderFrame(const Timeline& tl, double t, QSize size, FrameSource& src, bool exact) {
-    QImage img(size, QImage::Format_RGB32);
-    img.fill(tl.background);
+QImage renderFrame(const Timeline& tl, double t, QSize size, FrameSource& src, bool exact) { return renderCanvas(tl, t, size, src, exact, false); }
+
+namespace {
+// transparent: without the background colour, for a compound clip.
+QImage renderCanvas(const Timeline& tl, double t, QSize size, FrameSource& src, bool exact, bool transparent) {
+    QImage img(size, transparent ? QImage::Format_ARGB32_Premultiplied : QImage::Format_RGB32);
+    img.fill(transparent ? QColor(Qt::transparent) : tl.background);
     QPainter p(&img);
     p.setRenderHints(QPainter::SmoothPixmapTransform | QPainter::Antialiasing | QPainter::TextAntialiasing);
     Canvas c{tl, size, src, exact, p};
@@ -541,3 +576,4 @@ QImage renderFrame(const Timeline& tl, double t, QSize size, FrameSource& src, b
     }
     return img;
 }
+}  // namespace

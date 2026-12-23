@@ -2,6 +2,7 @@
 #include "subtitles.h"
 #include "media.h"
 #include "../src/project.h"
+#include <functional>
 #include <QColor>
 #include <QFile>
 #include <QIODevice>
@@ -55,6 +56,9 @@ bool same(const Clip& a, const Clip& b) {
     FIELD(anim.in); FIELD(anim.inDur); FIELD(anim.out); FIELD(anim.outDur);
     FIELD(fill); FIELD(fillColor); FIELD(fillBlur); FIELD(blend);
     FIELD(mask.shape); FIELD(mask.cx); FIELD(mask.cy); FIELD(mask.w); FIELD(mask.h); FIELD(mask.angle); FIELD(mask.feather); FIELD(mask.invert);
+    if (a.curve.size() != b.curve.size()) return differs("curve.size");
+    for (std::size_t i = 0; i < a.curve.size(); ++i) { FIELD(curve[i].s); FIELD(curve[i].v); }
+    if (!a.nested != !b.nested || (a.nested && toJson(*a.nested) != toJson(*b.nested))) return differs("nested");
     if (a.keys.size() != b.keys.size()) return differs("keys.size");
     for (std::size_t i = 0; i < a.keys.size(); ++i)
         if (!same(a.keys[i], b.keys[i])) { std::printf("  at key %zu\n", i); return false; }
@@ -274,6 +278,35 @@ int main() {
     CHECK(!err.isEmpty());
     CHECK(same(tl, before));
     std::puts("  non-JSON and missing file rejected");
+
+    // speed curves, adjustment layers and compound clips; wrong ones are refused
+    {
+        Timeline t = sample();
+        Clip v = Clip::media(ClipKind::Video, "a.mp4", 10, 0, 0);
+        v.curve = {{0, 1}, {4, 3.5}, {10, 0.25}};
+        t.clips = {v, Clip::media(ClipKind::Video, "b.mp4", 3, 20, 1)};
+        t.addAdjustment(1);
+        CHECK(t.makeCompound({0}) >= 0 && t.makeCompound({int(t.clips.size()) - 1}) >= 0);   // one inside the other
+        Timeline back;
+        QString e;
+        CHECK(fromJson(toJson(t), back, &e) && same(t, back));
+        CHECK(back.clips.back().nested->clips[0].nested->clips[0].curve.size() == 3);
+        QJsonObject o = toJson(t);
+        const auto broken = [&](const std::function<void(QJsonObject&)>& f) {
+            QJsonArray c = o["clips"].toArray();
+            QJsonObject k = c.last().toObject();
+            f(k);
+            c.replace(c.size() - 1, k);
+            QJsonObject x = o;
+            x["clips"] = c;
+            return !fromJson(x, back, &e) && !e.isEmpty();
+        };
+        CHECK(broken([](QJsonObject& k) { k.remove("timeline"); }));
+        CHECK(broken([](QJsonObject& k) { k["speedCurve"] = QJsonArray{QJsonArray{0, 0}}; }));
+        CHECK(broken([](QJsonObject& k) { k["speedCurve"] = QJsonArray{QJsonArray{5, 1}, QJsonArray{2, 1}}; }));
+        CHECK(broken([](QJsonObject& k) { k["speedCurve"] = QJsonArray{"x"}; }));
+        std::puts("  speed curves, adjustment layers and compound clips");
+    }
 
     // subtitles
     {

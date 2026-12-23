@@ -204,13 +204,15 @@ QString encodeWithBest(const Timeline& tl, const ExportSettings& s, const QStrin
 QString exportTimeline(const Timeline& tl, const ExportSettings& s,
                        const std::function<void(double)>& progress, const std::atomic<bool>& cancel) {
     QStringList missing;
-    for (const Clip& c : tl.clips) {
+    bool overwrites = false;
+    visitClips(tl, [&](const Clip& c) {
         // QFileInfo == says two missing files are equal, so compare only real files
         if (!c.path.isEmpty() && QFileInfo::exists(s.path) && QFileInfo(c.path) == QFileInfo(s.path))
-            return "Refusing to overwrite a source clip: " + c.path;
+            overwrites = true;
         if (c.enabled) for (const QString& p : {c.path, c.fx.lut})
             if (!p.isEmpty() && !QFileInfo(p).isFile() && !missing.contains(p)) missing << p;
-    }
+    });
+    if (overwrites) return "Refusing to overwrite a source clip: " + s.path;
     if (!missing.isEmpty()) return "These source files were not found:\n" + missing.join('\n');
     const double dur = tl.duration();
     const int frames = int(std::ceil(dur * s.fps - 1e-6));
@@ -220,11 +222,13 @@ QString exportTimeline(const Timeline& tl, const ExportSettings& s,
     const bool soundOnly = type == "mp3" || type == "wav";
 
     // Reversed clips need their reversed copy (the library may have made it already): make what is missing.
-    for (const Clip& c : tl.clips) {
+    QString failed;
+    visitClips(tl, [&](const Clip& c) {
         QString err;
-        if (c.enabled && c.reversed && !c.still && !c.path.isEmpty() && !makeReversed(c, {}, cancel, [](double) {}, &err))
-            return cancel ? "Cancelled" : "Cannot reverse " + QFileInfo(c.path).fileName() + ": " + err;
-    }
+        if (failed.isEmpty() && c.enabled && c.reversed && !c.still && !c.path.isEmpty() && !makeReversed(c, {}, cancel, [](double) {}, &err))
+            failed = cancel ? "Cancelled" : "Cannot reverse " + QFileInfo(c.path).fileName() + ": " + err;
+    });
+    if (!failed.isEmpty()) return failed;
 
     QTemporaryDir tmp;
     if (!tmp.isValid()) return "Cannot create a temporary folder";

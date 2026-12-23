@@ -78,6 +78,9 @@ public:
     bool toggleSelected();                        // selected clips off, or all on when none of them is on
     bool canGroup() const;                        // two or more clips that are not one group yet
     bool canUngroup() const;
+    bool compoundSelected();                      // into one compound clip; false without a picture among them
+    bool breakSelected();                         // the selected compound clip into its clips again; false when its speed was changed
+    int addAdjustment();                          // at the playhead, selected; returns its index
     bool groupSelected();                         // into one group
     bool ungroupSelected();
     bool nudgeSelected(int frames);
@@ -110,6 +113,7 @@ signals:
     void seekRequested(double t, bool exact);
     void edited();
     void clipMenuRequested(QPoint globalPos);   // right click on a clip, which is selected now
+    void compoundOpened(int index);             // double click on a compound clip
     void selectionChanged(int index);   // click, delete, undo; -1 = nothing
     void zoomChanged(double pixelsPerSecond);   // any zoom: wheel, keys, fit, setZoom
     void filesDropped(const QStringList& paths);   // files/folders from Explorer
@@ -123,6 +127,7 @@ protected:
     void paintEvent(QPaintEvent*) override;
     void changeEvent(QEvent*) override;
     void mousePressEvent(QMouseEvent*) override;
+    void mouseDoubleClickEvent(QMouseEvent*) override;
     void mouseMoveEvent(QMouseEvent*) override;
     void mouseReleaseEvent(QMouseEvent*) override;
     void wheelEvent(QWheelEvent*) override;

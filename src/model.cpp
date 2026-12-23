@@ -81,14 +81,68 @@ static Keyframe sample(const std::vector<Keyframe>& k, double rel) {
 }
 
 Transform Clip::tfAt(double timelineT) const { return keys.empty() ? tf : sample(keys, timelineT - start).tf; }
+const std::vector<SpeedPreset>& speedPresets() {
+    static const std::vector<SpeedPreset> p = {
+        {"None", {}},
+        {"Montage", {{0, 1}, {0.2, 4}, {0.45, 0.5}, {0.6, 0.5}, {0.8, 4}, {1, 1}}},
+        {"Hero", {{0, 4}, {0.35, 4}, {0.45, 0.4}, {0.6, 0.4}, {0.7, 4}, {1, 4}}},
+        {"Bullet", {{0, 5}, {0.4, 5}, {0.48, 0.3}, {0.55, 0.3}, {0.63, 5}, {1, 5}}},
+        {"Jump cut", {{0, 1}, {0.4, 1}, {0.45, 6}, {0.55, 6}, {0.6, 1}, {1, 1}}},
+        {"Flash in", {{0, 6}, {0.45, 6}, {0.7, 1}, {1, 1}}},
+        {"Flash out", {{0, 1}, {0.3, 1}, {0.55, 6}, {1, 6}}}};
+    return p;
+}
+
+// Seconds from point a to source time s, when the speed goes evenly from a to b.
+static double segmentTime(const SpeedPoint& a, const SpeedPoint& b, double s) {
+    const double k = (b.v - a.v) / (b.s - a.s);
+    return std::abs(b.v - a.v) < 1e-9 ? (s - a.s) / a.v : std::log1p(k * (s - a.s) / a.v) / k;
+}
+
+// Playing time from the first point to source time s (negative before it), and back.
+static double curveTime(const std::vector<SpeedPoint>& c, double s) {
+    if (s <= c[0].s) return (s - c[0].s) / c[0].v;
+    double t = 0;
+    for (size_t i = 0; i + 1 < c.size(); ++i) {
+        if (s <= c[i + 1].s) return t + segmentTime(c[i], c[i + 1], s);
+        t += segmentTime(c[i], c[i + 1], c[i + 1].s);
+    }
+    return t + (s - c.back().s) / c.back().v;
+}
+static double curveSource(const std::vector<SpeedPoint>& c, double t) {
+    if (t <= 0) return c[0].s + t * c[0].v;
+    for (size_t i = 0; i + 1 < c.size(); ++i) {
+        const SpeedPoint &a = c[i], &b = c[i + 1];
+        const double len = segmentTime(a, b, b.s), k = (b.v - a.v) / (b.s - a.s);
+        if (t <= len) return std::abs(b.v - a.v) < 1e-9 ? a.s + t * a.v : a.s + a.v * std::expm1(k * t) / k;
+        t -= len;
+    }
+    return c.back().s + t * c.back().v;
+}
+
+double Clip::played(double a, double b) const { return curve.empty() ? (b - a) / speed : (curveTime(curve, b) - curveTime(curve, a)) / speed; }
+double Clip::sourceAfter(double s, double d) const { return curve.empty() ? s + d * speed : curveSource(curve, curveTime(curve, s) + d * speed); }
+
+double Clip::speedAt(double t) const {
+    if (curve.empty()) return speed;
+    const double s = origAt(t);
+    const auto it = std::upper_bound(curve.begin(), curve.end(), s, [](double x, const SpeedPoint& p) { return x < p.s; });
+    if (it == curve.begin()) return speed * curve.front().v;
+    if (it == curve.end()) return speed * curve.back().v;
+    const SpeedPoint &a = *(it - 1), &b = *it;
+    return speed * (a.v + (b.v - a.v) * (s - a.s) / (b.s - a.s));
+}
+
 double Clip::volumeAt(double timelineT) const { return keys.empty() ? volume : sample(keys, timelineT - start).volume; }
 
 int sharedAttributes(const Clip& a, const Clip& b) {
     const auto has = [](const Clip& c) {
         int m = 0;
-        if (c.visual()) m |= AttrTransform | AttrBlend | AttrAnimation;
-        if (c.kind == ClipKind::Video || c.kind == ClipKind::Image) m |= AttrColour | AttrEffects | AttrMask | AttrBackground;
-        if (c.kind == ClipKind::Video || c.kind == ClipKind::Audio) m |= AttrAudio;
+        const bool picture = c.kind == ClipKind::Video || c.kind == ClipKind::Image || c.kind == ClipKind::Compound;
+        if (picture || c.kind == ClipKind::Text) m |= AttrTransform | AttrBlend | AttrAnimation;
+        if (picture || c.kind == ClipKind::Adjust) m |= AttrColour | AttrEffects | AttrMask;
+        if (picture) m |= AttrBackground;
+        if (c.kind == ClipKind::Video || c.kind == ClipKind::Audio || c.kind == ClipKind::Compound) m |= AttrAudio;
         if (c.kind == ClipKind::Text) m |= AttrTextStyle;
         return m;
     };
@@ -211,16 +265,16 @@ void Clip::moveEdge(double t, bool left) {
     const bool endless = still || srcDur <= 0;
     const double least = std::min(0.1, length());
     if (left) {
-        const double room = still ? start : (reversed ? (endless ? start * speed : srcDur - out) : in) / speed;
+        const double room = still || (reversed && endless) ? start : reversed ? played(out, srcDur) : played(0, in);
         const double lo = std::max(0.0, start - room), d = std::clamp(t, lo, std::max(lo, end() - least)) - start;
         if (d > 0 && !keys.empty()) { std::vector<Keyframe> gone = keys; cutKeys(gone, keys, d); }
         else for (Keyframe& k : keys) k.t -= d;
-        if (still) out -= d; else if (reversed) out -= d * speed; else in += d * speed;
+        if (still) out -= d; else if (reversed) out = sourceAfter(out, -d); else in = sourceAfter(in, d);
         start += d;
     } else {
-        const double lo = start + least, room = (reversed ? in : srcDur - out) / speed;
+        const double lo = start + least, room = reversed ? played(0, in) : played(out, srcDur);
         const double e = std::max(t, lo), d = (still || (endless && !reversed) ? e : std::min(e, std::max(lo, end() + room))) - end();
-        if (still) out += d; else if (reversed) in -= d * speed; else out += d * speed;
+        if (still) out += d; else if (reversed) in = sourceAfter(in, -d); else out = sourceAfter(out, d);
     }
 }
 
@@ -446,6 +500,7 @@ bool Timeline::freezeFrame(int index, double t, double len) {
     frame.start = t;
     frame.still = true;
     frame.speed = 1;
+    frame.curve.clear();
     frame.muted = true;
     frame.fadeIn = frame.fadeOut = 0;
     frame.transition = Transition::None;
@@ -471,4 +526,130 @@ int Timeline::detachAudio(int index) {
     clips[index].muted = true;
     clips.push_back(a);
     return int(clips.size()) - 1;
+}
+
+Timeline cropToRange(const Timeline& src, double in, double out) {
+    Timeline t = src;
+    t.rangeIn = t.rangeOut = -1;
+    if (out <= in) { t.clips.clear(); t.markers.clear(); return t; }
+    constexpr double eps = 1e-6;
+    for (size_t i = t.clips.size(); i-- > 0;) {          // from the back: erasing keeps the lower indexes
+        const Clip& c = t.clips[i];
+        if (std::min(c.end(), out) - std::max(c.start, in) < 1 / t.fps - 1e-9) { t.clips.erase(t.clips.begin() + i); continue; }
+        const bool cutLeft = c.start < in - eps, cutRight = c.end() > out + eps;
+        if (cutLeft) t.trim(int(i), in, true, eps);
+        if (cutRight) t.trim(int(i), out, false, eps);
+        Clip& k = t.clips[i];                            // what was cut off must not play again at the new edge
+        if (cutLeft) { k.anim.in = Anim::None; k.fadeIn = 0; k.transition = Transition::None; }
+        if (cutRight) { k.anim.out = Anim::None; k.fadeOut = 0; }
+    }
+    for (Clip& c : t.clips) c.start = std::max(0.0, c.start - in);
+    for (size_t i = 0; i < t.clips.size(); ++i)
+        if (t.clips[i].transition != Transition::None && t.prevAdjacent(int(i)) < 0) t.clips[i].transition = Transition::None;
+    std::vector<Marker> m;
+    for (const Marker& x : t.markers) if (x.t >= in && x.t <= out) m.emplace_back(x.t - in, x.color);
+    t.markers = m;
+    return t;
+}
+
+int Timeline::addAdjustment(double t, double len) {
+    Clip c;
+    c.kind = ClipKind::Adjust;
+    c.still = true;
+    c.out = len;
+    c.start = t;
+    int from = 1;
+    for (const Clip& o : clips) if (o.visual() && o.start < t + len && o.end() > t) from = std::max(from, o.track + 1);
+    c.track = freeTrack(TrackKind::Visual, from, t, t + len);
+    clips.push_back(c);
+    return int(clips.size()) - 1;
+}
+
+int Timeline::makeCompound(std::vector<int> ids) {
+    std::sort(ids.begin(), ids.end());
+    double t0 = 1e18;
+    std::map<std::pair<bool, int>, int> place;       // pictures first, from the lowest track up
+    for (int i : ids) {
+        if (i < 0 || i >= int(clips.size()) || tracks[clips[i].track].locked) return -1;
+        t0 = std::min(t0, clips[i].start);
+        place[{!clips[i].visual(), clips[i].track}] = 0;
+    }
+    if (place.empty() || place.begin()->first.first) return -1;
+    auto inner = std::make_shared<Timeline>();
+    inner->width = width; inner->height = height; inner->fps = fps; inner->background = background;
+    inner->linkMain = linkMain;
+    inner->tracks.clear();
+    for (auto& [from, to] : place) {
+        to = inner->trackCount();
+        inner->tracks.push_back(tracks[from.second]);
+    }
+    for (int i : ids) {
+        Clip c = clips[i];
+        c.track = place[{!c.visual(), c.track}];
+        c.start -= t0;
+        inner->clips.push_back(c);
+    }
+    Timeline packed = *inner;                         // the magnet stays on only when it would not move anything
+    packed.linkMain = false;
+    inner->magnetMain = magnetMain && !packed.packMain();
+    Clip c;
+    c.kind = ClipKind::Compound;
+    c.out = c.srcDur = inner->duration();
+    c.start = t0;
+    c.track = place.begin()->first.second;
+    c.nested = std::move(inner);
+    for (auto it = ids.rbegin(); it != ids.rend(); ++it) clips.erase(clips.begin() + *it);
+    if (!(magnetMain && c.track == 0) && overlaps(c.track, c.start, c.end(), -1)) c.track = freeTrack(TrackKind::Visual, 1, c.start, c.end());
+    clips.push_back(c);
+    return int(clips.size()) - 1;
+}
+
+bool Timeline::breakCompound(int index) {
+    if (index < 0 || index >= int(clips.size())) return false;
+    const Clip c = clips[index];
+    if (c.kind != ClipKind::Compound || !c.nested || c.speed != 1 || !c.curve.empty() || tracks[c.track].locked) return false;
+    const Timeline inner = cropToRange(*c.nested, c.in, c.out);
+    clips.erase(clips.begin() + index);
+    const size_t first = clips.size();
+    std::vector<int> to(inner.tracks.size(), -1);
+    to[0] = c.track;
+    int above = c.track + 1;
+    for (int tr = 1; tr < inner.trackCount(); ++tr) {
+        const auto fits = [&](int k) {
+            if (tracks[k].kind != inner.tracks[tr].kind || tracks[k].locked) return false;
+            return std::none_of(inner.clips.begin(), inner.clips.end(), [&](const Clip& q) { return q.track == tr && overlaps(k, q.start + c.start, q.end() + c.start, -1); });
+        };
+        const bool picture = inner.tracks[tr].kind == TrackKind::Visual;
+        for (int k = picture ? above : 0; k < trackCount() && to[tr] < 0; ++k)
+            if (fits(k) && std::find(to.begin(), to.end(), k) == to.end()) to[tr] = k;
+        if (to[tr] < 0) { to[tr] = trackCount(); tracks.push_back(Track{inner.tracks[tr].kind}); }
+        if (picture) above = to[tr] + 1;
+    }
+    for (Clip q : inner.clips) {
+        const Track& from = inner.tracks[q.track];
+        q.muted |= from.muted;
+        q.enabled = q.enabled && !from.hidden && c.enabled;
+        q.track = to[q.track];
+        q.start += c.start;
+        clips.push_back(q);
+    }
+    regroup(first);
+    return true;
+}
+
+void visitClips(const Timeline& tl, const std::function<void(const Clip&)>& fn) {
+    for (const Clip& c : tl.clips) {
+        fn(c);
+        if (c.nested) visitClips(*c.nested, fn);
+    }
+}
+
+void editClips(Timeline& tl, const std::function<void(Clip&)>& fn) {
+    for (Clip& c : tl.clips) {
+        fn(c);
+        if (!c.nested) continue;
+        Timeline inner = *c.nested;
+        editClips(inner, fn);
+        c.nested = std::make_shared<const Timeline>(std::move(inner));
+    }
 }

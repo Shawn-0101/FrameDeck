@@ -243,11 +243,13 @@ struct AudioMixer::Impl {
     using Clock = std::chrono::steady_clock;
     struct Entry { std::unique_ptr<AudioReader> r; Clock::time_point used; };
     struct Clean { Denoiser dn; Clock::time_point used; };
+    struct Inner { AudioMixer mixer; Clock::time_point used; };   // of one compound clip
     struct Rev { QString file; bool ready = false; Clock::time_point checked; };   // the reversed copy of one clip range
     std::shared_ptr<const Timeline> tl;
     std::map<QString, Entry> readers;
     std::map<QString, Clean> clean;
     std::map<QString, Rev> rev;
+    std::map<std::pair<const Timeline*, double>, Inner> inner;   // by nested timeline and start: a copy of a clip has its own readers
     std::vector<float> src;
 };
 
@@ -259,14 +261,13 @@ void AudioMixer::mix(double t, float* out, int frames) {
     std::fill(out, out + size_t(frames) * 2, 0.f);
     const auto now = Impl::Clock::now();
     if (d->tl) for (const Clip& c : d->tl->clips) {
-        if (c.kind != ClipKind::Video && c.kind != ClipKind::Audio) continue;
-        if (!c.enabled || c.muted || c.still || c.path.isEmpty()) continue;
+        if (c.kind != ClipKind::Video && c.kind != ClipKind::Audio && !c.nested) continue;
+        if (!c.enabled || c.muted || c.still || (c.path.isEmpty() && !c.nested)) continue;
         if (c.track >= 0 && c.track < d->tl->trackCount() && d->tl->tracks[c.track].muted) continue;
         // exact per-sample range of the clip inside this window
         int i0 = int(std::clamp<int64_t>(std::llround((c.start - t) * kAudioRate), 0, frames));
         int i1 = int(std::clamp<int64_t>(std::llround((c.end() - t) * kAudioRate), 0, frames));
-        int n = i1 - i0;
-        if (n <= 0) continue;
+        if (i1 <= i0) continue;
 
         // A reversed clip plays its reversed copy once that file exists (the library makes it); until then it plays forward.
         bool rv = false;
@@ -280,18 +281,35 @@ void AudioMixer::mix(double t, float* out, int frames) {
             }
             if ((rv = r.ready)) file = &r.file;
         }
-        auto& e = d->readers[*file];
-        if (!e.r) e.r = std::make_unique<AudioReader>(*file);
-        e.used = now;
-        if (!e.r->ok()) continue;
+        AudioReader* reader = nullptr;
+        AudioMixer* nested = nullptr;
+        if (c.nested) {
+            auto& in = d->inner[{c.nested.get(), c.start}];
+            in.used = now;
+            in.mixer.setTimeline(c.nested);            // also keeps the timeline, and with it the key, alive
+            nested = &in.mixer;
+        } else {
+            auto& e = d->readers[*file];
+            if (!e.r) e.r = std::make_unique<AudioReader>(*file);
+            e.used = now;
+            if (!e.r->ok()) continue;
+            reader = e.r.get();
+        }
 
+        // Along a speed curve the speed is taken as constant for 512 frames at a time.
+        const int last = i1, block = c.curve.empty() ? frames : 512;
+        for (; i0 < last; i0 = i1) {
+        i1 = std::min(last, i0 + block);
+        const int n = i1 - i0;
         const double tt0 = t + double(i0) / kAudioRate;
-        const double ts = c.reversed && !rv ? c.in + (tt0 - c.start) * c.speed : c.srcAt(tt0);
-        int m = c.speed == 1 ? n : std::max(1, int(std::llround(n * c.speed)));
+        const double ts = c.reversed && !rv ? c.sourceAfter(c.in, tt0 - c.start) : c.srcAt(tt0);
+        const double speed = c.curve.empty() ? c.speed : c.speedAt(tt0 + n / 2.0 / kAudioRate);
+        const int m = speed == 1 ? n : std::max(1, int(std::llround(n * speed)));
         d->src.resize(size_t(m) * 2);
-        e.r->read(c.denoise > 0 ? ts + double(Denoiser::kLead) / kAudioRate : ts, d->src.data(), m);
+        const double from = c.denoise > 0 ? ts + double(Denoiser::kLead) / kAudioRate : ts;
+        if (nested) nested->mix(from, d->src.data(), m); else reader->read(from, d->src.data(), m);
         if (c.denoise > 0) {
-            auto& cl = d->clean[c.path + '|' + QString::number(c.start, 'f', 4) + '|' + QString::number(c.track)];
+            auto& cl = d->clean[(nested ? QString::number(quintptr(c.nested.get())) : c.path) + '|' + QString::number(c.start, 'f', 4) + '|' + QString::number(c.track)];
             cl.used = now;
             cl.dn.run(ts, c.denoise, d->src.data(), m);
         }
@@ -315,10 +333,13 @@ void AudioMixer::mix(double t, float* out, int frames) {
                     o[ch] += float(g) * float(d->src[size_t(k) * 2 + ch] * (1 - f) + d->src[size_t(k2) * 2 + ch] * f);
             }
         }
+        }
     }
     for (size_t i = 0; i < size_t(frames) * 2; ++i) out[i] = std::clamp(out[i], -1.f, 1.f);
     for (auto it = d->readers.begin(); it != d->readers.end();)
         it = now - it->second.used > std::chrono::seconds(30) ? d->readers.erase(it) : std::next(it);
+    for (auto it = d->inner.begin(); it != d->inner.end();)
+        it = now - it->second.used > std::chrono::seconds(30) ? d->inner.erase(it) : std::next(it);
     for (auto it = d->clean.begin(); it != d->clean.end();)
         it = now - it->second.used > std::chrono::seconds(30) ? d->clean.erase(it) : std::next(it);
 }

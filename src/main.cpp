@@ -217,16 +217,24 @@ public:
         QAction* aGroup = act("group", "Group", nullptr, [this] { need(timeline->groupSelected(), "Select two or more clips that are not one group yet"); });
         tipBase["group"] = "Group: link the selected clips, for example a video and its audio, so they move together";
         QAction* aUngroup = act("ungroup", "Ungroup", nullptr, [this] { need(timeline->ungroupSelected(), "Select a grouped clip first"); });
+        QAction* aCompound = act("compound", "Create compound clip", nullptr, [this] { need(timeline->compoundSelected(), "Select at least one video, photo or text clip"); });
+        QAction* aBreak = act("breakCompound", "Undo compound clip", nullptr,
+                              [this] { need(timeline->breakSelected(), "Select a compound clip with normal speed"); });
+        QAction* aAdjust = act("adjustLayer", "Add adjustment layer", nullptr, [this] { timeline->addAdjustment(); });
+        connect(timeline, &TimelineView::compoundOpened, this, [this](int i) { enterCompound(i); });
         connect(timeline, &TimelineView::clipMenuRequested, this, [=](QPoint pos) {
             auto* m = new QMenu(this);
             m->setAttribute(Qt::WA_DeleteOnClose);
-            m->addActions({aToggle, aGroup, aUngroup, aDetach, aSlowZoom, aCopyAttr, aPasteAttr});
-            const Clip& c = tl.clips[timeline->selected()];
+            const int at = timeline->selected();
+            const Clip& c = tl.clips[at];
+            if (c.nested) m->addAction("Open compound clip", this, [this, at] { enterCompound(at); });
+            m->addActions({aToggle, aGroup, aUngroup, aCompound, aBreak, aDetach, aSlowZoom, aCopyAttr, aPasteAttr});
+            aBreak->setEnabled(c.nested != nullptr);
             aGroup->setEnabled(timeline->canGroup());
             aUngroup->setEnabled(timeline->canUngroup());
             aDetach->setEnabled(c.kind == ClipKind::Video && !c.still);
             aPasteAttr->setEnabled(timeline->pastableAttributes());
-            connect(m, &QMenu::aboutToHide, this, [=] { for (QAction* a : {aGroup, aUngroup, aDetach, aPasteAttr}) a->setEnabled(true); });   // the shortcuts explain what is missing
+            connect(m, &QMenu::aboutToHide, this, [=] { for (QAction* a : {aGroup, aUngroup, aBreak, aDetach, aPasteAttr}) a->setEnabled(true); });   // the shortcuts explain what is missing
             m->popup(pos);
         });
         act("nudgeBack", "Nudge back", nullptr, [this] { need(timeline->nudgeSelected(-1), "Cannot nudge: select a clip with room (Main clips stay packed while the magnet is on)"); });
@@ -241,6 +249,11 @@ public:
             QWidget* s = inspector->openSection("Speed");
             need(s, "Select a video or audio clip first");
             if (auto* sp = s ? s->findChild<QDoubleSpinBox*>("speedSpin") : nullptr) { sp->setFocus(); sp->selectAll(); }
+        });
+        act("curveSpeed", "Speed curve", nullptr, [this] {
+            QWidget* s = inspector->openSection("Speed");
+            need(s, "Select a video, audio or compound clip first");
+            if (auto* b = s ? s->findChild<QComboBox*>("curvePreset") : nullptr) { b->setFocus(); b->showPopup(); }
         });
         act("keyframe", "Keyframe", nullptr, [this] { need(inspector->toggleKeyframe(), "Select a clip on an unlocked track and put the playhead on it"); });
         act("prevKey", "Previous keyframe", nullptr, [this] { need(inspector->jumpKey(-1), "No earlier keyframe"); });
@@ -343,6 +356,8 @@ public:
         more->setFocusPolicy(Qt::NoFocus);
         more->setPopupMode(QToolButton::InstantPopup);
         auto* moreMenu = new QMenu(more);
+        moreMenu->addActions({aAdjust, aCompound});
+        moreMenu->addSeparator();
         moreMenu->addActions({aImportSrt, aExportSrt, aStill, aRelink});
         moreMenu->addSeparator();
         moreMenu->addActions({scopesAct, meterAct, aPrefs});
@@ -392,6 +407,12 @@ public:
         top->setStretchFactor(2, 0);
 
         QHBoxLayout* tools = bar("toolRow", 8);
+        backBtn = new QPushButton("Back to the main timeline");
+        backBtn->setObjectName("back");
+        backBtn->setFocusPolicy(Qt::NoFocus);
+        backBtn->hide();
+        connect(backBtn, &QPushButton::clicked, this, [this] { leaveCompound(); });
+        tools->addWidget(backBtn);
         for (QAction* a : {aUndo, aRedo}) tools->addWidget(button(a, false));
         sep(tools);
         for (QAction* a : {aSelect, aBlade}) tools->addWidget(button(a, false));
@@ -475,8 +496,9 @@ public:
         });
         connect(&lib, &MediaLibrary::proxyProgress, this, [this](int i) { showProxy(i); });
         connect(&lib, &MediaLibrary::reverseProgress, this, [this] {
-            for (const Clip& c : tl.clips)
+            visitClips(tl, [this](const Clip& c) {
                 if (lib.reverseState(c) == ReverseState::Failed) warnOnce("reverse:" + c.reverseKey(), "Could not reverse " + QFileInfo(c.path).fileName());
+            });
             showProxy(-1);
             timeline->update();                      // the "Reversing…" badges
         });
@@ -515,7 +537,7 @@ public:
         stats->start(1000);
 
         autosave = new QTimer(this);
-        connect(autosave, &QTimer::timeout, this, [this] { if (modified) ::saveProject(tl, autosavePath(), nullptr); });
+        connect(autosave, &QTimer::timeout, this, [this] { if (modified) ::saveProject(document(), autosavePath(), nullptr); });
         autosave->start(prefs.autosaveSeconds * 1000);
 
         updateTitle();
@@ -669,10 +691,11 @@ private:
     // Proxies for clips from the playhead onward come first.
     void setProxyFocus() {
         std::vector<const Clip*> ahead;
-        for (const Clip& c : tl.clips) if (c.end() > playhead && !c.path.isEmpty()) ahead.push_back(&c);
+        for (const Clip& c : tl.clips) if (c.end() > playhead && (!c.path.isEmpty() || c.nested)) ahead.push_back(&c);
         std::stable_sort(ahead.begin(), ahead.end(), [](const Clip* a, const Clip* b) { return a->start < b->start; });
         QStringList paths;
-        for (const Clip* c : ahead) if (!paths.contains(c->path)) paths << c->path;
+        const auto add = [&](const Clip& c) { if (!c.path.isEmpty() && !paths.contains(c.path)) paths << c.path; };
+        for (const Clip* c : ahead) { add(*c); if (c->nested) visitClips(*c->nested, add); }
         lib.setFocus(paths);
     }
 
@@ -726,8 +749,88 @@ private:
         return r == QMessageBox::Discard || (r == QMessageBox::Save && saveProject());
     }
 
+    // ---- compound clips: the window edits the inner timeline, `outer` keeps what is around it ----
+
+    // Puts an edited inner timeline back into clip i of t. A clip that played all of it still does. An empty one goes away.
+    static void putInner(Timeline& t, int i, const Timeline& inner) {
+        const double dur = inner.duration();
+        const std::vector<int> ride = t.riders(t.starts());
+        if (dur <= 0) {
+            t.clips.erase(t.clips.begin() + i);
+            if (t.magnetMain) t.packMain();
+            return;
+        }
+        Clip& c = t.clips[i];
+        const bool whole = c.in < 1e-6 && std::abs(c.out - c.srcDur) < 1e-6;
+        c.nested = std::make_shared<const Timeline>(inner);
+        c.srcDur = dur;
+        c.out = whole ? dur : std::min(c.out, dur);
+        if (c.out - c.in < 0.1) c.in = std::max(0.0, c.out - 0.1);
+        if (t.magnetMain) t.packMain(true, ride);
+        if (!(t.magnetMain && c.track == 0)) t.settle({i});
+    }
+
+    // The whole project, also while a compound clip is open.
+    Timeline document() const {
+        Timeline t = tl;
+        bool changed = !undo.empty();
+        for (auto o = outer.rbegin(); o != outer.rend(); ++o) {
+            Timeline p = o->tl;
+            if (changed) putInner(p, o->clip, t);
+            t = std::move(p);
+            changed |= !o->undo.empty();
+        }
+        return t;
+    }
+
+    void showTimeline(double at) {
+        magnetAct->setChecked(tl.magnetMain);
+        linkAct->setChecked(tl.linkMain);
+        backBtn->setVisible(!outer.empty());
+        timeline->setSelected(-1);
+        playhead = std::clamp(at, 0.0, tl.duration());
+        inspector->setPlayhead(playhead);
+        timeline->setPlayhead(playhead, false);
+        timeline->zoomToFit();
+        requestFrame(true);
+    }
+
+    void enterCompound(int i) {
+        if (i < 0 || i >= int(tl.clips.size()) || !tl.clips[i].nested) return;
+        halt();
+        const Clip c = tl.clips[i];
+        const double at = playhead >= c.start && playhead < c.end() ? c.srcAt(playhead) : 0;
+        outer.push_back({std::move(tl), i, std::move(undo), std::move(redo)});
+        tl = *c.nested;
+        undo.clear();
+        redo.clear();
+        showTimeline(at);
+    }
+
+    void leaveCompound() {
+        if (outer.empty()) return;
+        halt();
+        const Timeline inner = std::move(tl);
+        const bool changed = !undo.empty();
+        const double at = playhead;
+        Outer o = std::move(outer.back());
+        outer.pop_back();
+        tl = std::move(o.tl);
+        undo = std::move(o.undo);
+        redo = std::move(o.redo);
+        const double start = tl.clips[o.clip].start;
+        if (changed) {
+            Timeline before = tl;
+            putInner(tl, o.clip, inner);
+            commit(std::move(before));
+        }
+        showTimeline(start + at);
+    }
+
     void resetDocument(Timeline t, const QString& path) {
         halt();
+        outer.clear();
+        backBtn->hide();
         tl = std::move(t);
         magnetAct->setChecked(tl.magnetMain);
         linkAct->setChecked(tl.linkMain);
@@ -756,11 +859,11 @@ private:
         QString err;
         if (!loadProject(path, t, &err)) { QMessageBox::warning(this, "Open project", err); return false; }
         QStringList missing;
-        for (const Clip& c : t.clips) {
-            if (c.path.isEmpty()) continue;
+        visitClips(t, [&](const Clip& c) {
+            if (c.path.isEmpty()) return;
             if (QFileInfo::exists(c.path)) importFiles({c.path});
             else if (!missing.contains(c.path)) missing << c.path;
-        }
+        });
         showEditor();                                // also when the project has no media
         resetDocument(std::move(t), path);
         if (QDir::cleanPath(path) != QDir::cleanPath(autosavePath())) addRecent(dataDir(), path);
@@ -775,9 +878,11 @@ private:
 
     // Clips and colour presets whose file is gone get the file of the same name from a folder the user chooses. One undo step.
     void relinkFiles() {
+        while (!outer.empty()) leaveCompound();
         QStringList missing;
-        for (const Clip& c : tl.clips) for (const QString& p : {c.path, c.fx.lut})
-            if (!p.isEmpty() && !QFileInfo::exists(p) && !missing.contains(p)) missing << p;
+        visitClips(tl, [&](const Clip& c) {
+            for (const QString& p : {c.path, c.fx.lut}) if (!p.isEmpty() && !QFileInfo::exists(p) && !missing.contains(p)) missing << p;
+        });
         if (missing.isEmpty()) { theme::toast(this, "No file is missing"); return; }
         const QString dir = QFileDialog::getExistingDirectory(this, "Where are the files now?", QFileInfo(projectPath).absolutePath());
         if (!dir.isEmpty()) relinkFrom(missing, dir);
@@ -789,12 +894,12 @@ private:
         QApplication::restoreOverrideCursor();
         if (found.isEmpty()) { theme::toast(this, "None of the missing files is in that folder"); return; }
         Timeline before = tl;
-        for (Clip& c : tl.clips) {
+        editClips(tl, [&](Clip& c) {
             c.path = found.value(c.path, c.path);
             c.fx.lut = found.value(c.fx.lut, c.fx.lut);
-        }
+        });
         QStringList media;
-        for (const Clip& c : tl.clips) if (!c.path.isEmpty() && QFileInfo::exists(c.path) && !media.contains(c.path)) media << c.path;
+        visitClips(tl, [&](const Clip& c) { if (!c.path.isEmpty() && QFileInfo::exists(c.path) && !media.contains(c.path)) media << c.path; });
         importFiles(media);
         commit(std::move(before));
         timeline->update();
@@ -869,7 +974,7 @@ private:
 
     bool saveTo(const QString& path) {
         QString err;
-        if (!::saveProject(tl, path, &err)) { QMessageBox::warning(this, "Save project", err); return false; }
+        if (!::saveProject(document(), path, &err)) { QMessageBox::warning(this, "Save project", err); return false; }
         projectPath = path;
         setClean();
         addRecent(dataDir(), path);
@@ -1040,9 +1145,11 @@ private:
     void showPrefs() {
         PrefsDialog d(prefs, dataDir() + "/cache", [this] {
             QStringList keep;                          // the reversed copies of this project, also those that undo brings back
-            const auto collect = [&](const Timeline& t) { for (const Clip& c : t.clips) if (c.reversed) keep << lib.reversedFile(c); };
+            const auto collect = [&](const Timeline& t) { visitClips(t, [&](const Clip& c) { if (c.reversed) keep << lib.reversedFile(c); }); };
+            const auto stacks = [&](const std::vector<Timeline>& a, const std::vector<Timeline>& b) { for (const auto* s : {&a, &b}) for (const Timeline& t : *s) collect(t); };
             collect(tl);
-            for (const auto* stack : {&undo, &redo}) for (const Timeline& t : *stack) collect(t);
+            stacks(undo, redo);
+            for (const Outer& o : outer) { collect(o.tl); stacks(o.undo, o.redo); }
             return lib.deleteUnused(keep);
         }, this);
         if (d.exec() == QDialog::Accepted) applyPrefs(d.prefs());
@@ -1075,10 +1182,10 @@ private:
         QHash<QString, QString> map;
         for (int i = 0; i < lib.count(); ++i)
             if (!lib.at(i).proxy.isEmpty()) map.insert(lib.at(i).path, lib.at(i).proxy);
-        for (const Clip& c : tl.clips) {
+        visitClips(tl, [&](const Clip& c) {
             lib.reverse(c);
             if (c.reversed && lib.reverseState(c) == ReverseState::Ready) map.insert(c.reverseKey(), lib.reversedFile(c));
-        }
+        });
         if (map != pathMap) renderer.setPathMap(pathMap = map);
     }
 
@@ -1104,8 +1211,9 @@ private:
     }
 
     void exportVideo() {
+        const Timeline tl = document();                // the whole film, also when a compound clip is open
         if (tl.clips.empty()) { QMessageBox::information(this, "Export", "The timeline is empty."); return; }
-        const auto [rin, rout] = timeline->hasRange() ? timeline->range() : std::pair<double, double>{0, 0};
+        const auto [rin, rout] = outer.empty() && timeline->hasRange() ? timeline->range() : std::pair<double, double>{0, 0};
         ExportDialog d(tl, besideProject(".mp4"), this, {rin, rout});
         if (d.exec() != QDialog::Accepted) return;
         const Timeline src = d.rangeOnly() ? cropToRange(tl, rin, rout) : tl;
@@ -1150,6 +1258,9 @@ private:
     std::vector<QListWidgetItem*> items;
     std::deque<int> appendQueue;
     std::vector<Timeline> undo, redo;
+    struct Outer { Timeline tl; int clip; std::vector<Timeline> undo, redo; };
+    std::vector<Outer> outer;                        // around the open compound clip, outermost first
+    QPushButton* backBtn;
     QHash<QString, QString> pathMap;                 // what the preview thread was last told
     QTimer timer;
     FineTimer fineTimer;

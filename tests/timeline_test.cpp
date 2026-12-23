@@ -288,9 +288,10 @@ int main(int argc, char** argv) {
             for (int i = 0; i < 4; ++i) f.add(ClipKind::Video, i * 4, 4, 0);
             for (int i = 0; i < 4; ++i) f.add(ClipKind::Video, i * 4 + 1, 2, 1 + i % 2);
             for (int i = 0; i < 3; ++i) f.add(ClipKind::Audio, i * 5, 1.5, 3 + i % 2);
+            if (round % 4 == 0) for (int i : {0, 5}) f.tl.clips[i].curve = {{0, 1}, {f.tl.clips[i].out, 1.0001}};
             if (round % 3 == 0) { f.tl.clips[4].group = f.tl.clips[8].group = 1; f.tl.clips[1].group = f.tl.clips[10].group = 2; }
             for (int step = 0; step < 25 && !f.tl.clips.empty(); ++step) {
-                const int i = pick(int(f.tl.clips.size())), op = pick(12);
+                const int i = pick(int(f.tl.clips.size())), op = pick(14);
                 const Clip c = f.tl.clips[i];
                 f.v.setPlayhead(pick(200) / 10.0, false);
                 if (op < 5) {
@@ -304,7 +305,15 @@ int main(int argc, char** argv) {
                     else if (op == 8) f.v.duplicateSelected();
                     else if (op == 9) f.v.trimToPlayhead(pick(2));
                     else if (op == 10) f.v.nudgeSelected(pick(9) - 4);
-                    else f.v.moveSelectedTracks(pick(2) ? 1 : -1);
+                    else if (op == 11) f.v.moveSelectedTracks(pick(2) ? 1 : -1);
+                    else if (op == 12) {
+                        std::vector<int> two{i, pick(int(f.tl.clips.size()))};
+                        f.click(f.at(c.start + c.length() / 2, c.track));
+                        const Clip& o = f.tl.clips[two[1]];
+                        f.click(f.at(o.start + o.length() / 2, o.track), Qt::ControlModifier);
+                        f.v.compoundSelected();
+                    } else if (f.tl.clips[i].nested) f.v.breakSelected();
+                    else f.v.addAdjustment();
                 }
                 double end = 0;
                 std::vector<const Clip*> main;

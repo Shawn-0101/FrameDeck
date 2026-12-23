@@ -49,6 +49,9 @@ struct AppTestAccess {
     static bool stepOn(MainWindow& w) { return w.timer.isActive() && w.shuttleRate != 0; }
     static void shuttle(MainWindow& w, double r) { w.setShuttle(r); }
     static void split(MainWindow& w) { w.splitAtPlayhead(); }
+    static Timeline document(MainWindow& w) { return w.document(); }
+    static void enter(MainWindow& w, int i) { w.enterCompound(i); }
+    static void reset(MainWindow& w, const Timeline& t) { w.resetDocument(t, {}); }
     static ScopeView* scopes(MainWindow& w) { return w.scopes; }
     static void prefs(MainWindow& w, const Prefs& p) { w.applyPrefs(p); }
     static void srt(MainWindow& w, const QString& p) { w.importSubtitlesFrom(p); }
@@ -923,6 +926,67 @@ static void commandTests(Rig& r) {
         CK(!r.w.findChild<QAction*>("meter")->isChecked());
         A::prefs(r.w, Prefs{});
         CK(r.undos() == 0);
+    }
+
+    // --- compound clips: open, change, back, save, undo
+    {
+        const Qt::KeyboardModifiers alt = Qt::AltModifier;
+        r.go("compound clip", F, {1, 3}, 1.0, true, key(Qt::Key_G, alt), [&](const Timeline& x) { CK(x.clips.size() == F.clips.size() - 1 && x.clips.back().nested); });
+        r.go("compound clip of a sound", F, {5}, 1.0, false, key(Qt::Key_G, alt));
+        r.go("break something else", F, {0}, 1.0, false, key(Qt::Key_G, alt | Qt::ShiftModifier));
+        ctx = "open a compound clip";
+        Timeline t = F; t.linkMain = false;
+        r.load(t, {1}, 3.0);
+        r.press(Qt::Key_G, alt);
+        const int at = int(r.tl.clips.size()) - 1;
+        const QByteArray whole = snapshot(r.tl);
+        CK(r.undos() == 1);
+        auto* back = r.w.findChild<QPushButton*>("back");
+        CK(!back->isVisible());
+        const Clip c = r.tl.clips[at];
+        QTest::mouseDClick(r.tv, Qt::LeftButton, {}, QPoint(int(r.tv->tToX(c.start + 1)), r.tv->rowY(c.track) + 20));
+        CK(back->isVisible() && r.tl.clips.size() == 1 && r.undos() == 0);
+        CK(snapshot(A::document(r.w)) == whole);                // looking changes nothing
+        back->click();
+        CK(!back->isVisible() && snapshot(r.tl) == whole && r.undos() == 1);
+        A::enter(r.w, at);
+        A::seek(r.w, 1.0);
+        r.press(Qt::Key_W);                                     // 2.5 s long, now 1 s
+        CK(r.undos() == 1);
+        NR(r.tl.duration(), 1.0);
+        const Timeline doc = A::document(r.w);
+        NR(doc.clips[at].length(), 1.0); NR(doc.clips[1].start, 3.5);   // saved with the change, Main packed
+        back->click();
+        CK(snapshot(r.tl) == snapshot(doc) && r.undos() == 2);
+        r.press(Qt::Key_Z, Qt::ControlModifier); CK(snapshot(r.tl) == whole);
+        A::enter(r.w, at);
+        r.press(Qt::Key_A, Qt::ControlModifier); r.press(Qt::Key_Delete);
+        CK(r.tl.clips.empty());
+        back->click();
+        CK(int(r.tl.clips.size()) == at);                       // emptied: the clip is gone
+        r.press(Qt::Key_Z, Qt::ControlModifier); CK(snapshot(r.tl) == whole);
+        A::enter(r.w, at);
+        A::reset(r.w, F);
+        CK(!back->isVisible() && snapshot(r.tl) == snapshot(F));
+    }
+
+    // --- speed curve through the panel
+    {
+        ctx = "speed curve";
+        r.load(F, {0}, 1.0);
+        auto preset = [&] { return A::inspector(r.w)->findChild<QComboBox*>("curvePreset"); };
+        CK(preset());
+        preset()->setCurrentIndex(2);                           // Hero
+        QCoreApplication::processEvents();
+        CK(r.undos() == 1 && !r.tl.clips[0].curve.empty());
+        NR(r.tl.clips[1].start, r.tl.clips[0].end());           // Main stays packed
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        CK(A::inspector(r.w)->findChild<QWidget*>("speedCurve"));
+        A::inspector(r.w)->grab();
+        preset()->setCurrentIndex(0);
+        QCoreApplication::processEvents();
+        CK(r.tl.clips[0].curve.empty() && r.undos() == 2);
+        NR(r.tl.clips[1].start, 2.5);
     }
 
     // --- linkage

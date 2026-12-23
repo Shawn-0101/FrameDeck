@@ -29,7 +29,9 @@ private:
     using Ref = std::function<double&(bool write)>;
     Clip& clip();
     void edit(const std::function<void()>& f);     // one undoable edit
-    bool setSpeed(double v);                       // false = refused, would overlap the next clip
+    // Speed changes: the clip gets longer or shorter. On a packed Main track the others move; elsewhere false = refused, no room.
+    bool setTiming(const std::function<void(Clip&)>& f);
+    bool setSpeed(double v) { return setTiming([v](Clip& c) { c.speed = v; }); }
     bool locked();                                 // the shown clip is on a locked track: nothing can be edited
     int keyIndex();                                // keyframe within half a frame of the playhead, -1 = none
     int segmentKey();                              // keyframe at or before the playhead that has a next one, -1 = none

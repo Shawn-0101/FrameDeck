@@ -116,6 +116,73 @@ int main() {
         CHECK(m.keys.empty() && m.tf.x == 0.3 && m.volume == 0.5);
     }
 
+    {   // speed curves: length = integral of 1 / speed, the source time never jumps, cuts and trims keep the picture
+        for (const SpeedPreset& p : speedPresets()) for (int rev = 0; rev < 2; ++rev) for (double sp : {1.0, 2.0}) {
+            Timeline t;
+            Clip c = Clip::media(ClipKind::Video, "a", 20, 3, 1);
+            c.in = 2; c.out = 14; c.reversed = rev; c.speed = sp;
+            for (const SpeedPoint& q : p.points) c.curve.push_back({c.in + q.s * 12, q.v});
+            const auto v = [&](double s) {
+                double x = 1;
+                for (size_t i = 0; i + 1 < c.curve.size(); ++i)
+                    if (s >= c.curve[i].s && s <= c.curve[i + 1].s) x = c.curve[i].v + (c.curve[i + 1].v - c.curve[i].v) * (s - c.curve[i].s) / (c.curve[i + 1].s - c.curve[i].s);
+                return x * sp;
+            };
+            double len = 0;
+            for (int i = 0; i < 60000; ++i) len += 12.0 / 60000 / v(2 + (i + 0.5) * 12 / 60000);
+            CHECK(std::abs(c.length() - len) < 1e-4);
+            CHECK(std::abs(c.origAt(c.start) - (rev ? 14 : 2)) < 1e-9 && std::abs(c.origAt(c.end()) - (rev ? 2 : 14)) < 1e-6);
+            for (double x = 0.05; x < c.length() - 0.05; x += 0.1) {
+                const double now = c.origAt(c.start + x), next = c.origAt(c.start + x + 1e-5);
+                CHECK(std::abs(std::abs(next - now) / 1e-5 - c.speedAt(c.start + x)) < 0.01 && (next > now) == !rev);
+                CHECK(std::abs(c.speedAt(c.start + x) - v(now)) < 1e-6);
+            }
+            t.clips = {c};
+            const double cut = c.start + c.length() * 0.37;
+            CHECK(t.split(0, cut) && std::abs(t.clips[0].end() - cut) < 1e-9 && std::abs(t.clips[1].end() - c.end()) < 1e-9);
+            for (const Clip& k : t.clips) for (double x = k.start + 0.01; x < k.end(); x += 0.2) CHECK(std::abs(k.origAt(x) - c.origAt(x)) < 1e-6);
+            Clip m = c;
+            m.moveEdge(c.start + 0.5, true);
+            CHECK(std::abs(m.start - c.start - 0.5) < 1e-9 && std::abs(m.end() - c.end()) < 1e-6 && std::abs(m.origAt(cut) - c.origAt(cut)) < 1e-6);
+            m.moveEdge(c.end() - 0.3, false);
+            CHECK(std::abs(m.end() - c.end() + 0.3) < 1e-6 && std::abs(m.origAt(cut) - c.origAt(cut)) < 1e-6);
+            m.moveEdge(1e6, false); m.moveEdge(-1e6, true);
+            CHECK(m.in > -1e-9 && m.out < 20 + 1e-6 && m.start >= 0);
+        }
+    }
+    {   // compound clips: made and undone again, everything is where it was
+        Timeline t;
+        t.clips = {Clip::media(ClipKind::Video, "a", 4, 0, 0), Clip::media(ClipKind::Video, "b", 4, 4, 0), Clip::media(ClipKind::Video, "c", 4, 8, 0),
+                   Clip::media(ClipKind::Video, "o", 2, 5, 2), Clip::media(ClipKind::Audio, "s", 3, 4.5, 4)};
+        t.clips[3].group = t.clips[4].group = 3;
+        CHECK(t.makeCompound({4}) < 0 && t.makeCompound({}) < 0 && t.makeCompound({9}) < 0 && t.clips.size() == 5);
+        const int i = t.makeCompound({4, 1, 3});
+        CHECK(i == 2 && t.clips.size() == 3 && t.clips[i].nested && t.clips[i].start == 4 && t.clips[i].length() == 4 && t.clips[i].track == 0);
+        const Timeline& in = *t.clips[i].nested;
+        CHECK(in.trackCount() == 3 && in.clips.size() == 3 && in.clips[0].start == 0 && in.clips[1].start == 1 && in.clips[2].start == 0.5);
+        CHECK(in.clips[1].track == 1 && in.clips[2].track == 2 && in.tracks[2].kind == TrackKind::Audio && in.magnetMain);
+        int seen = 0;
+        visitClips(t, [&](const Clip&) { ++seen; });
+        CHECK(seen == 6);
+        Timeline copy = t;
+        editClips(copy, [](Clip& c) { if (c.path == "o") c.path = "new"; });
+        CHECK(copy.clips[i].nested->clips[1].path == "new" && t.clips[i].nested->clips[1].path == "o");
+        Timeline part = t;                                  // trimmed: only what was left comes out
+        part.clips[i].in = 1; part.clips[i].start = 5;
+        CHECK(part.breakCompound(i) && part.clips[2].start == 5 && part.clips[2].in == 1 && part.clips[2].length() == 3);
+        copy.clips[i].speed = 2;
+        CHECK(!copy.breakCompound(i) && copy.clips.size() == 3);
+        CHECK(t.breakCompound(i) && t.clips.size() == 5 && t.clips[2].path == "b" && t.clips[2].start == 4 && t.clips[2].track == 0);
+        CHECK(t.clips[3].start == 5 && t.clips[3].track > 0 && t.clips[4].start == 4.5 && t.clips[3].group && t.clips[3].group == t.clips[4].group);
+    }
+    {   // an adjustment layer goes above what lies in its time
+        Timeline t;
+        t.clips = {Clip::media(ClipKind::Video, "a", 4, 0, 0), Clip::media(ClipKind::Video, "b", 4, 0, 1)};
+        const int a = t.addAdjustment(1);
+        CHECK(t.clips[a].track == 2 && t.clips[a].length() == 5 && t.clips[t.addAdjustment(20)].track == 1);
+        CHECK(sharedAttributes(t.clips[a], t.clips[0]) == (AttrColour | AttrEffects | AttrMask));
+    }
+
     // freeze frame: split at 4, 2 s still of source frame 4, later clips on that track move right, other tracks not
     Timeline z;
     z.linkMain = false;

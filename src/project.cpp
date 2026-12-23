@@ -13,7 +13,7 @@
 namespace {
 
 const std::pair<const char*, ClipKind> kClipKinds[] = {
-    {"video", ClipKind::Video}, {"image", ClipKind::Image}, {"audio", ClipKind::Audio}, {"text", ClipKind::Text}};
+    {"video", ClipKind::Video}, {"image", ClipKind::Image}, {"audio", ClipKind::Audio}, {"text", ClipKind::Text}, {"adjust", ClipKind::Adjust}, {"compound", ClipKind::Compound}};
 const std::pair<const char*, TrackKind> kTrackKinds[] = {{"visual", TrackKind::Visual}, {"audio", TrackKind::Audio}};
 const std::pair<const char*, Transition> kTransitions[] = {
     {"none", Transition::None}, {"crossfade", Transition::Crossfade}, {"fadeBlack", Transition::FadeBlack},
@@ -73,6 +73,12 @@ QJsonObject clipJson(const Clip& c) {
     j["group"] = c.group;
     j["srcDur"] = c.srcDur;
     j["speed"] = c.speed;
+    if (!c.curve.empty()) {
+        QJsonArray curve;
+        for (const SpeedPoint& p : c.curve) curve.append(QJsonArray{p.s, p.v});
+        j["speedCurve"] = curve;
+    }
+    if (c.nested) j["timeline"] = toJson(*c.nested);
     j["still"] = c.still;
     j["volume"] = c.volume;
     j["muted"] = c.muted;
@@ -261,6 +267,33 @@ bool readKeys(const QJsonObject& o, std::vector<Keyframe>& keys, QString& err) {
     return true;
 }
 
+bool readCurve(const QJsonObject& o, std::vector<SpeedPoint>& curve, QString& err) {
+    const QJsonValue v = o.value("speedCurve");
+    if (v.isUndefined()) return true;
+    const QJsonArray arr = v.toArray();
+    for (const QJsonValue& p : arr) {
+        const SpeedPoint q{p.toArray().at(0).toDouble(-1), p.toArray().at(1).toDouble()};
+        if (!(q.s >= 0 && q.s < 1e9 && q.v >= 0.01 && q.v <= 100) || (!curve.empty() && q.s <= curve.back().s)) {
+            err = "'speedCurve' must hold [source time, speed] pairs in order, with speeds of 0.01..100";
+            return false;
+        }
+        curve.push_back(q);
+    }
+    return true;
+}
+
+bool parseTimeline(const QJsonObject& o, Timeline& t, QString& err, int depth = 0);
+
+bool readNested(const QJsonObject& o, Clip& c, QString& err, int depth) {
+    if (c.kind != ClipKind::Compound) return true;
+    const QJsonValue v = o.value("timeline");
+    if (!v.isObject() || depth > 20) { err = "a compound clip needs a 'timeline'"; return false; }
+    auto t = std::make_shared<Timeline>();
+    if (!parseTimeline(v.toObject(), *t, err, depth + 1)) return false;
+    c.nested = std::move(t);
+    return true;
+}
+
 // A name this version does not know (a newer file) means no animation, not a broken file.
 bool readAnim(const QJsonObject& o, const char* key, Anim& v, QString& err) {
     const QJsonValue x = o.value(key);
@@ -280,7 +313,7 @@ bool readEnumOr(const QJsonObject& o, const char* key, E& v, const std::pair<con
     return true;
 }
 
-bool parseClip(const QJsonObject& o, Clip& c, QString& err) {
+bool parseClip(const QJsonObject& o, Clip& c, QString& err, int depth) {
     QJsonObject tf, color, fx, style, anim, mask;
     return readEnum(o, "kind", c.kind, kClipKinds, err)
         && readStr(o, "path", c.path, err)
@@ -295,6 +328,7 @@ bool parseClip(const QJsonObject& o, Clip& c, QString& err) {
         && readObj(o, "tf", tf, err)
         && readTf(tf, c.tf, err)
         && readKeys(o, c.keys, err)
+        && readCurve(o, c.curve, err) && readNested(o, c, err, depth)
         && readObj(o, "color", color, err)
         && readNum(color, "brightness", c.color.brightness, err)
         && readNum(color, "contrast", c.color.contrast, err)
@@ -331,7 +365,7 @@ bool parseClip(const QJsonObject& o, Clip& c, QString& err) {
 }
 
 // Parses into a temporary Timeline, so a failure never touches the caller's data.
-bool parseTimeline(const QJsonObject& o, Timeline& t, QString& err) {
+bool parseTimeline(const QJsonObject& o, Timeline& t, QString& err, int depth) {
     const QJsonValue version = o.value("version");
     if (!version.isDouble() || version.toDouble() != 1) { err = "'version' must be 1"; return false; }
     if (!readInt(o, "width", t.width, err) || !readInt(o, "height", t.height, err)
@@ -382,7 +416,7 @@ bool parseTimeline(const QJsonObject& o, Timeline& t, QString& err) {
         for (int i = 0; i < arr.size(); ++i) {
             if (!arr[i].isObject()) { err = QString("clips[%1] must be an object").arg(i); return false; }
             Clip c;
-            if (!parseClip(arr[i].toObject(), c, err)) { err = QString("clips[%1]: %2").arg(i).arg(err); return false; }
+            if (!parseClip(arr[i].toObject(), c, err, depth)) { err = QString("clips[%1]: %2").arg(i).arg(err); return false; }
             t.clips.push_back(c);
         }
     }
