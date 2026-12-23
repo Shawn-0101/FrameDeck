@@ -5,6 +5,8 @@
 #include "mediapanel.h"
 #include "model.h"
 #include "playback.h"
+#include "preview.h"
+#include "keypanel.h"
 #include "inspector.h"
 #include "keymap.h"
 #include "keysdialog.h"
@@ -33,26 +35,6 @@ struct FineTimer {
         if (v) timeBeginPeriod(1); else timeEndPeriod(1);
     }
     ~FineTimer() { set(false); }
-};
-
-// Frames are decoded at this widget's pixel size (pixelBox), so paintEvent draws them 1:1.
-// Letting Qt shrink a bigger frame instead aliases thin highlights into white specks.
-class PreviewWidget : public QWidget {
-public:
-    using QWidget::QWidget;
-    QImage img;
-    std::function<void()> onResize;
-    QSize pixelBox() const { return size() * devicePixelRatioF(); }
-protected:
-    void resizeEvent(QResizeEvent*) override { if (onResize) onResize(); }
-    void paintEvent(QPaintEvent*) override {
-        QPainter p(this);
-        p.fillRect(rect(), Qt::black);
-        if (img.isNull()) return;
-        p.setRenderHint(QPainter::SmoothPixmapTransform);   // only matters for a frame from before a resize
-        QSize s = img.size().scaled(size(), Qt::KeepAspectRatio);
-        p.drawImage(QRect(QPoint((width() - s.width()) / 2, (height() - s.height()) / 2), s), img);
-    }
 };
 
 // Video, image and audio files among the given paths; folders are searched recursively.
@@ -90,6 +72,9 @@ public:
         fullView->setWindowFlag(Qt::Window);
         fullView->onResize = preview->onResize;
 
+        preview->onGuides = [this] { guidesAct->setChecked(true); };
+        fullView->onGuides = preview->onGuides;
+
         panel = new MediaPanel(&lib);
         bin = panel->bin;
 
@@ -100,6 +85,18 @@ public:
         inspector->commit = [this](Timeline b) { commit(std::move(b)); };
         connect(inspector, &Inspector::changed, this, [this] { requestFrame(true); timeline->update(); });
         connect(timeline, &TimelineView::selectionChanged, inspector, &Inspector::showClip);
+        keyPanel = new KeyPanel(&tl);
+        keyPanel->hide();
+        keyPanel->commit = [this](Timeline b) { commit(std::move(b)); };
+        keyPanel->changed = [this] { inspector->showClip(timeline->selected()); requestFrame(true); timeline->update(); };
+        keyPanel->seek = [this](double t) { seekTo(t); };
+        connect(timeline, &TimelineView::selectionChanged, this, [this](int i) { keyPanel->showClip(i); });
+        connect(inspector, &Inspector::changed, this, [this] { keyPanel->update(); });
+        connect(timeline, &TimelineView::hovered, this, [this](double t) {
+            if (playing) return;
+            axisTime = t;
+            sendFrame(t < 0);                          // while hovering the nearest quick frame, then the exact one of the playhead
+        });
         connect(inspector, &Inspector::seekRequested, this, [this](double t) { seekTo(t); });
 
         timeLabel = new QLabel("00:00.00 / 00:00.00");
@@ -291,6 +288,20 @@ public:
         // view
         QAction* aFull = act("fullscreen", "Fullscreen preview", "fullscreen", [this] { setFullPreview(!fullView->isVisible()); });
         QAction* aKeys = act("keys", "Keyboard shortcuts", "keyboard", [this] { KeysDialog(&keys, this).exec(); });
+        const auto zoomBy = [this](double k) { view()->setZoom(view()->zoom() * k); };
+        act("playerZoomIn", "Zoom in on the picture", nullptr, [=] { zoomBy(1.25); });
+        act("playerZoomOut", "Zoom out of the picture", nullptr, [=] { zoomBy(0.8); });
+        act("playerFit", "Fit the picture", nullptr, [this] { view()->setZoom(1); });
+        QAction* aRulers = act("rulers", "Rulers", nullptr);
+        guidesAct = act("guides", "Guides", nullptr);
+        QAction* aAxis = act("previewAxis", "Preview under the mouse", "eye");
+        QAction* aKeyPanel = act("keyPanel", "Keyframe panel", nullptr);
+        for (QAction* a : {aRulers, guidesAct, aAxis, aKeyPanel}) a->setCheckable(true);
+        connect(aRulers, &QAction::toggled, this, [this](bool on) { preview->setRulers(on); fullView->setRulers(on); });
+        connect(guidesAct, &QAction::toggled, this, [this](bool on) { preview->setGuides(on); fullView->setGuides(on); });
+        connect(aAxis, &QAction::toggled, this, [this](bool on) { timeline->setPreviewAxis(on); });
+        tipBase["previewAxis"] = "Move the mouse over the timeline to see the picture there; the playhead stays";
+        connect(aKeyPanel, &QAction::toggled, this, [this](bool on) { keyPanel->showClip(timeline->selected()); keyPanel->setVisible(on); });
         scopesAct = act("scopes", "Colour scopes", nullptr);
         meterAct = act("meter", "Sound meter", nullptr);
         for (QAction* a : {scopesAct, meterAct}) a->setCheckable(true);
@@ -360,7 +371,7 @@ public:
         moreMenu->addSeparator();
         moreMenu->addActions({aImportSrt, aExportSrt, aStill, aRelink});
         moreMenu->addSeparator();
-        moreMenu->addActions({scopesAct, meterAct, aPrefs});
+        moreMenu->addActions({aRulers, guidesAct, aKeyPanel, scopesAct, meterAct, aPrefs});
         more->setMenu(moreMenu);
         topRow->addWidget(more);
         QToolButton* exportBtn = button(aExport, true);
@@ -422,6 +433,7 @@ public:
         tools->addWidget(button(aSnap, false));
         tools->addWidget(button(magnetAct, false));
         tools->addWidget(button(linkAct, false));
+        tools->addWidget(button(aAxis, false));
         tools->addStretch();
         zoomSlider = new QSlider(Qt::Horizontal);
         // Log scale over the timeline's zoom range; the timeline owns the value and reports every change.
@@ -448,6 +460,7 @@ public:
         tlv->setSpacing(8);
         tlv->addWidget(tools->parentWidget());
         tlv->addWidget(timeline, 1);
+        tlv->addWidget(keyPanel);
 
         auto* split = new QSplitter(Qt::Vertical);
         split->setHandleWidth(8);
@@ -510,14 +523,13 @@ public:
         connect(timeline, &TimelineView::seekRequested, this, [this](double t, bool exact) {
             halt();
             playhead = t;
-            inspector->setPlayhead(t);
+            inspector->setPlayhead(t); keyPanel->setPlayhead(t);
             requestFrame(exact);
         });
-        connect(timeline, &TimelineView::edited, this, [this] { inspector->showClip(timeline->selected()); requestFrame(true); });
+        connect(timeline, &TimelineView::edited, this, [this] { inspector->showClip(timeline->selected()); keyPanel->showClip(timeline->selected()); requestFrame(true); });
         connect(&renderer, &PreviewRenderer::frameReady, this, [this](const QImage& img, qint64 ms) {
-            view()->img = img;
+            view()->setImage(img);
             scopes->setPicture(img);
-            view()->update();
             decodeMs = decodeMs * 0.9 + ms * 0.1;
             ++shown;
         });
@@ -789,7 +801,7 @@ private:
         backBtn->setVisible(!outer.empty());
         timeline->setSelected(-1);
         playhead = std::clamp(at, 0.0, tl.duration());
-        inspector->setPlayhead(playhead);
+        inspector->setPlayhead(playhead); keyPanel->setPlayhead(playhead);
         timeline->setPlayhead(playhead, false);
         timeline->zoomToFit();
         requestFrame(true);
@@ -838,7 +850,7 @@ private:
         undo.clear();
         redo.clear();
         playhead = 0;
-        inspector->setPlayhead(0);
+        inspector->setPlayhead(0); keyPanel->setPlayhead(0);
         timeline->setSelected(-1);
         timeline->setPlayhead(0, false);
         timeline->zoomToFit();
@@ -1034,7 +1046,7 @@ private:
     void seekTo(double t) {
         halt();
         playhead = std::clamp(t, 0.0, tl.duration());
-        inspector->setPlayhead(playhead);
+        inspector->setPlayhead(playhead); keyPanel->setPlayhead(playhead);
         timeline->setPlayhead(playhead, true);
         requestFrame(true);
     }
@@ -1170,7 +1182,7 @@ private:
         playhead = audio.position();             // the audio clock leads; video follows it
         if (playRate > 0 && playhead >= tl.duration()) { playhead = tl.duration(); stopPlay(); }
         else if (playRate < 0 && playhead <= 0) { playhead = 0; stopPlay(); }
-        inspector->setPlayhead(playhead);
+        inspector->setPlayhead(playhead); keyPanel->setPlayhead(playhead);
         timeline->setPlayhead(playhead, true);
         if (timeline->editing()) feed.invalidate();   // a drag changes the document live, before its commit
         syncSnapshot();
@@ -1204,8 +1216,9 @@ private:
 
     void sendFrame(bool exact) {
         // canvas aspect, fitted into the preview's pixel size, then scaled by the quality setting
-        QSize size = QSize(tl.width, tl.height).scaled(view()->pixelBox(), Qt::KeepAspectRatio) * quality;
-        renderer.request(feed.snapshot(), playhead, size.expandedTo({2, 2}), exact, playing);
+        view()->setCanvas({tl.width, tl.height});
+        const QSize size = view()->renderSize() * quality;
+        renderer.request(feed.snapshot(), axisTime >= 0 && !playing ? axisTime : playhead, size.expandedTo({2, 2}), exact, playing);
         auto fmt = [](double t) { return QString("%1:%2").arg(int(t) / 60, 2, 10, QChar('0')).arg(t - int(t) / 60 * 60, 5, 'f', 2, QChar('0')); };
         timeLabel->setText(fmt(playhead) + " / " + fmt(tl.duration()));
     }
@@ -1253,6 +1266,9 @@ private:
     QProgressBar* proxyBar;
     QLabel* proxyText;
     PreviewWidget* fullView;
+    KeyPanel* keyPanel;
+    QAction* guidesAct;
+    double axisTime = -1;                            // preview axis: the time shown instead of the playhead, -1 = none
     QString projectPath;
     bool modified = false;
     std::vector<QListWidgetItem*> items;

@@ -729,6 +729,18 @@ static QCursor bladeCursor() {
     return QCursor(pm, 16, 16);
 }
 
+void TimelineView::setPreviewAxis(bool on) {
+    axisOn = on;
+    if (!on) setAxis(-1);
+}
+
+void TimelineView::setAxis(double t) {
+    if (t == axis) return;
+    for (double a : {axis, t}) if (a >= 0) QWidget::update(int(tToX(a)) - 2, 0, 5, height());
+    axis = t;
+    emit hovered(t);
+}
+
 void TimelineView::setBlade(bool on) {
     bladeOn = on;
     setCursor(on ? bladeCursor() : QCursor(Qt::ArrowCursor));
@@ -815,6 +827,7 @@ void TimelineView::paintEvent(QPaintEvent* e) {
     p.drawPixmap(QPointF(dr.topLeft()) / dpr, cache, QRectF(dr));   // whole device pixels: no seam at 125 % / 150 %
     p.setRenderHint(QPainter::Antialiasing);
     p.setClipRect(HDR, 0, width() - HDR, height());              // the header column stays over a scrolled playhead
+    if (axis >= 0) p.fillRect(int(tToX(axis)), 0, 1, height(), theme::warn);
     const int x = int(tToX(ph));
     p.fillRect(x, 0, 1, height(), theme::t0);
     QPainterPath pin;
@@ -1101,6 +1114,7 @@ void TimelineView::headerMenu(QMouseEvent* e) {
 
 void TimelineView::mousePressEvent(QMouseEvent* e) {
     QPointF pos = e->position();
+    setAxis(-1);
     if (e->button() == Qt::RightButton) {
         if (pos.x() < HDR) headerMenu(e);
         else if (int m = pos.y() < R ? markerAt(pos.x()) : -1; m >= 0) {
@@ -1202,6 +1216,7 @@ void TimelineView::mouseMoveEvent(QMouseEvent* e) {
         update();
         return;
     }
+    if (axisOn) setAxis(drag == None && pos.x() >= HDR && xToT(pos.x()) <= tl->duration() ? xToT(pos.x()) : -1);
     if (drag == None) {
         const int tr = trackAtY(int(pos.y()));
         const bool body = tr >= 0 && pos.x() >= HDR && !tl->tracks[tr].locked;
@@ -1251,7 +1266,7 @@ void TimelineView::setHover(int clip, int trackBtn, int btn) {
     update();
 }
 
-void TimelineView::leaveEvent(QEvent*) { setHover(-1, -1, -1); }
+void TimelineView::leaveEvent(QEvent*) { setHover(-1, -1, -1); setAxis(-1); }
 
 void TimelineView::mouseReleaseEvent(QMouseEvent* e) {
     if (drag == Scrub) scrubTo(e->position().x(), true);

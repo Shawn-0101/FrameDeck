@@ -684,6 +684,82 @@ int main(int argc, char** argv) {
         QDir(d).removeRecursively();
     }
 
+    // the picture: zoom keeps the point under the mouse, never moves off the picture, asks for more pixels up to the canvas
+    {
+        PreviewWidget p;
+        p.resize(960, 540);
+        p.grab();
+        p.setCanvas({1920, 1080});
+        int asked = 0;
+        p.onResize = [&] { ++asked; };
+        CHECK(p.renderSize() == QSize(960, 540) * p.devicePixelRatioF() && p.picture() == QRectF(0, 0, 960, 540));
+        const auto spot = [&](QPointF w) { const QRectF r = p.picture(); return QPointF((w.x() - r.left()) / r.width(), (w.y() - r.top()) / r.height()); };
+        const QPointF m(700, 200), was = spot(m);
+        p.setZoom(2, m);
+        CHECK(asked == 1 && QLineF(spot(m), was).length() < 1e-9 && p.renderSize() == QSize(1920, 1080));
+        p.setZoom(5, m);
+        CHECK(p.renderSize() == QSize(1920, 1080));         // never above the canvas
+        QTest::mousePress(&p, Qt::LeftButton, {}, QPoint(100, 100));
+        QTest::mouseMove(&p, QPoint(900, 500));
+        QTest::mouseMove(&p, QPoint(5000, 5000));
+        QTest::mouseRelease(&p, Qt::LeftButton, {}, QPoint(900, 500));
+        CHECK(p.picture().left() <= 1e-9 && p.picture().top() <= 1e-9 && p.picture().right() >= 960 - 1e-9);
+        p.setZoom(0.1);
+        CHECK(p.zoom() == 1 && p.picture() == QRectF(0, 0, 960, 540));
+        QWheelEvent wheel(QPointF(10, 10), QPointF(10, 10), QPoint(), QPoint(0, 120), Qt::NoButton, Qt::ControlModifier, Qt::NoScrollPhase, false);
+        QApplication::sendEvent(&p, &wheel);
+        CHECK(p.zoom() > 1.1);
+        p.setZoom(1);
+        // a guide out of the left ruler, moved, and thrown away again
+        bool on = false;
+        p.onGuides = [&] { on = true; };
+        p.setRulers(true);
+        QTest::mousePress(&p, Qt::LeftButton, {}, QPoint(5, 300));
+        QTest::mouseMove(&p, QPoint(480, 300));
+        QTest::mouseRelease(&p, Qt::LeftButton, {}, QPoint(480, 300));
+        CHECK(on && p.xLines.size() == 1 && std::abs(p.xLines[0] - 0.5) < 1e-9 && p.yLines.empty());
+        p.setImage(QImage(960, 540, QImage::Format_RGB32));
+        CHECK(!p.grab().isNull());
+        QTest::mousePress(&p, Qt::LeftButton, {}, QPoint(481, 100));
+        QTest::mouseMove(&p, QPoint(4, 100));
+        QTest::mouseRelease(&p, Qt::LeftButton, {}, QPoint(4, 100));
+        CHECK(p.xLines.empty());
+    }
+
+    // keyframe panel: add, drag, remove; one undo step each
+    {
+        Timeline t;
+        t.clips = {Clip::media(ClipKind::Video, "a.mp4", 10, 2, 0)};
+        KeyPanel k(&t);
+        k.resize(1152, 132);                                // 1000 px of curve = 10 s
+        int commits = 0;
+        k.commit = [&](Timeline) { ++commits; };
+        double sought = -1;
+        k.seek = [&](double s) { sought = s; };
+        k.showClip(0);
+        CHECK(!k.grab().isNull());
+        QTest::mouseDClick(&k, Qt::LeftButton, {}, QPoint(140 + 200, 60));
+        QTest::mouseDClick(&k, Qt::LeftButton, {}, QPoint(140 + 700, 60));
+        CHECK(commits == 2 && t.clips[0].keys.size() == 2);
+        NEAR(t.clips[0].keys[0].t, 2); NEAR(t.clips[0].keys[1].t, 7); NEAR(t.clips[0].keys[1].tf.scale, 1);
+        const QPoint a = k.at(t.clips[0].keys[1]).toPoint();
+        QTest::mousePress(&k, Qt::LeftButton, {}, a);
+        QTest::mouseMove(&k, a + QPoint(100, -20));
+        CHECK(commits == 2);
+        QTest::mouseMove(&k, QPoint(150, a.y() - 20));       // not past the other one
+        CHECK(t.clips[0].keys[1].t > 2 && t.clips[0].keys[1].tf.scale > 1.02);
+        QTest::mouseRelease(&k, Qt::LeftButton, {}, QPoint(150, a.y() - 20));
+        CHECK(commits == 3);
+        k.grab();
+        QTest::mouseDClick(&k, Qt::LeftButton, {}, k.at(t.clips[0].keys[0]).toPoint());
+        CHECK(commits == 4 && t.clips[0].keys.size() == 1);
+        QTest::mouseClick(&k, Qt::LeftButton, {}, QPoint(140 + 900, 100));
+        NEAR(sought, 11);
+        t.tracks[0].locked = true;
+        QTest::mouseDClick(&k, Qt::LeftButton, {}, QPoint(140 + 500, 60));
+        CHECK(commits == 4 && !k.grab().isNull());
+    }
+
     // hover scrub: x over the thumbnail picks a cached frame; the edges clamp
     CHECK(scrubFrame(-5, 128) == 0 && scrubFrame(0, 128) == 0 && scrubFrame(127, 128) == kScrubFrames - 1);
     CHECK(scrubFrame(128, 128) == kScrubFrames - 1 && scrubFrame(500, 128) == kScrubFrames - 1);

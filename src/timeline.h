@@ -95,6 +95,7 @@ public:
     // Blade mode: a click on a clip splits it at the mouse; the cursor is a blade.
     void setBlade(bool on);
     bool blade() const { return bladeOn; }
+    void setPreviewAxis(bool on);                 // the mouse over the tracks shows the picture there (hovered), without moving the playhead
     // In / out range, drawn on the ruler. A missing in is 0, a missing out is the timeline end.
     bool setRangeIn(double t);                    // false: not inside the timeline, or not before the out point; the same value again is a no-op (true)
     bool setRangeOut(double t);                   // false: not after the in point; the same value again is a no-op (true)
@@ -113,6 +114,7 @@ signals:
     void seekRequested(double t, bool exact);
     void edited();
     void clipMenuRequested(QPoint globalPos);   // right click on a clip, which is selected now
+    void hovered(double t);                     // preview axis: the time under the mouse, -1 = the mouse left
     void compoundOpened(int index);             // double click on a compound clip
     void selectionChanged(int index);   // click, delete, undo; -1 = nothing
     void zoomChanged(double pixelsPerSecond);   // any zoom: wheel, keys, fit, setZoom
@@ -177,7 +179,9 @@ private:
     int sel = -1;
     std::vector<int> selv;
     bool snapOn = true;
-    bool bladeOn = false;
+    bool bladeOn = false, axisOn = false;
+    double axis = -1;              // time of the preview axis line, -1 = none
+    void setAxis(double t);
     enum Drag { None, Scrub, Move, TrimL, TrimR, Band } drag = None;
     std::vector<int> dragIds;      // clips being moved / trimmed: the selected ones, then the clips that ride on them
     size_t picked = 0;             // how many of them are selected

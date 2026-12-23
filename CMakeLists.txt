@@ -34,7 +34,8 @@ add_custom_command(TARGET fdcore POST_BUILD
 
 # The window's parts, shared by the app and the tests that need them.
 add_library(fdui STATIC src/dialogs.cpp src/timeline.cpp src/inspector.cpp src/theme.cpp src/mediapanel.cpp
-    src/startscreen.cpp src/keysdialog.cpp src/meters.cpp src/prefs.cpp)
+    src/startscreen.cpp src/keysdialog.cpp src/meters.cpp src/prefs.cpp
+    src/preview.cpp src/keypanel.cpp)
 target_link_libraries(fdui PUBLIC fdcore Qt6::Widgets winmm)
 
 add_executable(FrameDeck WIN32 src/main.cpp)

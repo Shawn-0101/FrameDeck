@@ -74,6 +74,7 @@ const std::vector<KeyCmd>& Keymap::commands() {
         {"speed", "Open speed settings", "Clip", "Ctrl+R", nullptr},
         {"curveSpeed", "Open the speed curve", "Clip", "Shift+B", nullptr},
         {"keyframe", "Add / remove keyframe at playhead", "Clip", "Alt+Shift+K", "Alt+K"},
+        {"keyPanel", "Keyframe panel on / off", "Clip", "Alt+K", ""},
         {"prevKey", "Previous keyframe", "Clip", "Alt+J", nullptr},
         {"nextKey", "Next keyframe", "Clip", "Alt+L", nullptr},
 
@@ -81,6 +82,7 @@ const std::vector<KeyCmd>& Keymap::commands() {
         {"zoomOut", "Timeline zoom out", "Timeline", "Ctrl+-", "-"},
         {"fit", "Fit timeline to window", "Timeline", "Shift+Z", nullptr},
         {"magnet", "Main-track magnet on / off", "Timeline", "P", nullptr},
+        {"previewAxis", "Preview under the mouse on / off", "Timeline", "S", ""},
         {"linkage", "Linkage on / off", "Timeline", "`|Shift+~", nullptr},
         {"snap", "Snapping on / off", "Timeline", "N", nullptr},
 
@@ -105,6 +107,11 @@ const std::vector<KeyCmd>& Keymap::commands() {
         {"quit", "Quit", "File", "Ctrl+Q", nullptr},
 
         {"fullscreen", "Full-screen preview", "View", "Ctrl+Shift+F|F11", "F11"},
+        {"playerZoomIn", "Zoom in on the picture", "View", "Alt+Shift+=|Alt+Shift++", nullptr},
+        {"playerZoomOut", "Zoom out of the picture", "View", "Alt+Shift+-|Alt+Shift+_", nullptr},
+        {"playerFit", "Fit the picture", "View", "Alt+Shift+Z", nullptr},
+        {"rulers", "Rulers on / off", "View", "Ctrl+Alt+R", nullptr},
+        {"guides", "Guides on / off", "View", "Ctrl+;", nullptr},
         {"scopes", "Colour scopes on / off", "View", "Alt+S", nullptr},
         {"meter", "Sound meter on / off", "View", "", nullptr},
         {"prefs", "Preferences", "View", "Ctrl+Shift+P", nullptr},

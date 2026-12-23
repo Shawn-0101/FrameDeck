@@ -1,4 +1,5 @@
 #include <QtWidgets>
+#include <QSignalSpy>
 #include <QTest>
 #include <cmath>
 #include <cstdio>
@@ -987,6 +988,30 @@ static void commandTests(Rig& r) {
         QCoreApplication::processEvents();
         CK(r.tl.clips[0].curve.empty() && r.undos() == 2);
         NR(r.tl.clips[1].start, 2.5);
+    }
+
+    // --- preview axis, player zoom, keyframe panel
+    {
+        ctx = "preview axis";
+        r.load(F, {0}, 1.0);
+        QSignalSpy hover(r.tv, &TimelineView::hovered);
+        const auto move = [&](double t) { QMouseEvent e(QEvent::MouseMove, QPointF(r.tv->tToX(t), 60), QPointF(r.tv->tToX(t), 60), Qt::NoButton, Qt::NoButton, Qt::NoModifier); QApplication::sendEvent(r.tv, &e); };
+        move(2.0);
+        CK(hover.isEmpty());
+        r.press(Qt::Key_S);
+        move(3.0);
+        CK(hover.size() == 1); NR(A::head(r.w), 1.0);
+        QEvent leave(QEvent::Leave);
+        QApplication::sendEvent(r.tv, &leave);
+        CK(hover.size() == 2 && hover[1][0].toDouble() == -1);
+        r.press(Qt::Key_S);
+        move(4.0);
+        CK(hover.size() == 2);
+        ctx = "keyframe panel";
+        r.press(Qt::Key_K, Qt::AltModifier); CK(r.w.findChild<QComboBox*>("keyValue")->isVisible());
+        r.press(Qt::Key_K, Qt::AltModifier); CK(!r.w.findChild<QComboBox*>("keyValue")->isVisible());
+        r.press(Qt::Key_Z, Qt::AltModifier | Qt::ShiftModifier);
+        CK(r.undos() == 0);
     }
 
     // --- linkage
