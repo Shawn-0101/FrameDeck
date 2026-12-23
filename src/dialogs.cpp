@@ -185,7 +185,7 @@ ExportProgress::ExportProgress(const Timeline& timeline, const ExportSettings& s
     ui->start(250);
 
     worker = QThread::create([this] {
-        err = exportTimeline(tl, s, [this](double p) { pct = p; }, cancel);
+        err = exportTimeline(tl, s, [this](double p) { pct = p; }, cancel, &damaged);
     });
     worker->setParent(this);
     connect(worker, &QThread::finished, this, [this] { done(cancel ? Rejected : Accepted); });

@@ -1,4 +1,5 @@
 #include <QImageReader>
+#include <QProcess>
 #include "../src/compositor.h"
 #include "../src/exporter.h"
 #include "../src/audio.h"
@@ -462,6 +463,24 @@ int main(int argc, char** argv) {
         CHECK(draw(a) == plain);
     }
 
+    // the next clip is opened before its cut, once, and never the file that is playing
+    {
+        Timeline a;
+        const auto file = [&](int i, double s) { Clip c = Clip::media(ClipKind::Video, clips + QString("clip%1.mp4").arg(i, 2, 10, QChar('0')), 2, s, 0); return c; };
+        a.clips = {file(1, 0), file(2, 2), file(1, 4), file(3, 6)};
+        a.clips[1].in = 0.5;
+        ReaderPool pool(4, false);
+        renderFrame(a, 1.5, {320, 180}, pool, true);
+        CHECK(!prepareAhead(a, 0.5, 1, pool));
+        CHECK(prepareAhead(a, 1.5, 1, pool) && !prepareAhead(a, 1.5, 1, pool));
+        ReaderPool fresh(4, false);
+        CHECK(renderFrame(a, 2, {320, 180}, pool, true) == renderFrame(a, 2, {320, 180}, fresh, true));
+        CHECK(!prepareAhead(a, 3.5, 1, pool));             // file 1 is open already
+        a.clips[3].enabled = false;
+        CHECK(!prepareAhead(a, 5.5, 1, pool));
+        CHECK(VideoReader(clips + "clip01.mp4").keyInterval() > 0 && VideoReader("none.mp4").keyInterval() == 0);
+    }
+
     // compound clips look like their parts, let the rest show through, and can be scaled as one
     {
         Timeline a = canvas();
@@ -481,6 +500,26 @@ int main(int argc, char** argv) {
         CHECK(near(draw(a, 3).pixel(80, 45), 0, 0, 255));
         a.clips[k].color.saturation = 0;
         CHECK(qRed(draw(a).pixel(80, 45)) == qGreen(draw(a).pixel(80, 45)));
+    }
+
+    // a source that is cut off: the film is made and the file is named
+    {
+        const QString whole = clips + "clip01.mp4", half = dataDir() + "/tmp/half.ts";
+        QProcess ff;
+        ff.start(ffmpegPath(), {"-y", "-v", "error", "-i", whole, "-c", "copy", half});
+        CHECK(ff.waitForFinished(20000));
+        QFile h(half);
+        CHECK(h.open(QIODevice::ReadWrite) && h.resize(h.size() / 3));
+        h.close();
+        const double len = VideoReader(whole).duration();
+        Timeline d;
+        d.clips = {Clip::media(ClipKind::Video, whole, 1, 0, 0), Clip::media(ClipKind::Video, half, len, 1, 0)};
+        ExportSettings f = s;
+        f.path = dataDir() + "/tmp/half_out.mp4"; f.width = 320; f.height = 180; f.fps = 10;
+        QStringList damaged;
+        CHECK(exportTimeline(d, f, [](double) {}, cancel, &damaged).isEmpty() && damaged == QStringList{half});
+        QFile::remove(f.path);
+        QFile::remove(half);
     }
 
     // sound only and GIF

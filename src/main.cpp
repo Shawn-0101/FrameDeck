@@ -1238,6 +1238,8 @@ private:
         p.exec();
         if (p.cancelled()) { theme::toast(this, "Export cancelled"); return; }
         if (!p.error().isEmpty()) { QMessageBox::warning(this, "Export failed", p.error()); return; }
+        if (!p.damagedFiles().isEmpty())
+            QMessageBox::warning(this, "Export finished", "The film was made, but these files are damaged or cut off, so their picture stops or is missing:\n" + p.damagedFiles().join('\n'));
         theme::toast(this, "Export finished: " + QFileInfo(s.path).fileName() + "  -  click to open the folder",
                      [dir = QFileInfo(s.path).absolutePath()] { QDesktopServices::openUrl(QUrl::fromLocalFile(dir)); });
     }
@@ -1329,9 +1331,11 @@ int main(int argc, char** argv) {
         if (!loadProject(args[2], t, &err)) { fprintf(stderr, "%s\n", qPrintable(err)); return 2; }
         ExportSettings s; s.path = args[3]; s.width = t.width; s.height = t.height; s.fps = t.fps;
         std::atomic<bool> cancel{false};
-        err = exportTimeline(t, s, [](double) {}, cancel);
+        QStringList damaged;
+        err = exportTimeline(t, s, [](double) {}, cancel, &damaged);
         if (!err.isEmpty()) fprintf(stderr, "%s\n", qPrintable(err));
-        return err.isEmpty() ? 0 : 1;
+        for (const QString& f : damaged) fprintf(stderr, "Damaged or cut off: %s\n", qPrintable(f));
+        return !err.isEmpty() ? 1 : damaged.isEmpty() ? 0 : 2;   // 2: made, with damaged sources
     }
 
     MainWindow w;

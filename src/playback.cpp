@@ -35,5 +35,10 @@ void PreviewRenderer::run() {
         pool.setFast(fast);
         QImage img = renderFrame(*snap, at, sz, pool, ex);
         emit frameReady(img, clock.elapsed(), at);
+        if (fast) {
+            bool idle;
+            { QMutexLocker l(&m); idle = !pending && !quit; }
+            if (idle) prepareAhead(*snap, at, 1.0, pool);
+        }
     }
 }

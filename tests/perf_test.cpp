@@ -391,6 +391,22 @@ int main(int argc, char** argv) {
         ok &= renders > 0;
     }
 
+    {   // the first frame after a cut to another file, as the preview thread meets it while playing
+        Timeline tl;
+        for (int i = 0; i < 12; ++i) tl.clips.push_back(Clip::media(ClipKind::Video, dataDir() + QString("/testmedia/clips/clip%1.mp4").arg(i + 1, 2, 10, QChar('0')), 1, i, 0));
+        for (const bool ahead : {false, true}) {
+            ReaderPool pool(4, true);
+            std::vector<double> ms;
+            for (int f = 0; f < 12 * 30; ++f) {
+                QElapsedTimer t;
+                t.start();
+                renderFrame(tl, f / 30.0, {960, 540}, pool, true);
+                if (f && f % 30 == 0) ms.push_back(t.nsecsElapsed() / 1e6);
+                if (ahead) prepareAhead(tl, f / 30.0, 1, pool);
+            }
+            metric(ahead ? "cut_first_frame_prepared_ms" : "cut_first_frame_ms", mean(ms), "ms");
+        }
+    }
     metric("peak_rss_mb", peakMb(), "MB");
     metric("total_runtime_s", total.elapsed() / 1000.0, "s");
     QDir(perfCache).removeRecursively();

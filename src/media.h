@@ -42,7 +42,8 @@ bool startBackgroundProcess(QProcess& p, const QString& program, const QStringLi
 class VideoReader {
 public:
     // gpu=true: decode on the GPU (D3D11VA) for heavy streams (not H.264, taller than 1080 px), else software.
-    explicit VideoReader(const QString& path, bool gpu = false);
+    // threads: decoder threads, 0 = as many as useful. Each one holds frames, so many readers at once should use few.
+    explicit VideoReader(const QString& path, bool gpu = false, int threads = 0);
     ~VideoReader();
     VideoReader(const VideoReader&) = delete;
     VideoReader& operator=(const VideoReader&) = delete;
@@ -52,6 +53,8 @@ public:
     double duration() const { return dur; }
     QString codec() const { return codecName; }
     int height() const { return h; }
+    double position() const { return lastPts; }      // time of the last decoded frame, -1 = none
+    double keyInterval() const;                      // average seconds between keyframes, 0 = unknown
     // exact=false: show the nearest keyframe (fast scrub). exact=true: decode up to t.
     QImage frameAt(double t, QSize box, bool exact);
     // Playback of heavy originals: skip the deblocking filter and non-reference frames

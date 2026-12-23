@@ -80,9 +80,25 @@ QByteArray toNv12(const QImage& img) {
     return out;
 }
 
+// True when most of the film is one plain clip at a time whose keyframes are further apart than `cycle` seconds of film:
+// then every render thread would have to decode all of it, and one alone is faster.
+bool decodeBound(const Timeline& tl, double cycle) {
+    double all = 0, bound = 0;
+    QHash<QString, double> interval;
+    for (const Clip& c : tl.clips) {
+        if (!c.enabled || !c.visual() || tl.tracks[c.track].hidden) continue;
+        all += c.length();
+        if (c.kind != ClipKind::Video || c.still || c.reversed || !c.fx.isIdentity() || c.fill == Fill::Blur) continue;
+        if (!interval.contains(c.path)) interval[c.path] = VideoReader(c.path).keyInterval();
+        const double gap = std::min(interval[c.path], c.out - c.in);   // what a thread decodes in vain at most
+        if (gap >= 4 && gap > cycle * (c.out - c.in) / std::max(1e-6, c.length())) bound += c.length();
+    }
+    return bound > 0.6 * all && all < 1.3 * tl.duration();   // hardly any layers
+}
+
 // One try with one encoder. `written` counts the frames that ffmpeg took. Returns "" or the error text; then no file is left.
 QString encodeVideo(const Timeline& tl, const ExportSettings& s, const QString& wav, int frames, const QString& encoder, int& written,
-                    const std::function<void(double)>& progress, const std::atomic<bool>& cancel) {
+                    const std::function<void(double)>& progress, const std::atomic<bool>& cancel, QStringList* damaged) {
     const bool gpu = encoder != "libopenh264";
     const QStringList a = QStringList{"-loglevel", "error", "-nostats", "-f", "rawvideo", "-pix_fmt", "nv12"} + kColorTags
         + QStringList{"-s", QString("%1x%2").arg(s.width).arg(s.height), "-r", QString::number(s.fps), "-i", "-",
@@ -109,14 +125,16 @@ QString encodeVideo(const Timeline& tl, const ExportSettings& s, const QString& 
     // decoder is fast only when it goes forward. At most `window` finished frames (about 128 MB) wait here.
     const int window = int(std::clamp<qint64>((128 << 20) / (qint64(s.width) * s.height * 3 / 2), 4, 48));
     // Above 1080p the encoder is the limit and each thread needs far more memory.
-    const int threads = std::clamp(QThread::idealThreadCount() / 2, 1, qint64(s.width) * s.height > 2100000 ? 2 : 3), run = std::max(1, window / (threads + 1));
+    int threads = std::clamp(QThread::idealThreadCount() / 2, 1, qint64(s.width) * s.height > 2100000 ? 2 : 3);
+    if (threads > 1 && decodeBound(tl, threads * std::max(1, window / (threads + 1)) / s.fps)) threads = 1;
+    const int run = std::max(1, window / (threads + 1));
     std::mutex mutex;
     std::condition_variable changed;
     std::map<int, QByteArray> ready;   // by frame number
     int nextRun = 0;
     bool quit = false;
     const auto render = [&] {
-        ReaderPool pool(6, true, reversedMap(tl));   // originals only, never proxies (the reversed copies are full size)
+        ReaderPool pool(6, true, reversedMap(tl), threads > 1 ? 2 : QThread::idealThreadCount());   // originals only, never proxies (the reversed copies are full size)
         std::unique_lock lock(mutex);
         while (!quit && nextRun < frames) {
             const int first = nextRun, last = std::min(frames, first + run);
@@ -131,6 +149,7 @@ QString encodeVideo(const Timeline& tl, const ExportSettings& s, const QString& 
                 changed.notify_all();
             }
         }
+        if (damaged) for (const QString& f : pool.unreadable()) if (!damaged->contains(f)) damaged->append(f);   // under the lock
     };
     std::vector<std::unique_ptr<QThread>> renderers;
     const auto join = qScopeGuard([&] {
@@ -185,14 +204,14 @@ QString runFfmpeg(const QStringList& args, const QString& out, const std::atomic
 }
 
 QString encodeWithBest(const Timeline& tl, const ExportSettings& s, const QString& wav, int frames,
-                       const std::function<void(double)>& progress, const std::atomic<bool>& cancel) {
+                       const std::function<void(double)>& progress, const std::atomic<bool>& cancel, QStringList* damaged) {
     // Graphics card first. A driver can also fail in the middle of a film: then software starts again from the beginning.
     static std::atomic<int> works{0};   // the encoder that made the last export
     const QStringList encoders{"h264_nvenc", "h264_qsv", "h264_amf", "libopenh264"};
     const int software = int(encoders.size()) - 1;
     for (int i = works;;) {
         int written = 0;
-        const QString err = encodeVideo(tl, s, wav, frames, encoders[i], written, progress, cancel);
+        const QString err = encodeVideo(tl, s, wav, frames, encoders[i], written, progress, cancel, damaged);
         if (err.isEmpty() && i < software) works = i;
         if (err.isEmpty() || cancel || i == software) return err;
         i = written > 60 ? software : i + 1;
@@ -202,7 +221,7 @@ QString encodeWithBest(const Timeline& tl, const ExportSettings& s, const QStrin
 }  // namespace
 
 QString exportTimeline(const Timeline& tl, const ExportSettings& s,
-                       const std::function<void(double)>& progress, const std::atomic<bool>& cancel) {
+                       const std::function<void(double)>& progress, const std::atomic<bool>& cancel, QStringList* damaged) {
     QStringList missing;
     bool overwrites = false;
     visitClips(tl, [&](const Clip& c) {
@@ -243,14 +262,14 @@ QString exportTimeline(const Timeline& tl, const ExportSettings& s,
         return runFfmpeg(QStringList{"-i", wav} + (type == "mp3" ? QStringList{"-c:a", "libmp3lame", "-b:a", "256k"} : QStringList{"-c:a", "copy"}),
                          s.path, cancel);
     }
-    if (type != "gif") return encodeWithBest(tl, s, wav, frames, progress, cancel);
+    if (type != "gif") return encodeWithBest(tl, s, wav, frames, progress, cancel, damaged);
 
     // GIF: a good video first, then the best 256 colours of the whole film, then the picture with those colours.
     ExportSettings v = s;
     v.path = tmp.filePath("video.mp4");
     v.videoKbps = std::max(v.videoKbps, 20000);
     const QString colors = tmp.filePath("colors.png");
-    QString err = encodeWithBest(tl, v, wav, frames, [&](double p) { progress(p * 0.7); }, cancel);
+    QString err = encodeWithBest(tl, v, wav, frames, [&](double p) { progress(p * 0.7); }, cancel, damaged);
     if (err.isEmpty()) err = runFfmpeg({"-i", v.path, "-vf", "palettegen=stats_mode=diff"}, colors, cancel);
     if (err.isEmpty()) {
         progress(0.85);

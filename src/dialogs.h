@@ -67,12 +67,14 @@ public:
     ExportProgress(const Timeline& tl, const ExportSettings& s, QWidget* parent = nullptr);
     ~ExportProgress() override;
     QString error() const { return err; }
+    QStringList damagedFiles() const { return damaged; }   // could not be read to the end
     bool cancelled() const { return cancel; }
     void reject() override;                      // = Cancel
 private:
     Timeline tl;
     ExportSettings s;
     QString err;
+    QStringList damaged;
     std::atomic<bool> cancel{false};
     std::atomic<double> pct{0};
     QThread* worker;

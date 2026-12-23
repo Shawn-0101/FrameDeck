@@ -14,5 +14,6 @@ struct ExportSettings {
 // pipes raw frames into ffmpeg.exe (H.264 on the graphics card, else libopenh264), muxes the renderAudioWav() mix (AAC).
 // Blocks the calling thread. progress gets 0..1. Stops early when cancel becomes true and removes
 // the partial file. Refuses to overwrite a file the timeline uses. Returns "" or the error text.
+// `damaged` gets the source files that could not be read to the end; the film is made all the same.
 QString exportTimeline(const Timeline& tl, const ExportSettings& s,
-                       const std::function<void(double)>& progress, const std::atomic<bool>& cancel);
+                       const std::function<void(double)>& progress, const std::atomic<bool>& cancel, QStringList* damaged = nullptr);

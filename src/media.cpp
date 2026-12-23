@@ -8,7 +8,7 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
-VideoReader::VideoReader(const QString& path, bool gpu) {
+VideoReader::VideoReader(const QString& path, bool gpu, int threads) {
     QByteArray p = path.toUtf8();
     if (avformat_open_input(&fmt, p.constData(), nullptr, nullptr) < 0) return;
     if (avformat_find_stream_info(fmt, nullptr) < 0) return;
@@ -17,7 +17,8 @@ VideoReader::VideoReader(const QString& path, bool gpu) {
     if (s < 0 || !codec) return;
     dec = avcodec_alloc_context3(codec);
     if (!dec || avcodec_parameters_to_context(dec, fmt->streams[s]->codecpar) < 0) return;
-    dec->thread_count = 0;                       // let FFmpeg pick
+    // 1080p needs no more than 4; above that FFmpeg takes one per core
+    dec->thread_count = threads > 0 ? threads : fmt->streams[s]->codecpar->height <= 1088 ? 4 : 0;
     // GPU only for heavy streams: copying each frame back from the GPU costs more than it saves on light
     // ones (1080p H.264: 18.8 ms GPU vs 5.4 ms CPU per frame, pipeline_test). FFmpeg falls back to
     // software by itself if the GPU cannot decode the stream.
@@ -40,6 +41,14 @@ VideoReader::VideoReader(const QString& path, bool gpu) {
     if (st->avg_frame_rate.num > 0) frameDur = 1.0 / av_q2d(st->avg_frame_rate);
     audio = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0) >= 0;
     vs = s;
+}
+
+double VideoReader::keyInterval() const {
+    if (!ok()) return 0;
+    const int n = avformat_index_get_entries_count(fmt->streams[vs]);
+    int keys = 0;
+    for (int i = 0; i < n; ++i) keys += avformat_index_get_entry(fmt->streams[vs], i)->flags & AVINDEX_KEYFRAME ? 1 : 0;
+    return n > 1 && keys > 0 ? dur / keys : 0;
 }
 
 VideoReader::~VideoReader() {

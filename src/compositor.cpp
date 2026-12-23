@@ -27,18 +27,28 @@ struct ReaderPool::Impl {
     QString imgPath;   // last still image: export asks for the same one every frame
     QImage img;
     bool fast = false;
+    int threads = 0;
+    QSet<QString> bad;
+    VideoReader& open_(const QString& file) {
+        open.emplace_front(file, std::make_unique<VideoReader>(file, gpu, threads));
+        while (int(open.size()) > maxOpen) open.pop_back();
+        return *open.front().second;
+    }
 };
+static bool isImage(const QString& file) {
+    static const QStringList kImages{"png", "jpg", "jpeg", "bmp", "webp", "gif"};
+    return kImages.contains(QFileInfo(file).suffix().toLower());
+}
 
-ReaderPool::ReaderPool(int maxOpen, bool gpu, QHash<QString, QString> pathMap)
-    : d(new Impl{maxOpen, gpu, std::move(pathMap), {}, {}, {}}) {}
+ReaderPool::ReaderPool(int maxOpen, bool gpu, QHash<QString, QString> pathMap, int threads)
+    : d(new Impl{maxOpen, gpu, std::move(pathMap), {}, {}, {}}) { d->threads = threads; }
 void ReaderPool::setPathMap(QHash<QString, QString> pathMap) { d->map = std::move(pathMap); }
 void ReaderPool::setFast(bool on) { d->fast = on; }
 
 QImage ReaderPool::frame(const QString& path, double srcT, QSize box, bool exact) {
     const QString file = d->map.value(path, path);
     if (file == path && path.contains('|')) return {};   // a reversed-copy key (Clip::reverseKey) that is not in the map yet; '|' is not valid in a Windows path
-    static const QStringList kImages{"png", "jpg", "jpeg", "bmp", "webp", "gif"};
-    if (kImages.contains(QFileInfo(file).suffix().toLower())) {
+    if (isImage(file)) {
         if (d->imgPath != file) { d->img = QImage(file); d->imgPath = file; }
         const QImage& im = d->img;
         return im.width() > box.width() || im.height() > box.height()
@@ -46,13 +56,34 @@ QImage ReaderPool::frame(const QString& path, double srcT, QSize box, bool exact
     }
     auto it = std::find_if(d->open.begin(), d->open.end(), [&](auto& e) { return e.first == file; });
     if (it != d->open.end()) d->open.splice(d->open.begin(), d->open, it);
-    else {
-        d->open.emplace_front(file, std::make_unique<VideoReader>(file, d->gpu));
-        while (int(d->open.size()) > d->maxOpen) d->open.pop_back();
-    }
+    else d->open_(file);
     VideoReader& r = *d->open.front().second;
     r.setFast(d->fast && file == path);   // proxies are already cheap; only originals need it
-    return r.frameAt(srcT, box, exact);
+    const QImage img = r.frameAt(srcT, box, exact);
+    if (img.isNull() || (exact && r.position() < srcT - 1)) d->bad.insert(path);
+    return img;
+}
+
+const QSet<QString>& ReaderPool::unreadable() const { return d->bad; }
+
+bool ReaderPool::prepare(const QString& path, double srcT) {
+    const QString file = d->map.value(path, path);
+    if (path.isEmpty() || file.contains('|') || isImage(file)
+        || std::any_of(d->open.begin(), d->open.end(), [&](auto& e) { return e.first == file; })) return false;
+    VideoReader& r = d->open_(file);
+    r.setFast(d->fast && file == path);
+    r.frameAt(srcT, {16, 16}, true);
+    if (d->open.size() > 1) std::iter_swap(d->open.begin(), std::next(d->open.begin()));   // the file on screen stays the most recent
+    return true;
+}
+
+bool prepareAhead(const Timeline& tl, double t, double ahead, ReaderPool& pool) {
+    for (const Clip& c : tl.clips) {
+        if (c.start <= t || c.start > t + ahead || !c.enabled || tl.tracks[c.track].hidden) continue;
+        if (c.kind == ClipKind::Video && pool.prepare(c.reversed && !c.still ? c.reverseKey() : c.path, c.srcAt(c.start))) return true;
+        if (c.nested && prepareAhead(*c.nested, c.in - 1e-6, ahead, pool)) return true;
+    }
+    return false;
 }
 
 namespace {
