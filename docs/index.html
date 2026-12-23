@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="images/logo.webp">
 <title>FrameDeck — fast desktop video editor</title>
 <meta name="description" content="FrameDeck: a fast, local desktop video editor for Windows that stays smooth with hundreds of clips, even 8K footage. Qt 6 + FFmpeg, MIT licensed.">
 <style>
@@ -39,20 +40,21 @@
 </head>
 <body>
 <main>
+  <img src="images/logo.webp" width="72" height="72" alt="">
   <h1>FrameDeck</h1>
   <p class="lead">A fast desktop video editor for Windows that stays smooth with hundreds of clips — even 8K phone footage — on modest hardware. Local only: no AI, no account, no cloud.</p>
   <div class="buttons">
-    <a class="primary" href="https://github.com/Shawn-0101/FrameDeck">View on GitHub</a>
-    <a href="https://github.com/Shawn-0101/FrameDeck#build-windows">Build instructions</a>
+    <a class="primary" href="https://github.com/Shawn-0101/FrameDeck/releases">Download</a>
+    <a href="https://github.com/Shawn-0101/FrameDeck">View on GitHub</a>
   </div>
-  <img class="shot" src="screenshot.png" alt="FrameDeck window: media bin, preview, inspector panel and a timeline with 40 clips">
+  <img class="shot" src="images/hero.webp" alt="FrameDeck window: media, the picture, settings and the timeline">
 
   <h2>What you can do</h2>
   <div class="grid">
-    <div class="card"><h3>Edit</h3><ul><li>Multi-track timeline with mute, hide, lock</li><li>Split, trim, ripple delete, copy / paste, duplicate</li><li>Markers, snapping, full undo / redo</li><li>Freeze frame, detach audio, text, images, music</li></ul></div>
-    <div class="card"><h3>Adjust</h3><ul><li>Position, scale, rotation, opacity, crop</li><li>Speed 0.1x - 4x, volume, fades</li><li>Colour controls and presets</li><li>Crossfade, fade to black, wipe, slide</li></ul></div>
-    <div class="card"><h3>Effects</h3><ul><li>Blur, sharpen, vignette</li><li>Green screen (chroma key)</li><li>.cube LUT colour presets</li><li>Built on FFmpeg's filters</li></ul></div>
-    <div class="card"><h3>Finish</h3><ul><li>Project files with autosave and crash recovery</li><li>MP4 export, 480p to 4K, with progress and cancel</li><li>Export always uses the originals at full quality</li></ul></div>
+    <div class="card"><h3>Edit</h3><ul><li>Multi-track timeline with mute, hide, lock</li><li>Split, trim, ripple delete, copy / paste, duplicate</li><li>Markers, snapping, full undo / redo</li><li>Compound clips, groups, linkage, coloured markers</li><li>SRT subtitles in and out</li></ul></div>
+    <div class="card"><h3>Adjust</h3><ul><li>Position, scale, rotation, opacity, crop</li><li>Speed curves, keyframes, sound level meter</li><li>Colour controls and presets</li><li>Crossfade, fade to black, wipe, slide</li></ul></div>
+    <div class="card"><h3>Effects</h3><ul><li>Blur, sharpen, vignette</li><li>Green screen (chroma key)</li><li>.cube LUT colour presets</li><li>Adjustment layers and colour scopes</li></ul></div>
+    <div class="card"><h3>Finish</h3><ul><li>Project files with autosave and crash recovery</li><li>MP4 up to 4K, GIF, MP3 and WAV</li><li>Export always uses the originals at full quality</li></ul></div>
   </div>
 
   <h2>Why it stays smooth</h2>
@@ -68,7 +70,7 @@
   <p>Measured on an Intel i5-9500T with UHD 630: 164 phone videos (89.7 GB, 95 of them 8K) import and play at about 45 preview fps while proxies build in the background.</p>
 
   <h2>Build</h2>
-  <p>Needs Qt 6 (MinGW kit, Qt Multimedia) and an FFmpeg 8 shared dev build. Details in the <a href="https://github.com/Shawn-0101/FrameDeck#build-windows">README</a>.</p>
+  <p>Needs Qt 6 (MinGW kit, Qt Multimedia) and an FFmpeg 8 shared dev build. Details in the <a href="https://github.com/Shawn-0101/FrameDeck/blob/main/docs/building.md">build guide</a>.</p>
 <pre><code>git clone https://github.com/Shawn-0101/FrameDeck.git
 cd FrameDeck
 scripts\build.ps1</code></pre>

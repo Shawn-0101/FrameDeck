@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(FrameDeck LANGUAGES CXX)
+project(FrameDeck VERSION 0.3.0 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -37,8 +37,9 @@ add_library(fdui STATIC src/dialogs.cpp src/timeline.cpp src/inspector.cpp src/t
     src/startscreen.cpp src/keysdialog.cpp src/meters.cpp src/prefs.cpp
     src/preview.cpp src/keypanel.cpp)
 target_link_libraries(fdui PUBLIC fdcore Qt6::Widgets winmm)
+target_compile_definitions(fdui PRIVATE FD_VERSION="${PROJECT_VERSION}")
 
-add_executable(FrameDeck WIN32 src/main.cpp)
+add_executable(FrameDeck WIN32 src/main.cpp src/framedeck.rc)
 target_link_libraries(FrameDeck PRIVATE fdui)
 
 foreach(t model_test pipeline_test audio_test compositor_test project_test library_test keymap_test)

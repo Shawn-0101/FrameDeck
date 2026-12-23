@@ -306,7 +306,6 @@ public:
         meterAct = act("meter", "Sound meter", nullptr);
         for (QAction* a : {scopesAct, meterAct}) a->setCheckable(true);
         scopes = new ScopeView;
-        scopes->setFixedWidth(260);
         meter = new AudioMeter;
         meter->source = [this] { return audio.takePeaks(); };
         const auto panelSwitch = [this](QAction* a, QWidget* w, bool Prefs::*m) {
@@ -391,7 +390,7 @@ public:
         auto* picture = new QHBoxLayout;
         picture->setSpacing(8);
         picture->addWidget(preview, 1);
-        picture->addWidget(scopes);
+        picture->addWidget(scopes, 0, Qt::AlignTop);
         picture->addWidget(meter);
         panelSwitch(scopesAct, scopes, &Prefs::scopes);
         panelSwitch(meterAct, meter, &Prefs::meter);
@@ -596,6 +595,7 @@ public:
         drainAppendQueue();
     }
 
+    bool openFile(const QString& path) { return loadInto(QFileInfo(path).absoluteFilePath()); }   // a project given on the command line
     void showStart() { start->reload(); stack->setCurrentWidget(start); setEditorKeys(false); }
 
     // Editor actions and shortcuts only work while the editor is shown (New and Open work everywhere).
@@ -1359,8 +1359,9 @@ int main(int argc, char** argv) {
     } else {
         w.show();
     }
-    const bool restored = !scripted && w.offerRestore();
-    if (args.contains("--start") || (!scripted && !restored)) w.showStart();   // --start: for snapshots of this screen
+    bool open = !scripted && w.offerRestore();
+    if (!open && args.size() > 1 && args[1].endsWith(".fdproj", Qt::CaseInsensitive)) open = w.openFile(args[1]);
+    if (args.contains("--start") || (!scripted && !open)) w.showStart();   // --start: for snapshots of this screen
     if (int i = int(args.indexOf("--tab")); i >= 0 && i + 1 < args.size()) w.showTab(std::clamp(args[i + 1].toInt(), 0, 4));
     if (int i = int(args.indexOf("--demo")); i >= 0 && i + 1 < args.size())
         w.startDemo(args[i + 1], i + 2 < args.size() ? args[i + 2].toInt() : 1);

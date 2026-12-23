@@ -94,6 +94,7 @@ PrefsDialog::PrefsDialog(const Prefs& now, const QString& cacheDir, std::functio
     row->addWidget(free);
     form->addRow("Disk space for previews", row);
 
+    form->addRow(new QLabel("FrameDeck " FD_VERSION));
     auto* box = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     form->addRow(box);
     connect(box, &QDialogButtonBox::accepted, this, &QDialog::accept);

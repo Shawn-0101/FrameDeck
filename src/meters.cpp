@@ -64,14 +64,34 @@ void AudioMeter::paintEvent(QPaintEvent*) {
     }
 }
 
+static void grid(QPainter& p, Scope kind, int W, int H) {
+    p.setPen(theme::withAlpha(theme::t2, 120));
+    if (kind == Scope::Vectorscope) {
+        p.setRenderHint(QPainter::Antialiasing);
+        const double r = std::min(W, H) / 2.0 - 2;
+        p.drawEllipse(QPointF(W / 2.0, H / 2.0), r, r);
+        p.drawLine(QPointF(W / 2.0 - r, H / 2.0), QPointF(W / 2.0 + r, H / 2.0));
+        p.drawLine(QPointF(W / 2.0, H / 2.0 - r), QPointF(W / 2.0, H / 2.0 + r));
+        const double a = 123 * 3.14159265358979 / 180;                                   // where skin lies
+        p.setPen(theme::withAlpha(theme::warn, 140));
+        p.drawLine(QPointF(W / 2.0, H / 2.0), QPointF(W / 2.0 + r * std::cos(a), H / 2.0 - r * std::sin(a)));
+    } else {
+        for (int k = 1; k < 4; ++k)
+            if (kind == Scope::Histogram) p.drawLine(W * k / 4, 0, W * k / 4, H); else p.drawLine(0, H * k / 4, W, H * k / 4);
+    }
+}
+
 QImage renderScope(const QImage& source, Scope kind, QSize size) {
     QImage out(size, QImage::Format_RGB32);
     out.fill(theme::bg0);
     if (source.isNull() || size.width() < 16 || size.height() < 16) return out;
     const QImage img = source.format() == QImage::Format_RGB32 || source.format() == QImage::Format_ARGB32_Premultiplied
                        || source.format() == QImage::Format_ARGB32 ? source : source.convertToFormat(QImage::Format_RGB32);
-    const int W = size.width(), H = size.height();
-    const int step = std::max(1, int(std::sqrt(double(img.width()) * img.height() / 40000)));
+    const bool fine = kind == Scope::Histogram;
+    const int W = fine ? size.width() : size.width() / 2, H = fine ? size.height() : size.height() / 2;   // counted at half size, drawn smoothly
+    QImage plot(W, H, QImage::Format_RGB32);
+    plot.fill(theme::bg0);
+    const int step = std::max(1, int(std::sqrt(double(img.width()) * img.height() / 100000)));
     const auto luma = [](QRgb c) { return (qRed(c) * 54 + qGreen(c) * 183 + qBlue(c) * 19) >> 8; };   // BT.709
 
     std::vector<float> hit[3];                        // what was counted at each pixel of the scope: red, green, blue
@@ -102,6 +122,10 @@ QImage renderScope(const QImage& source, Scope kind, QSize size) {
         }
     }
     if (kind == Scope::Histogram) {
+        for (auto& v : counts) {                      // a picture with few colours is all spikes: average 5 neighbours
+            const std::vector<int> o = v;
+            for (int i = 1; i < 255; ++i) { int sum = 0; for (int k = -2; k <= 2; ++k) sum += o[std::clamp(i + k, 1, 254)]; v[i] = sum / 5; }
+        }
         int most = 1;
         for (const auto& v : counts) for (int i = 1; i < 255; ++i) most = std::max(most, v[i]);   // pure black and white may be cut off
         for (int x = 0; x < W; ++x)
@@ -110,37 +134,26 @@ QImage renderScope(const QImage& source, Scope kind, QSize size) {
                 for (int y = H - bar; y < H; ++y) add(k, x, y, 1e6f);
             }
     }
-    const float gain = kind == Scope::Histogram ? 1 : float(W) * H / std::max(1, samples) * 0.5f;
+    const float gain = fine ? 1 : float(W) * H / std::max(1, samples) * 0.5f;
     for (int y = 0; y < H; ++y) {
-        QRgb* o = reinterpret_cast<QRgb*>(out.scanLine(y));
+        QRgb* o = reinterpret_cast<QRgb*>(plot.scanLine(y));
         for (int x = 0; x < W; ++x) {
             const size_t i = size_t(y) * W + x;
             if (hit[0][i] + hit[1][i] + hit[2][i] == 0) continue;
             int v[3];
-            for (int k = 0; k < 3; ++k) v[k] = int(230 * (1 - std::exp(-hit[k][i] * std::max(gain, 0.15f))));
+            for (int k = 0; k < 3; ++k) v[k] = int(230 * (1 - std::exp(-hit[k][i] * gain)));
             o[x] = qRgb(std::max(v[0], qRed(o[x])), std::max(v[1], qGreen(o[x])), std::max(v[2], qBlue(o[x])));
         }
     }
     QPainter p(&out);
-    p.setPen(theme::withAlpha(theme::t2, 120));
-    if (kind == Scope::Vectorscope) {
-        p.setRenderHint(QPainter::Antialiasing);
-        const double r = std::min(W, H) / 2.0 - 2;
-        p.drawEllipse(QPointF(W / 2.0, H / 2.0), r, r);
-        p.drawLine(QPointF(W / 2.0 - r, H / 2.0), QPointF(W / 2.0 + r, H / 2.0));
-        p.drawLine(QPointF(W / 2.0, H / 2.0 - r), QPointF(W / 2.0, H / 2.0 + r));
-        const double a = 123 * 3.14159265358979 / 180;                                   // where skin lies
-        p.setPen(theme::withAlpha(theme::warn, 140));
-        p.drawLine(QPointF(W / 2.0, H / 2.0), QPointF(W / 2.0 + r * std::cos(a), H / 2.0 - r * std::sin(a)));
-    } else {
-        for (int k = 1; k < 4; ++k)
-            if (kind == Scope::Histogram) p.drawLine(W * k / 4, 0, W * k / 4, H); else p.drawLine(0, H * k / 4, W, H * k / 4);
-    }
+    p.setRenderHint(QPainter::SmoothPixmapTransform);
+    p.drawImage(out.rect(), plot);
+    grid(p, kind, size.width(), size.height());
     return out;
 }
 
 ScopeView::ScopeView(QWidget* parent) : QWidget(parent) {
-    setMinimumSize(200, 120);
+    setFixedSize(260, 180);
     setCursor(Qt::PointingHandCursor);
     setToolTip("Click for the next scope: brightness, red / green / blue, colour circle, histogram");
     later.setSingleShot(true);

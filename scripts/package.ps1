@@ -1,7 +1,8 @@
 # Makes the portable Windows package: <data>\release\FrameDeck-<version>-win64.zip
 # (release build with FD_PORTABLE=ON, Qt and MinGW runtime via windeployqt, FFmpeg DLLs + ffmpeg.exe, licences).
-# Usage:  scripts\package.ps1 [-Version 0.1]
-param([string]$Version = "0.1")
+# Usage:  scripts\package.ps1 [-Version 0.3.0]   (default: the version in CMakeLists.txt)
+param([string]$Version = "")
+if (-not $Version) { $Version = [regex]::Match((Get-Content "$PSScriptRoot\..\CMakeLists.txt" -Raw), 'VERSION (\d+\.\d+\.\d+) LANG').Groups[1].Value }
 . "$PSScriptRoot\build.ps1" -Env
 $ErrorActionPreference = "Stop"
 $root = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent   # <data>

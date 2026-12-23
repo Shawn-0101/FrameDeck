@@ -10,6 +10,7 @@ Start
    Click "More info", then "Run anyway".
 
 Keys: press Shift+? in the editor for the list of shortcuts, Ctrl+Alt+K to change them.
+You can also give FrameDeck.exe a project file (.fdproj): it opens it.
 
 Remove
 ------

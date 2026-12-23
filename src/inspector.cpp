@@ -181,7 +181,7 @@ Inspector::Inspector(Timeline* t, QWidget* parent) : QWidget(parent), tl(t) {
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
     lay->addWidget(scroll);
-    setMinimumWidth(300);
+    setMinimumWidth(414);
     showClip(-1);
 }
 

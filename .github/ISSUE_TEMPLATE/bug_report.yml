@@ -1,0 +1,48 @@
+name: "Bug report"
+description: Report a problem with FrameDeck
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: "This form is public. Remove private pictures and folder names from screenshots and project files."
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Say what happened and what you expected instead
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Screenshots, or the project file
+    validations:
+      required: false
+  - type: input
+    id: app-version
+    attributes:
+      label: FrameDeck version
+      description: At the bottom of the Preferences window (Ctrl+Shift+P)
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Windows version, processor and graphics card
+      placeholder: Windows 11, Core i5-12400, Intel UHD 730
+    validations:
+      required: true
+  - type: input
+    id: media
+    attributes:
+      label: Kind of video
+      placeholder: 4K HEVC from a phone, 60 fps
+    validations:
+      required: false

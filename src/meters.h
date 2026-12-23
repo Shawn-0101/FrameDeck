@@ -27,7 +27,7 @@ private:
 };
 
 enum class Scope { Waveform, Parade, Vectorscope, Histogram };
-// The scope of a picture as an image of that size. Samples at most about 40 000 pixels.
+// The scope of a picture as an image of that size. Samples at most about 100 000 pixels.
 QImage renderScope(const QImage& picture, Scope kind, QSize size);
 
 // Shows one scope of the last preview picture; a click goes to the next kind. Works only while visible, at most 10 times a second.
