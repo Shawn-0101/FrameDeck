@@ -27,6 +27,8 @@ public:
     // Opens the file and decodes the frame at srcT, so frame() has it at once. Does nothing for a file that is open: its
     // decoder may be in use somewhere else in it. Returns whether it did something.
     bool prepare(const QString& path, double srcT);
+    int capacity() const;                            // files that can be open at once
+    int takeUsed();                                  // how many files frame() read since the last call
     // Files that gave no picture, or stopped more than a second before the time asked for (cut off or damaged).
     const QSet<QString>& unreadable() const;
 private:
@@ -35,7 +37,7 @@ private:
 };
 
 // While playing: gets the next clip that starts within `ahead` seconds after t ready, so the cut does not wait for its
-// file. At most one per call; false = nothing to do.
+// file. Call it after each frame. At most one per call; false = nothing to do, or no reader is free.
 bool prepareAhead(const Timeline& tl, double t, double ahead, ReaderPool& pool);
 
 // Draws the timeline at time t into an image of `size` (aspect of the canvas, tl.width x tl.height).

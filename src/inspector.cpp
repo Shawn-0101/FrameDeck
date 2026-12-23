@@ -64,7 +64,10 @@ protected:
         SpeedPoint& p = points[held];
         p.v = std::clamp(std::pow(10, 1 - 2 * (q.y() - 8) / (height() - 16)), 0.1, 10.0);
         if (held > 0 && held + 1 < int(points.size()))
-            p.s = std::clamp((q.x() - 8) / (width() - 16), points[held - 1].s + 0.01, points[held + 1].s - 0.01);
+        {
+            const double a = points[held - 1].s, b = points[held + 1].s, gap = std::min(0.01, (b - a) / 3);
+            p.s = std::clamp((q.x() - 8) / (width() - 16), a + gap, b - gap);
+        }
         moved = true;
         update();
     }
@@ -744,7 +747,10 @@ void Inspector::showClip(int index) {
         const auto apply = [this, msg](const std::vector<SpeedPoint>& pts) {
             const bool ok = setTiming([&](Clip& k) {
                 k.curve.clear();
-                for (const SpeedPoint& s : pts) k.curve.push_back({k.in + s.s * (k.out - k.in), s.v});
+                for (const SpeedPoint& s : pts) {     // always in order: anything else could not be loaded again
+                    const double at = k.in + s.s * (k.out - k.in);
+                    if (k.curve.empty() || at > k.curve.back().s + 1e-6) k.curve.push_back({at, s.v});
+                }
             });
             if (ok) showClip(idx); else msg->setText("Not enough room: the longer clip would overlap the next clip.");
         };

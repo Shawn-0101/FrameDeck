@@ -287,7 +287,7 @@ bool parseTimeline(const QJsonObject& o, Timeline& t, QString& err, int depth = 
 bool readNested(const QJsonObject& o, Clip& c, QString& err, int depth) {
     if (c.kind != ClipKind::Compound) return true;
     const QJsonValue v = o.value("timeline");
-    if (!v.isObject() || depth > 20) { err = "a compound clip needs a 'timeline'"; return false; }
+    if (!v.isObject() || depth > 100) { err = "a compound clip needs a 'timeline'"; return false; }
     auto t = std::make_shared<Timeline>();
     if (!parseTimeline(v.toObject(), *t, err, depth + 1)) return false;
     c.nested = std::move(t);
@@ -365,6 +365,22 @@ bool parseClip(const QJsonObject& o, Clip& c, QString& err, int depth) {
 }
 
 // Parses into a temporary Timeline, so a failure never touches the caller's data.
+// Sizes that the renderer turns into pixels: a wrong file must not ask for a picture of a million pixels.
+void limitValues(Clip& c) {
+    const auto unit = [](double& v) { v = std::clamp(v, 0.0, 1.0); };
+    for (double* v : {&c.fx.blur, &c.fx.sharpen, &c.fx.vignette, &c.fx.keySimilarity, &c.fx.keyBlend, &c.fx.lutStrength, &c.fillBlur, &c.mask.feather,
+                      &c.style.outlineWidth}) unit(*v);
+    c.style.size = std::clamp(c.style.size, 0.0, 4.0);
+    for (double* v : {&c.mask.w, &c.mask.h}) *v = std::clamp(*v, 0.0, 100.0);
+    const auto limit = [&](Transform& t) {
+        t.scale = std::clamp(t.scale, 0.0, 100.0);
+        for (double* v : {&t.opacity, &t.cropL, &t.cropT, &t.cropR, &t.cropB}) unit(*v);
+        for (double* v : {&t.x, &t.y}) *v = std::clamp(*v, -100.0, 100.0);
+    };
+    limit(c.tf);
+    for (Keyframe& k : c.keys) limit(k.tf);
+}
+
 bool parseTimeline(const QJsonObject& o, Timeline& t, QString& err, int depth) {
     const QJsonValue version = o.value("version");
     if (!version.isDouble() || version.toDouble() != 1) { err = "'version' must be 1"; return false; }
@@ -406,6 +422,7 @@ bool parseTimeline(const QJsonObject& o, Timeline& t, QString& err, int depth) {
             if (!parseTrack(item.toObject(), tr, err)) return false;
             t.tracks.push_back(tr);
         }
+        if (t.tracks.empty() || t.tracks[0].kind != TrackKind::Visual) { err = "the first track must be a video track"; return false; }
     }
 
     if (o.contains("clips")) {
@@ -433,6 +450,7 @@ bool parseTimeline(const QJsonObject& o, Timeline& t, QString& err, int depth) {
         }
         if (!(c.denoise >= 0 && c.denoise <= 1)) { err = QString("clips[%1]: denoise must be 0..1").arg(i); return false; }
         if (c.group < 0 || c.group > 1000000000) { err = QString("clips[%1]: group must be 0..1000000000").arg(i); return false; }   // room for new ids
+        limitValues(t.clips[i]);
         if (!(c.speed > 0)) { err = QString("clips[%1]: speed must be greater than 0").arg(i); return false; }
         if (c.out < c.in) { err = QString("clips[%1]: out is before in").arg(i); return false; }
     }

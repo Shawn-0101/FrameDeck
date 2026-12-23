@@ -299,6 +299,7 @@ qint64 MediaLibrary::deleteUnused(const QStringList& keep) {
     for (const char* sub : {"/proxies", "/reversed", "/scrub", "/waves", "/thumbs"})
         for (const QFileInfo& f : QDir(cacheDir + sub).entryInfoList(QDir::Files))
             if (!used.contains(f.baseName()) && !f.fileName().contains(".part") && QFile::remove(f.absoluteFilePath())) freed += f.size();
+    revState.removeIf([](const auto& s) { return s.value() == ReverseState::Ready; });   // reverse() looks again whether the file is there
     return freed;
 }
 

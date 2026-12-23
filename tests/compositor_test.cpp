@@ -463,6 +463,30 @@ int main(int argc, char** argv) {
         CHECK(draw(a) == plain);
     }
 
+    // a colour change, an adjustment layer or a key on something transparent keeps it transparent
+    {
+        Timeline a = canvas();
+        a.linkMain = false;
+        Clip small = vid("red", 2, 0, 1);
+        small.tf.scale = 0.3;
+        a.clips = {vid("blue", 4, 0, 0), small};
+        const int k = a.makeCompound({1});
+        CHECK(k == 1 && near(draw(a).pixel(5, 5), 0, 0, 255));
+        a.clips[k].color.brightness = 0.1;
+        CHECK(near(draw(a).pixel(5, 5), 0, 0, 255) && qGreen(draw(a).pixel(80, 45)) > 15);
+        a.clips[k].color.saturation = 0.5;
+        CHECK(near(draw(a).pixel(5, 5), 0, 0, 255));
+        a.clips[k].color = ColorAdjust{};
+        a.clips[k].fx.chromaKey = true;                     // green: nothing of it here
+        CHECK(near(draw(a).pixel(5, 5), 0, 0, 255) && near(draw(a).pixel(80, 45), 255, 0, 0, 6));
+        a.clips[k].fx = Effects{};
+        Timeline in = *a.clips[k].nested;
+        in.clips[in.addAdjustment(0)].color.saturation = 0;
+        a.clips[k].nested = std::make_shared<const Timeline>(in);
+        const QImage g = draw(a);
+        CHECK(near(g.pixel(5, 5), 0, 0, 255) && qRed(g.pixel(80, 45)) == qBlue(g.pixel(80, 45)));
+    }
+
     // the next clip is opened before its cut, once, and never the file that is playing
     {
         Timeline a;
@@ -478,6 +502,12 @@ int main(int argc, char** argv) {
         CHECK(!prepareAhead(a, 3.5, 1, pool));             // file 1 is open already
         a.clips[3].enabled = false;
         CHECK(!prepareAhead(a, 5.5, 1, pool));
+        Timeline full;                                      // as many files on screen as the pool holds: none is closed for the next one
+        for (int i = 0; i < 4; ++i) { full.tracks.push_back({TrackKind::Visual}); Clip c = file(i + 1, 0); c.track = i ? 4 + i : 0; full.clips.push_back(c); }
+        full.clips.push_back(file(5, 2));
+        ReaderPool four(4, false);
+        renderFrame(full, 1.5, {320, 180}, four, true);
+        CHECK(!prepareAhead(full, 1.5, 1, four));
         CHECK(VideoReader(clips + "clip01.mp4").keyInterval() > 0 && VideoReader("none.mp4").keyInterval() == 0);
     }
 
@@ -518,8 +548,19 @@ int main(int argc, char** argv) {
         f.path = dataDir() + "/tmp/half_out.mp4"; f.width = 320; f.height = 180; f.fps = 10;
         QStringList damaged;
         CHECK(exportTimeline(d, f, [](double) {}, cancel, &damaged).isEmpty() && damaged == QStringList{half});
-        QFile::remove(f.path);
         QFile::remove(half);
+        // whole, but one picture stands for 4 s: not damaged. A compound clip that is off may miss its files.
+        const QString slow = dataDir() + "/tmp/slow.mp4";
+        ff.start(ffmpegPath(), {"-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=1/4:d=12", "-fps_mode", "vfr", "-c:v", "mpeg4", slow});
+        CHECK(ff.waitForFinished(20000));
+        d.clips = {Clip::media(ClipKind::Video, slow, VideoReader(slow).duration(), 0, 0), Clip::media(ClipKind::Video, "gone.mp4", 1, 0, 1)};
+        const int off = d.makeCompound({1});
+        CHECK(off == 1 && exportTimeline(d, f, [](double) {}, cancel).contains("gone.mp4"));
+        d.clips[off].enabled = false;
+        damaged.clear();
+        CHECK(exportTimeline(d, f, [](double) {}, cancel, &damaged).isEmpty() && damaged.isEmpty());
+        QFile::remove(f.path);
+        QFile::remove(slow);
     }
 
     // sound only and GIF

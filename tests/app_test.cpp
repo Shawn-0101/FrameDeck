@@ -755,6 +755,14 @@ int main(int argc, char** argv) {
         CHECK(commits == 4 && t.clips[0].keys.size() == 1);
         QTest::mouseClick(&k, Qt::LeftButton, {}, QPoint(140 + 900, 100));
         NEAR(sought, 11);
+        Keyframe late; late.t = 30;                          // beyond the end of the clip (after a trim)
+        t.clips[0].keys.push_back(late);
+        const QPoint b = k.at(t.clips[0].keys[0]).toPoint();
+        QTest::mousePress(&k, Qt::LeftButton, {}, b);
+        QTest::mouseMove(&k, QPoint(1150, b.y()));
+        QTest::mouseRelease(&k, Qt::LeftButton, {}, QPoint(1150, b.y()));
+        CHECK(t.clips[0].keys[0].t <= 10 && commits == 5);
+        commits = 4;
         t.tracks[0].locked = true;
         QTest::mouseDClick(&k, Qt::LeftButton, {}, QPoint(140 + 500, 60));
         CHECK(commits == 4 && !k.grab().isNull());

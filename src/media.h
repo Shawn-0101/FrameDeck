@@ -54,6 +54,7 @@ public:
     QString codec() const { return codecName; }
     int height() const { return h; }
     double position() const { return lastPts; }      // time of the last decoded frame, -1 = none
+    double frameLength() const { return lastLen; }   // how long that frame is shown
     double keyInterval() const;                      // average seconds between keyframes, 0 = unknown
     // exact=false: show the nearest keyframe (fast scrub). exact=true: decode up to t.
     QImage frameAt(double t, QSize box, bool exact);
@@ -74,5 +75,5 @@ private:
     int vs = -1, h = 0;
     bool audio = false;
     QString codecName;
-    double dur = 0, tb = 0, t0 = 0, frameDur = 1.0 / 30, lastPts = -1;
+    double dur = 0, tb = 0, t0 = 0, frameDur = 1.0 / 30, lastPts = -1, lastLen = 0;
 };

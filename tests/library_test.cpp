@@ -246,6 +246,18 @@ int main(int argc, char** argv) {
         CHECK(thumbs == 1 && lib.deleteUnused({c5.filePath("reversed/mine.mkv")}) == 3000);
         CHECK(QFile::exists(c5.filePath("reversed/mine.mkv")) && QFile::exists(c5.filePath("proxies/now.part.mkv")) && !QFile::exists(c5.filePath("proxies/old.mkv")));
         CHECK(QDir(c5.filePath("thumbs")).entryList(QDir::Files).size() == thumbs);
+        // a reversed copy that was deleted is made again
+        Clip rc = Clip::media(ClipKind::Video, clips[0], 1, 0, 0);
+        rc.reversed = true;
+        const auto made = [&] {
+            QEventLoop l;
+            QObject::connect(&lib, &MediaLibrary::reverseReady, &l, &QEventLoop::quit);
+            QTimer::singleShot(20000, &l, &QEventLoop::quit);
+            QTimer::singleShot(0, &l, [&] { lib.reverse(rc); });
+            l.exec();
+            return lib.reverseState(rc) == ReverseState::Ready && QFile::exists(lib.reversedFile(rc));
+        };
+        CHECK(made() && lib.deleteUnused({}) > 0 && !QFile::exists(lib.reversedFile(rc)) && made());
         lib.setMakeProxies(true);
         CHECK(lib.at(0).proxyState == ProxyState::Waiting || lib.at(0).proxyState == ProxyState::Running);
     }

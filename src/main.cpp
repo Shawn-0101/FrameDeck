@@ -93,9 +93,8 @@ public:
         connect(timeline, &TimelineView::selectionChanged, this, [this](int i) { keyPanel->showClip(i); });
         connect(inspector, &Inspector::changed, this, [this] { keyPanel->update(); });
         connect(timeline, &TimelineView::hovered, this, [this](double t) {
-            if (playing) return;
             axisTime = t;
-            sendFrame(t < 0);                          // while hovering the nearest quick frame, then the exact one of the playhead
+            if (!playing) sendFrame(t < 0);                          // while hovering the nearest quick frame, then the exact one of the playhead
         });
         connect(inspector, &Inspector::seekRequested, this, [this](double t) { seekTo(t); });
 
@@ -809,6 +808,7 @@ private:
 
     void enterCompound(int i) {
         if (i < 0 || i >= int(tl.clips.size()) || !tl.clips[i].nested) return;
+        if (tl.tracks[tl.clips[i].track].locked) { theme::toast(this, "This track is locked"); return; }
         halt();
         const Clip c = tl.clips[i];
         const double at = playhead >= c.start && playhead < c.end() ? c.srcAt(playhead) : 0;
@@ -830,13 +830,16 @@ private:
         tl = std::move(o.tl);
         undo = std::move(o.undo);
         redo = std::move(o.redo);
-        const double start = tl.clips[o.clip].start;
+        const Clip was = tl.clips[o.clip];
         if (changed) {
+            const bool unsaved = modified;             // saved while inside: the file already has this change
             Timeline before = tl;
             putInner(tl, o.clip, inner);
             commit(std::move(before));
+            if (!unsaved) setClean();
         }
-        showTimeline(start + at);
+        const Clip& c = changed && inner.duration() <= 0 ? was : tl.clips[o.clip];
+        showTimeline(c.start + std::clamp(c.played(c.in, std::max(c.in, at)), 0.0, c.length()));
     }
 
     void resetDocument(Timeline t, const QString& path) {
@@ -947,9 +950,9 @@ private:
         QFile f(path);
         if (!f.open(QIODevice::ReadOnly)) { theme::toast(this, "Could not read " + path); return; }
         const QByteArray raw = f.readAll();
-        QStringDecoder utf8(QStringDecoder::Utf8);
-        QString text = utf8(raw);
-        if (utf8.hasError()) text = QString::fromLocal8Bit(raw);
+        QStringDecoder decode(QStringConverter::encodingForData(raw).value_or(QStringConverter::Utf8));   // by its byte order mark
+        QString text = decode(raw);
+        if (decode.hasError()) text = QString::fromLocal8Bit(raw);
         const std::vector<Subtitle> subs = parseSrt(text);
         if (subs.empty()) { theme::toast(this, "No subtitles found in this file"); return; }
         Timeline before = tl;

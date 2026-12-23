@@ -70,6 +70,7 @@ bool VideoReader::decodeOne() {
             av_frame_move_ref(frm, cpuFrm);
             if (frm->best_effort_timestamp != AV_NOPTS_VALUE) lastPts = frm->best_effort_timestamp * tb - t0;
             else lastPts += frameDur;
+            lastLen = frm->duration > 0 ? frm->duration * tb : frameDur;
             return true;
         }
         if (r != AVERROR(EAGAIN)) return false;       // EOF or error

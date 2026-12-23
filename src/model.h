@@ -258,7 +258,7 @@ struct Timeline {
     int addText(double t);                            // 3 s text on the first free visual track above Main; returns its index
     bool freezeFrame(int index, double t, double len = 2);   // split at t, insert a `len` s still of that frame, push later clips right
     int addAdjustment(double t, double len = 5);      // above everything that lies in that time; returns its index
-    // The clips become one compound clip (at least one must be a picture; none on a locked track). Returns its index or -1.
+    // The clips become one compound clip (at least one must be a picture; none on a locked track; at most 20 inside each other). Returns its index or -1.
     int makeCompound(std::vector<int> ids);
     bool breakCompound(int index);                    // its clips again; false when its speed was changed
     int detachAudio(int index);                       // ungrouped audio copy on the first free audio track, video muted; returns the new clip index
@@ -266,5 +266,5 @@ struct Timeline {
 
 Timeline cropToRange(const Timeline& tl, double in, double out);   // only [in, out], moved to start at 0 (clips cut at the edges, markers shifted)
 // Every clip, also those inside compound clips. editClips copies a nested timeline before it changes it.
-void visitClips(const Timeline& tl, const std::function<void(const Clip&)>& fn);
+void visitClips(const Timeline& tl, const std::function<void(const Clip&)>& fn, bool onlyEnabled = false);
 void editClips(Timeline& tl, const std::function<void(Clip&)>& fn);

@@ -28,7 +28,7 @@ struct ReaderPool::Impl {
     QImage img;
     bool fast = false;
     int threads = 0;
-    QSet<QString> bad;
+    QSet<QString> bad, used;   // used: files read since the last takeUsed()
     VideoReader& open_(const QString& file) {
         open.emplace_front(file, std::make_unique<VideoReader>(file, gpu, threads));
         while (int(open.size()) > maxOpen) open.pop_back();
@@ -43,6 +43,7 @@ static bool isImage(const QString& file) {
 ReaderPool::ReaderPool(int maxOpen, bool gpu, QHash<QString, QString> pathMap, int threads)
     : d(new Impl{maxOpen, gpu, std::move(pathMap), {}, {}, {}}) { d->threads = threads; }
 void ReaderPool::setPathMap(QHash<QString, QString> pathMap) { d->map = std::move(pathMap); }
+int ReaderPool::capacity() const { return d->maxOpen; }
 void ReaderPool::setFast(bool on) { d->fast = on; }
 
 QImage ReaderPool::frame(const QString& path, double srcT, QSize box, bool exact) {
@@ -54,17 +55,24 @@ QImage ReaderPool::frame(const QString& path, double srcT, QSize box, bool exact
         return im.width() > box.width() || im.height() > box.height()
             ? im.scaled(box, Qt::KeepAspectRatio, Qt::SmoothTransformation) : im;
     }
+    d->used.insert(file);
     auto it = std::find_if(d->open.begin(), d->open.end(), [&](auto& e) { return e.first == file; });
     if (it != d->open.end()) d->open.splice(d->open.begin(), d->open, it);
     else d->open_(file);
     VideoReader& r = *d->open.front().second;
     r.setFast(d->fast && file == path);   // proxies are already cheap; only originals need it
     const QImage img = r.frameAt(srcT, box, exact);
-    if (img.isNull() || (exact && r.position() < srcT - 1)) d->bad.insert(path);
+    if (img.isNull() || (exact && r.position() + r.frameLength() < srcT - 1)) d->bad.insert(path);
     return img;
 }
 
 const QSet<QString>& ReaderPool::unreadable() const { return d->bad; }
+
+int ReaderPool::takeUsed() {
+    const int n = int(d->used.size());
+    d->used.clear();
+    return n;
+}
 
 bool ReaderPool::prepare(const QString& path, double srcT) {
     const QString file = d->map.value(path, path);
@@ -77,19 +85,24 @@ bool ReaderPool::prepare(const QString& path, double srcT) {
     return true;
 }
 
-bool prepareAhead(const Timeline& tl, double t, double ahead, ReaderPool& pool) {
+static bool prepareNext(const Timeline& tl, double t, double ahead, ReaderPool& pool) {
     for (const Clip& c : tl.clips) {
         if (c.start <= t || c.start > t + ahead || !c.enabled || tl.tracks[c.track].hidden) continue;
         if (c.kind == ClipKind::Video && pool.prepare(c.reversed && !c.still ? c.reverseKey() : c.path, c.srcAt(c.start))) return true;
-        if (c.nested && prepareAhead(*c.nested, c.in - 1e-6, ahead, pool)) return true;
+        if (c.nested && prepareNext(*c.nested, c.in - 1e-6, ahead, pool)) return true;
     }
     return false;
+}
+
+bool prepareAhead(const Timeline& tl, double t, double ahead, ReaderPool& pool) {
+    return pool.takeUsed() < pool.capacity() && prepareNext(tl, t, ahead, pool);   // else it would close a file that is on screen
 }
 
 namespace {
 
 QImage colorAdjusted(QImage img, const ColorAdjust& c) {
-    img = img.convertToFormat(QImage::Format_RGB32);
+    const bool alpha = img.hasAlphaChannel();
+    img = img.convertToFormat(alpha ? QImage::Format_ARGB32 : QImage::Format_RGB32);
     const double warm[3] = {0.1 * c.temperature, 0, -0.1 * c.temperature};   // R, G, B
     uchar lut[3][256];
     for (int ch = 0; ch < 3; ++ch)
@@ -105,10 +118,10 @@ QImage colorAdjusted(QImage img, const ColorAdjust& c) {
                 g = std::clamp(int(grey + (g - grey) * c.saturation + 0.5), 0, 255);
                 b = std::clamp(int(grey + (b - grey) * c.saturation + 0.5), 0, 255);
             }
-            px[x] = qRgb(r, g, b);
+            px[x] = qRgba(r, g, b, qAlpha(px[x]));
         }
     }
-    return img;
+    return alpha ? img.convertToFormat(QImage::Format_ARGB32_Premultiplied) : img;
 }
 
 // One libavfilter chain, BGRA in and out. Building one is slow (LUT files are parsed), so each thread
@@ -270,7 +283,7 @@ QImage applyFx(QImage img, const Effects& fx, double sigma) {
         }
     }
 
-    // The key is made from the picture before these effects; its alpha is copied over at the end.
+    // The key is made from the picture before these effects; at the end it can only take alpha away.
     QImage out = img;
     if (fx.blur > 0)
         if (const QImage r = blurred(out, sigma); !r.isNull()) out = r;
@@ -286,7 +299,7 @@ QImage applyFx(QImage img, const Effects& fx, double sigma) {
             for (int y = 0; y < out.height(); ++y) {
                 QRgb* a = reinterpret_cast<QRgb*>(out.scanLine(y));
                 const QRgb* b = reinterpret_cast<const QRgb*>(k.constScanLine(y));
-                for (int x = 0; x < out.width(); ++x) a[x] = (a[x] & 0x00ffffff) | (b[x] & 0xff000000);
+                for (int x = 0; x < out.width(); ++x) a[x] = (a[x] & 0x00ffffff) | std::min(a[x] & 0xff000000, b[x] & 0xff000000);
             }
         }
     }
@@ -508,7 +521,7 @@ void drawLayer(Canvas& c, const Clip& clip, double t, double opacity = 1, QPoint
     }
     if (rev) img = c.src.frame(clip.reverseKey(), std::clamp(clip.srcAt(t), 0.0, clip.out - clip.in), box, c.exact);
     if (img.isNull() && !clip.nested)   // not reversed, or its copy is not ready yet: forward
-        img = c.src.frame(clip.path, std::clamp(rev ? clip.in + (t - clip.start) * clip.speed : clip.srcAt(t), clip.in, std::max(clip.in, clip.out)), box, c.exact);
+        img = c.src.frame(clip.path, std::clamp(rev ? clip.sourceAfter(clip.in, t - clip.start) : clip.srcAt(t), clip.in, std::max(clip.in, clip.out)), box, c.exact);
     if (img.isNull()) return;
     const QRect r = QRect(qRound(tf.cropL * img.width()), qRound(tf.cropT * img.height()),
                           qRound(keepW * img.width()), qRound(keepH * img.height())).intersected(img.rect());

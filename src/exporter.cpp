@@ -149,7 +149,8 @@ QString encodeVideo(const Timeline& tl, const ExportSettings& s, const QString& 
                 changed.notify_all();
             }
         }
-        if (damaged) for (const QString& f : pool.unreadable()) if (!damaged->contains(f)) damaged->append(f);   // under the lock
+        if (damaged) for (const QString& key : pool.unreadable())
+            if (const QString f = key.section('|', 0, 0); !damaged->contains(f)) damaged->append(f);   // a reversed copy counts for its source;   // under the lock
     };
     std::vector<std::unique_ptr<QThread>> renderers;
     const auto join = qScopeGuard([&] {
@@ -228,9 +229,11 @@ QString exportTimeline(const Timeline& tl, const ExportSettings& s,
         // QFileInfo == says two missing files are equal, so compare only real files
         if (!c.path.isEmpty() && QFileInfo::exists(s.path) && QFileInfo(c.path) == QFileInfo(s.path))
             overwrites = true;
-        if (c.enabled) for (const QString& p : {c.path, c.fx.lut})
-            if (!p.isEmpty() && !QFileInfo(p).isFile() && !missing.contains(p)) missing << p;
     });
+    visitClips(tl, [&](const Clip& c) {
+        for (const QString& p : {c.path, c.fx.lut})
+            if (!p.isEmpty() && !QFileInfo(p).isFile() && !missing.contains(p)) missing << p;
+    }, true);
     if (overwrites) return "Refusing to overwrite a source clip: " + s.path;
     if (!missing.isEmpty()) return "These source files were not found:\n" + missing.join('\n');
     const double dur = tl.duration();
@@ -244,9 +247,9 @@ QString exportTimeline(const Timeline& tl, const ExportSettings& s,
     QString failed;
     visitClips(tl, [&](const Clip& c) {
         QString err;
-        if (failed.isEmpty() && c.enabled && c.reversed && !c.still && !c.path.isEmpty() && !makeReversed(c, {}, cancel, [](double) {}, &err))
+        if (failed.isEmpty() && c.reversed && !c.still && !c.path.isEmpty() && !makeReversed(c, {}, cancel, [](double) {}, &err))
             failed = cancel ? "Cancelled" : "Cannot reverse " + QFileInfo(c.path).fileName() + ": " + err;
-    });
+    }, true);
     if (!failed.isEmpty()) return failed;
 
     QTemporaryDir tmp;

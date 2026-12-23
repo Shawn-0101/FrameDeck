@@ -305,6 +305,18 @@ int main() {
         CHECK(broken([](QJsonObject& k) { k["speedCurve"] = QJsonArray{QJsonArray{0, 0}}; }));
         CHECK(broken([](QJsonObject& k) { k["speedCurve"] = QJsonArray{QJsonArray{5, 1}, QJsonArray{2, 1}}; }));
         CHECK(broken([](QJsonObject& k) { k["speedCurve"] = QJsonArray{"x"}; }));
+        // values that would ask for giant pictures are limited, a film without a video track is refused, also inside a clip
+        CHECK(!broken([](QJsonObject& k) { k["fx"] = QJsonObject{{"blur", 1e6}, {"vignette", -5}}; k["tf"] = QJsonObject{{"scale", 1e9}}; }));
+        CHECK(back.clips.back().fx.blur == 1 && back.clips.back().fx.vignette == 0 && back.clips.back().tf.scale == 100);
+        CHECK(broken([](QJsonObject& k) { QJsonObject n = k["timeline"].toObject(); n["tracks"] = QJsonArray(); n["clips"] = QJsonArray(); k["timeline"] = n; }));
+        QJsonObject none = o;
+        none["tracks"] = QJsonArray(); none["clips"] = QJsonArray();
+        CHECK(!fromJson(none, back, &e));
+        Timeline deep;                                       // as deep as it goes, and it can be opened again
+        deep.clips = {Clip::media(ClipKind::Video, "a.mp4", 10, 0, 0)};
+        int levels = 0;
+        while (levels < 50 && deep.makeCompound({0}) >= 0) ++levels;
+        CHECK(levels == 20 && fromJson(toJson(deep), back, &e) && same(deep, back));
         std::puts("  speed curves, adjustment layers and compound clips");
     }
 
@@ -329,6 +341,18 @@ int main() {
         t.tracks[tracks].hidden = true;
         CHECK(parseSrt(toSrt(t)).size() == 1);
         CHECK(toSrt(Timeline()).isEmpty());
+        // empty lines inside an entry, a smaller-than sign, a number as text
+        const auto odd = parseSrt("1\n00:00:01,000 --> 00:00:02,000\nA\n\nB\n\n2\n00:00:03,000 --> 00:00:04,000\nif a <b then c> d\n\n3\n00:00:05,000 --> 00:00:06,000\n<font color=\"red\">42</font>\n");
+        CHECK(odd.size() == 3 && odd[0].text == "A\nB" && odd[1].text == "if a <b then c> d" && odd[2].text == "42");
+        // titles inside a compound clip that is cut and twice as fast
+        Timeline c;
+        c.linkMain = false;
+        addSubtitles(c, {{1, 2, "one"}, {3, 5, "two"}, {7, 8, "three"}}, TextStyle{}, 0);
+        const int k = c.makeCompound({0, 1, 2});
+        CHECK(k == 0 && c.clips[0].start == 1);
+        c.clips[0].in = 0.5; c.clips[0].out = 6.5; c.clips[0].speed = 2; c.clips[0].start = 10;   // shows 1.5 .. 7.5 of the old times
+        const auto n = parseSrt(toSrt(c));
+        CHECK(n.size() == 3 && n[0].start == 10 && n[0].end == 10.25 && n[1].start == 10.75 && n[1].end == 11.75 && n[2].start == 12.75 && n[2].end == 13);
         std::puts("  subtitles read and written");
     }
 

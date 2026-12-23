@@ -51,6 +51,8 @@ struct AppTestAccess {
     static void shuttle(MainWindow& w, double r) { w.setShuttle(r); }
     static void split(MainWindow& w) { w.splitAtPlayhead(); }
     static Timeline document(MainWindow& w) { return w.document(); }
+    static bool save(MainWindow& w, const QString& p) { return w.saveTo(p); }
+    static double axis(MainWindow& w) { return w.axisTime; }
     static void enter(MainWindow& w, int i) { w.enterCompound(i); }
     static void reset(MainWindow& w, const Timeline& t) { w.resetDocument(t, {}); }
     static ScopeView* scopes(MainWindow& w) { return w.scopes; }
@@ -966,6 +968,22 @@ static void commandTests(Rig& r) {
         back->click();
         CK(int(r.tl.clips.size()) == at);                       // emptied: the clip is gone
         r.press(Qt::Key_Z, Qt::ControlModifier); CK(snapshot(r.tl) == whole);
+        // leaving puts the playhead where the same picture is, also after a trim or another speed
+        r.tl.clips[at].in = 1; r.tl.clips[at].speed = 1.5;
+        A::seek(r.w, r.tl.clips[at].start + 0.5);
+        A::enter(r.w, at); NR(A::head(r.w), 1.75);
+        back->click(); NR(A::head(r.w), r.tl.clips[at].start + 0.5);
+        // saved while inside: still saved after going back
+        A::enter(r.w, at);
+        A::seek(r.w, 1.0);
+        r.press(Qt::Key_W);
+        CK(A::save(r.w, dataDir() + "/tmp/qa_keys_rig/inside.fdproj") && !r.w.windowTitle().contains('*'));
+        back->click();
+        CK(!r.w.windowTitle().contains('*') && r.undos() > 0);
+        r.tl.tracks[r.tl.clips[at].track].locked = true;
+        A::enter(r.w, at);
+        CK(!back->isVisible());                                 // locked: it does not open
+        r.tl.tracks[r.tl.clips[at].track].locked = false;
         A::enter(r.w, at);
         A::reset(r.w, F);
         CK(!back->isVisible() && snapshot(r.tl) == snapshot(F));
@@ -984,6 +1002,24 @@ static void commandTests(Rig& r) {
         QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
         CK(A::inspector(r.w)->findChild<QWidget*>("speedCurve"));
         A::inspector(r.w)->grab();
+        // points closer together than a pixel stay in order when one is dragged
+        {
+            Clip& c = r.tl.clips[0];
+            c.curve = {{c.in, 1}, {c.in + 0.001, 5}, {c.in + 0.002, 0.3}, {c.in + 0.003, 5}, {c.out, 1}};
+            r.tv->setSelected(1); r.tv->setSelected(0);
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+            auto* e = A::inspector(r.w)->findChild<QWidget*>("speedCurve");
+            const QPoint low(8, 8 + int((1 - std::log10(0.3)) / 2 * (e->height() - 16)));
+            QTest::mousePress(e, Qt::LeftButton, {}, low);
+            QTest::mouseMove(e, low + QPoint(12, 2));
+            QTest::mouseRelease(e, Qt::LeftButton, {}, low + QPoint(12, 2));
+            QCoreApplication::processEvents();
+            Timeline again;
+            CK(r.undos() == 2 && fromJson(toJson(r.tl), again, nullptr));
+            r.press(Qt::Key_Z, Qt::ControlModifier);
+            r.tv->setSelected(0);
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        }
         preset()->setCurrentIndex(0);
         QCoreApplication::processEvents();
         CK(r.tl.clips[0].curve.empty() && r.undos() == 2);
@@ -1007,6 +1043,14 @@ static void commandTests(Rig& r) {
         r.press(Qt::Key_S);
         move(4.0);
         CK(hover.size() == 2);
+        r.press(Qt::Key_S);
+        move(4.0);
+        r.press(Qt::Key_Space);
+        QTest::qWait(60);
+        QApplication::sendEvent(r.tv, &leave);                  // the mouse leaves while it plays
+        r.press(Qt::Key_Space);
+        CK(A::axis(r.w) < 0);
+        r.press(Qt::Key_S);
         ctx = "keyframe panel";
         r.press(Qt::Key_K, Qt::AltModifier); CK(r.w.findChild<QComboBox*>("keyValue")->isVisible());
         r.press(Qt::Key_K, Qt::AltModifier); CK(!r.w.findChild<QComboBox*>("keyValue")->isVisible());

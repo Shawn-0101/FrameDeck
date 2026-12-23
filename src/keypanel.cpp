@@ -136,7 +136,7 @@ void KeyPanel::mouseMoveEvent(QMouseEvent* e) {
     const QRectF a = area();
     Keyframe& k = c->keys[held];
     const double gap = 0.5 / tl->fps;                 // two keyframes never share a frame
-    const double lo = held ? c->keys[held - 1].t + gap : 0, hi = held + 1 < int(c->keys.size()) ? c->keys[held + 1].t - gap : c->length();
+    const double lo = held ? c->keys[held - 1].t + gap : 0, hi = std::min(c->length(), held + 1 < int(c->keys.size()) ? c->keys[held + 1].t - gap : c->length());
     k.t = std::clamp((e->position().x() - a.left()) / a.width() * c->length(), lo, std::max(lo, hi));
     value(k) = std::clamp(frozen.first + (a.bottom() - e->position().y()) / a.height() * (frozen.second - frozen.first), kNames[which].lo, kNames[which].hi);
     moved = true;

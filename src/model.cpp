@@ -565,12 +565,18 @@ int Timeline::addAdjustment(double t, double len) {
     return int(clips.size()) - 1;
 }
 
+static int depthOf(const Clip& c) {
+    int d = 0;
+    if (c.nested) for (const Clip& k : c.nested->clips) d = std::max(d, depthOf(k));
+    return c.nested ? d + 1 : 0;
+}
+
 int Timeline::makeCompound(std::vector<int> ids) {
     std::sort(ids.begin(), ids.end());
     double t0 = 1e18;
     std::map<std::pair<bool, int>, int> place;       // pictures first, from the lowest track up
     for (int i : ids) {
-        if (i < 0 || i >= int(clips.size()) || tracks[clips[i].track].locked) return -1;
+        if (i < 0 || i >= int(clips.size()) || tracks[clips[i].track].locked || depthOf(clips[i]) >= 20) return -1;
         t0 = std::min(t0, clips[i].start);
         place[{!clips[i].visual(), clips[i].track}] = 0;
     }
@@ -627,7 +633,9 @@ bool Timeline::breakCompound(int index) {
     }
     for (Clip q : inner.clips) {
         const Track& from = inner.tracks[q.track];
-        q.muted |= from.muted;
+        q.muted |= from.muted || c.muted;
+        q.volume = std::clamp(q.volume * c.volumeAt(q.start + c.start), 0.0, 2.0);
+        for (Keyframe& k : q.keys) k.volume = std::clamp(k.volume * c.volumeAt(q.start + c.start + k.t), 0.0, 2.0);
         q.enabled = q.enabled && !from.hidden && c.enabled;
         q.track = to[q.track];
         q.start += c.start;
@@ -637,10 +645,11 @@ bool Timeline::breakCompound(int index) {
     return true;
 }
 
-void visitClips(const Timeline& tl, const std::function<void(const Clip&)>& fn) {
+void visitClips(const Timeline& tl, const std::function<void(const Clip&)>& fn, bool onlyEnabled) {
     for (const Clip& c : tl.clips) {
+        if (onlyEnabled && !c.enabled) continue;
         fn(c);
-        if (c.nested) visitClips(*c.nested, fn);
+        if (c.nested) visitClips(*c.nested, fn, onlyEnabled);
     }
 }
 
