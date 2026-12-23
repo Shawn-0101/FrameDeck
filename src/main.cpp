@@ -175,6 +175,8 @@ public:
         act("cut", "Cut", nullptr, [this] { timeline->cutSelected(); });
         act("copy", "Copy", nullptr, [this] { timeline->copySelected(); });
         act("paste", "Paste", nullptr, [this] { timeline->paste(); });
+        QAction* aCopyAttr = act("copyAttr", "Copy attributes", nullptr, [this] { need(timeline->copyAttributes(), "Select a clip first"); });
+        QAction* aPasteAttr = act("pasteAttr", "Paste attributes", nullptr, [this] { pasteAttributes(); });
         act("duplicate", "Duplicate", nullptr, [this] { timeline->duplicateSelected(); });
         QAction* aText = act("text", "Text", "text", [this] { addTextAtPlayhead(); });
         QAction* aFreeze = act("freeze", "Freeze", "freeze", [this] { freezeAtPlayhead(); });
@@ -206,20 +208,21 @@ public:
         connect(timeline, &TimelineView::clipMenuRequested, this, [=](QPoint pos) {
             auto* m = new QMenu(this);
             m->setAttribute(Qt::WA_DeleteOnClose);
-            m->addActions({aToggle, aGroup, aUngroup, aDetach});
+            m->addActions({aToggle, aGroup, aUngroup, aDetach, aCopyAttr, aPasteAttr});
             const Clip& c = tl.clips[timeline->selected()];
             aGroup->setEnabled(timeline->canGroup());
             aUngroup->setEnabled(timeline->canUngroup());
             aDetach->setEnabled(c.kind == ClipKind::Video && !c.still);
-            connect(m, &QMenu::aboutToHide, this, [=] { for (QAction* a : {aGroup, aUngroup, aDetach}) a->setEnabled(true); });   // the shortcuts explain what is missing
+            aPasteAttr->setEnabled(timeline->pastableAttributes());
+            connect(m, &QMenu::aboutToHide, this, [=] { for (QAction* a : {aGroup, aUngroup, aDetach, aPasteAttr}) a->setEnabled(true); });   // the shortcuts explain what is missing
             m->popup(pos);
         });
         act("nudgeBack", "Nudge back", nullptr, [this] { need(timeline->nudgeSelected(-1), "Cannot nudge: select a clip with room (Main clips stay packed while the magnet is on)"); });
         act("nudgeFwd", "Nudge forward", nullptr, [this] { need(timeline->nudgeSelected(1), "Cannot nudge: select a clip with room (Main clips stay packed while the magnet is on)"); });
         act("trackUp", "Track up", nullptr, [this] { need(timeline->moveSelectedTracks(1), "Cannot move up: no track of that kind, locked, or the space is taken"); });
         act("trackDown", "Track down", nullptr, [this] { need(timeline->moveSelectedTracks(-1), "Cannot move down: no track of that kind, locked, or the space is taken"); });
-        act("volUp", "Volume up", nullptr, [this] { need(timeline->volumeStep(1), "Select a clip with sound that is below the volume limit"); });
-        act("volDown", "Volume down", nullptr, [this] { need(timeline->volumeStep(-1), "Select a clip with sound that is not already silent"); });
+        act("volUp", "Volume up", nullptr, [this] { need(timeline->volumeStep(0.1), "Select a clip with sound that is below the volume limit"); });
+        act("volDown", "Volume down", nullptr, [this] { need(timeline->volumeStep(-0.1), "Select a clip with sound that is not already silent"); });
         act("rotate", "Rotate", nullptr, [this] { need(timeline->rotateSelected(), "Select a video, image or text clip"); });
         act("resetTransform", "Reset transform", nullptr, [this] { need(timeline->resetTransform(), "Nothing to reset: select a clip that was moved, scaled or rotated"); });
         act("speed", "Speed", nullptr, [this] {
@@ -243,11 +246,17 @@ public:
         magnetAct->setChecked(tl.magnetMain);
         tipBase["magnet"] = "Main track clips stay packed with no gaps: delete, move and trim close them";
         connect(magnetAct, &QAction::toggled, this, [this](bool on) { timeline->setMagnet(on); });
+        linkAct = act("linkage", "Linkage", "link");
+        linkAct->setCheckable(true);
+        linkAct->setChecked(tl.linkMain);
+        tipBase["linkage"] = "Linkage: titles, overlays and short sounds move with the Main clip they are on";
+        connect(linkAct, &QAction::toggled, this, [this](bool on) { tl.linkMain = on; });
         QAction* aZoomIn = act("zoomIn", "Zoom in", "zoom-in", [this] { timeline->zoomIn(); });
         QAction* aZoomOut = act("zoomOut", "Zoom out", "zoom-out", [this] { timeline->zoomOut(); });
 
         // markers and range
         QAction* aMarker = act("marker", "Marker", "marker", [this] { timeline->addMarker(); });
+        act("markerColor", "Marker with a new colour", nullptr, [this] { timeline->addMarker(true); });
         act("nextMarker", "Next marker", nullptr, [this] { jumpMarker(1); });
         act("prevMarker", "Previous marker", nullptr, [this] { jumpMarker(-1); });
         act("setIn", "Range start", nullptr, [this] { need(timeline->setRangeIn(playhead), "The range start must be before its end"); });
@@ -342,6 +351,7 @@ public:
         sep(tools);
         tools->addWidget(button(aSnap, false));
         tools->addWidget(button(magnetAct, false));
+        tools->addWidget(button(linkAct, false));
         tools->addStretch();
         zoomSlider = new QSlider(Qt::Horizontal);
         // Log scale over the timeline's zoom range; the timeline owns the value and reports every change.
@@ -373,8 +383,9 @@ public:
         split->setHandleWidth(8);
         split->addWidget(top);
         split->addWidget(tlBox);
-        split->setStretchFactor(0, 3);
-        split->setStretchFactor(1, 2);
+        split->setStretchFactor(0, 1);
+        split->setStretchFactor(1, 0);
+        split->setSizes({500, tlBox->sizeHint().height()});   // the timeline starts as high as its tracks need
         auto* central = new QWidget;
         auto* cl = new QVBoxLayout(central);
         cl->setContentsMargins(8, 8, 8, 0);
@@ -671,6 +682,7 @@ private:
         halt();
         tl = std::move(t);
         magnetAct->setChecked(tl.magnetMain);
+        linkAct->setChecked(tl.linkMain);
         projectPath = path;
         undo.clear();
         redo.clear();
@@ -753,10 +765,18 @@ private:
     // A cut command that did nothing: say whether the playhead was too close to a clip edge or not on a clip.
     void cut(bool ok, const char* nothing) { if (!ok) theme::toast(this, timeline->tooClose() ? "Too close to the clip edge" : nothing); }
 
+    void pasteAttributes() {
+        if (!timeline->hasAttributes()) { theme::toast(this, "Copy the attributes of a clip first"); return; }
+        const int available = timeline->pastableAttributes();
+        if (!available) { theme::toast(this, "Select a clip that can take the copied attributes"); return; }
+        AttributesDialog d(available, this);
+        if (d.exec() == QDialog::Accepted) timeline->pasteAttributes(d.chosen());
+    }
+
     void jumpMarker(int dir) {
         const double eps = 0.5 / tl.fps;
         double best = -1;
-        for (double m : tl.markers)
+        for (const auto& [m, color] : tl.markers)
             if (dir > 0 ? m > playhead + eps && (best < 0 || m < best) : m < playhead - eps && (best < 0 || m > best)) best = m;
         need(best >= 0, "No marker that way");
         if (best >= 0) seekTo(best);
@@ -803,6 +823,7 @@ private:
         to.push_back(tl);
         tl = std::move(from.back());                     // the magnet comes back together with the packing it made
         from.pop_back();
+        tl.linkMain = linkAct->isChecked();              // a switch, not an edit
         magnetAct->setChecked(tl.magnetMain);
         timeline->setSelected(-1);
         requestFrame(true);
@@ -972,7 +993,7 @@ private:
     QLabel* timeLabel;
     QLabel* titleLabel;
     QAction* playAct;
-    QAction* magnetAct;
+    QAction *magnetAct, *linkAct;
     QSlider* zoomSlider;
     QSet<QString> warned;
     QLabel* perfLabel;

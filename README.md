@@ -13,7 +13,9 @@ Qt 6 + FFmpeg, C++17. No AI features, no account, no cloud: everything runs loca
 **Editing**
 - Multi-track timeline: overlay video tracks above the main track, audio tracks below; per-track mute, hide and lock
 - Move, trim, split (S), ripple delete (Shift+Del), copy / paste / duplicate, multi-select (Ctrl+click, box select, Ctrl+A)
-- Snapping (N), markers (M), undo / redo for every edit, zoom with Ctrl+wheel or + / -
+- Snapping (N), coloured markers (M, Alt+M), undo / redo for every edit; Ctrl+wheel zooms, the wheel scrolls the tracks, Alt+wheel scrolls in time
+- Linkage (` key): titles, overlays and short sounds move with the Main clip they are on
+- Copy / paste attributes (Ctrl+Shift+C / V), with a choice of what to paste
 - Freeze frame, detach audio, text clips (T), images, music and sound files with waveforms
 
 **Inspector**

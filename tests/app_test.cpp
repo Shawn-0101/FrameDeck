@@ -165,7 +165,7 @@ int main(int argc, char** argv) {
     (void)theme::reducedMotion();
     const QStringList names = {"play", "pause", "split", "delete", "ripple", "undo", "redo", "text", "freeze", "detach", "import",
         "export", "save", "open", "new", "snap", "marker", "zoom-in", "zoom-out", "fit", "fullscreen", "volume", "eye", "eye-off",
-        "lock", "unlock", "media", "transition", "effects", "keyboard", "select", "blade"};
+        "lock", "unlock", "media", "transition", "effects", "keyboard", "select", "blade", "link"};
     QList<QImage> imgs;
     for (const QString& n : names) {
         const QIcon ic = theme::icon(n);
@@ -211,9 +211,9 @@ int main(int argc, char** argv) {
         struct A { const char* id; const char* text; QKeySequence ks; };
         const A acts[] = {
             {"new", "New", QKeySequence("Ctrl+N")}, {"open", "Open", QKeySequence("Ctrl+O")}, {"save", "Save", QKeySequence("Ctrl+S")},
-            {"saveAs", "Save As", QKeySequence("Ctrl+Shift+S")}, {"import", "Import", QKeySequence("Ctrl+I")},
+            {"saveAs", "Save As", QKeySequence("Ctrl+Alt+S")}, {"import", "Import", QKeySequence("Ctrl+I")},
             {"play", "Play / Pause", QKeySequence("Space")}, {"split", "Split", QKeySequence("Ctrl+B")}, {"text", "Text", QKeySequence("Ctrl+T")},
-            {"freeze", "Freeze", {}}, {"detach", "Detach audio", {}}, {"delete", "Delete", QKeySequence(QKeySequence::Delete)},
+            {"freeze", "Freeze", {}}, {"detach", "Detach audio", QKeySequence("Ctrl+Shift+S")}, {"delete", "Delete", QKeySequence(QKeySequence::Delete)},
             {"rippleDelete", "Ripple Delete", QKeySequence("Shift+Delete")}, {"undo", "Undo", QKeySequence(QKeySequence::Undo)},
             {"redo", "Redo", QKeySequence("Ctrl+Shift+Z")}, {"fit", "Fit", QKeySequence("Shift+Z")}, {"export", "Export", QKeySequence("Ctrl+E")},
             {"marker", "Marker", QKeySequence("M")}, {"snap", "Snap", QKeySequence("N")}, {"magnet", "Magnetic Main track", QKeySequence("P")},
@@ -504,7 +504,7 @@ int main(int argc, char** argv) {
         setup();
         tv->setSelected(0);
         press(Qt::Key_Period, Qt::ControlModifier);
-        NEAR(tl.clips[0].volume, std::pow(10, 1 / 20.0));
+        NEAR(tl.clips[0].volume, std::pow(10, 0.1 / 20.0));
         press(Qt::Key_Comma, Qt::ControlModifier);
         NEAR(tl.clips[0].volume, 1.0);
         press(Qt::Key_R);

@@ -9,6 +9,7 @@
 #include <QSignalSpy>
 #include <QtTest>
 #include <cstdio>
+#include <random>
 
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); return 1; } } while (0)
 
@@ -24,6 +25,7 @@ struct F {
         v.resize(1000, 420);
         v.setSnap(false);
         tl.magnetMain = false;                           // the older tests place Main clips freely
+        tl.linkMain = false;                             // and one at a time
         v.commit = [this](Timeline b) { ++n; last = std::move(b); };
     }
     int add(ClipKind k, double start, double dur, int track) {
@@ -220,7 +222,7 @@ int main(int argc, char** argv) {
         f.v.setPlayhead(5, false);
         f.v.addMarker();
         f.v.addMarker();                                 // same place: ignored
-        CHECK(f.tl.markers == std::vector<double>{5} && f.n == 1 && f.last.markers.empty());
+        CHECK(f.tl.markers == std::vector<Marker>{5} && f.n == 1 && f.last.markers.empty());
         f.v.setPlayhead(0, false);
         QSignalSpy seek(&f.v, &TimelineView::seekRequested);
         f.click(QPoint(int(f.v.tToX(5)), TimelineView::R - 6));
@@ -229,6 +231,142 @@ int main(int argc, char** argv) {
         CHECK(!pm.isNull());
         QTest::mouseClick(&f.v, Qt::RightButton, {}, QPoint(int(f.v.tToX(5)), TimelineView::R - 6));
         CHECK(f.tl.markers.empty() && f.n == 2 && f.last.markers.size() == 1);
+    }
+    {   // marker colours: a new one takes the next colour, later ones keep it; on a marker it recolours
+        F f;
+        f.v.addMarker();
+        f.v.setPlayhead(1, false); f.v.addMarker(true);
+        f.v.setPlayhead(2, false); f.v.addMarker();
+        CHECK(f.tl.markers == (std::vector<Marker>{{0, 0}, {1, 1}, {2, 1}}) && f.n == 3);
+        f.v.addMarker(true);
+        CHECK(f.tl.markers[2].color == 2 && f.tl.markers.size() == 3 && f.n == 4);
+        for (int i = 0; i < 4; ++i) f.v.addMarker(true);
+        CHECK(f.tl.markers[2].color == 0);               // around
+        const QImage im = f.v.grab().toImage();
+        const qreal d = im.devicePixelRatio();
+        CHECK(im.pixelColor(int((int(f.v.tToX(1)) + 4) * d), int((TimelineView::R - 13) * d)) == theme::markerColors[1]);
+    }
+    {   // linkage: a dragged Main clip takes along what is on it
+        F f;
+        f.tl.linkMain = true;
+        const int a = f.add(ClipKind::Video, 0, 4, 0), o = f.add(ClipKind::Video, 1, 2, 1), s = f.add(ClipKind::Audio, 2, 1, 3),
+                  m = f.add(ClipKind::Audio, 0, 20, 4), x = f.add(ClipKind::Video, 7.5, 1, 1);
+        f.drag(f.at(2, 0), f.at(5, 0));
+        CHECK(std::abs(f.tl.clips[a].start - 3) < 0.05 && f.v.selection() == std::vector<int>{a});
+        CHECK(std::abs(f.tl.clips[o].start - f.tl.clips[a].start - 1) < 1e-9 && std::abs(f.tl.clips[s].start - f.tl.clips[a].start - 2) < 1e-9);
+        CHECK(f.tl.clips[m].start == 0 && f.tl.clips[x].start == 7.5 && f.n == 1);
+        f.drag(f.at(5, 0), f.at(7, 0));                  // the overlay (now 6..8) would lie on x: it gets another track
+        CHECK(!f.tl.overlaps(f.tl.clips[o].track, f.tl.clips[o].start, f.tl.clips[o].end(), o) && f.tl.clips[o].track != 1);
+        const double os = f.tl.clips[o].start;
+        f.v.setSelected(a);
+        CHECK(f.v.nudgeSelected(1) && std::abs(f.tl.clips[o].start - os - 1 / f.tl.fps) < 1e-9);
+        CHECK(f.v.nudgeSelected(-1));
+        f.tl.clips[x].start = 30;
+        f.drag(f.at(8.5, 0), f.at(9, 1));                // onto another row: what was on it stays
+        CHECK(f.tl.clips[a].track == 1 && std::abs(f.tl.clips[a].start - 5.5) < 0.05 && std::abs(f.tl.clips[o].start - os) < 1e-9);
+        // magnet on: B dragged in front of A, both take their overlay along; an overlay dragged alone goes alone
+        F g;
+        g.tl.linkMain = g.tl.magnetMain = true;
+        const int ga = g.add(ClipKind::Video, 0, 4, 0), gb = g.add(ClipKind::Video, 4, 2, 0), oa = g.add(ClipKind::Video, 1, 1, 1), ob = g.add(ClipKind::Video, 4.5, 1, 1);
+        g.drag(g.at(5, 0), g.at(1.2, 0));
+        CHECK(g.tl.clips[gb].start == 0 && g.tl.clips[ga].start == 2);
+        CHECK(std::abs(g.tl.clips[ob].start - 0.5) < 1e-6 && std::abs(g.tl.clips[oa].start - 3) < 1e-6 && g.n == 1);
+        g.drag(g.at(3.5, 1), g.at(8.5, 1));
+        CHECK(std::abs(g.tl.clips[oa].start - 8) < 0.05 && g.tl.clips[ga].start == 2 && g.n == 2);
+        g.v.setSelected(gb);
+        g.v.deleteSelected();                            // A closes up; the title of the deleted clip stays
+        CHECK(g.tl.clips.size() == 3 && g.tl.clips[0].start == 0 && std::abs(g.tl.clips[2].start - 0.5) < 1e-6);
+        CHECK(!g.v.nudgeSelected(1));
+    }
+    {   // linkage under random edits: no overlap, no clip before 0 or without length, Main packed while the magnet is on
+        std::mt19937 rnd(7);
+        const auto pick = [&](int n) { return int(rnd() % unsigned(n)); };
+        for (int round = 0; round < 60; ++round) {
+            F f;
+            f.tl.linkMain = true;
+            f.tl.magnetMain = round % 2;
+            for (int i = 0; i < 4; ++i) f.add(ClipKind::Video, i * 4, 4, 0);
+            for (int i = 0; i < 4; ++i) f.add(ClipKind::Video, i * 4 + 1, 2, 1 + i % 2);
+            for (int i = 0; i < 3; ++i) f.add(ClipKind::Audio, i * 5, 1.5, 3 + i % 2);
+            if (round % 3 == 0) { f.tl.clips[4].group = f.tl.clips[8].group = 1; f.tl.clips[1].group = f.tl.clips[10].group = 2; }
+            for (int step = 0; step < 25 && !f.tl.clips.empty(); ++step) {
+                const int i = pick(int(f.tl.clips.size())), op = pick(12);
+                const Clip c = f.tl.clips[i];
+                f.v.setPlayhead(pick(200) / 10.0, false);
+                if (op < 5) {
+                    const double t = c.start + c.length() * (op == 0 ? 0.01 : op == 1 ? 0.99 : 0.5);
+                    f.drag(f.at(t, c.track), QPoint(f.at(t + (pick(160) - 80) / 10.0, c.track).x(), f.at(0, op == 4 ? pick(f.tl.trackCount()) : c.track).y()));
+                } else {
+                    f.v.setSelected(i);
+                    if (op == 5) f.v.deleteSelected();
+                    else if (op == 6) f.v.rippleDeleteSelected();
+                    else if (op == 7) { f.v.copySelected(); f.v.paste(); }
+                    else if (op == 8) f.v.duplicateSelected();
+                    else if (op == 9) f.v.trimToPlayhead(pick(2));
+                    else if (op == 10) f.v.nudgeSelected(pick(9) - 4);
+                    else f.v.moveSelectedTracks(pick(2) ? 1 : -1);
+                }
+                double end = 0;
+                std::vector<const Clip*> main;
+                bool ok = true;
+                for (size_t k = 0; k < f.tl.clips.size(); ++k) {
+                    const Clip& q = f.tl.clips[k];
+                    ok &= q.start >= 0 && q.length() > 0 && (f.tl.tracks[q.track].kind == TrackKind::Visual) == q.visual();
+                    for (size_t j = 0; j < k; ++j) {
+                        const Clip& o = f.tl.clips[j];
+                        ok &= o.track != q.track || std::min(o.end(), q.end()) - std::max(o.start, q.start) < 1e-6;
+                    }
+                    if (q.track == 0) main.push_back(&q);
+                }
+                std::sort(main.begin(), main.end(), [](const Clip* x, const Clip* y) { return x->start < y->start; });
+                for (const Clip* q : main) { ok &= !f.tl.magnetMain || std::abs(q->start - end) < 1e-6; end = q->end(); }
+                if (!ok) std::printf("round %d, step %d, operation %d, clip %d\n", round, step, op, i);
+                CHECK(ok);
+            }
+        }
+    }
+    {   // more tracks than fit: the rows scroll, the ruler stays
+        F f;
+        CHECK(f.v.minimumHeight() == TimelineView::R + 3 * TimelineView::H && f.v.rowScroll() == 0);
+        const auto wheel = [&](int dy, Qt::KeyboardModifiers m = {}) {
+            QWheelEvent e(QPointF(300, 100), QPointF(300, 100), QPoint(), QPoint(0, dy), Qt::NoButton, m, Qt::NoScrollPhase, false);
+            QApplication::sendEvent(&f.v, &e);
+        };
+        f.v.resize(1000, TimelineView::R + 4 * TimelineView::H);     // 5 tracks and the two buttons need more
+        f.v.grab();                                      // a hidden widget gets its resize event here
+        const int hidden = TimelineView::H + 56, y0 = f.v.rowY(0);
+        wheel(-120);
+        CHECK(f.v.rowScroll() == TimelineView::H && f.v.rowY(0) == y0 - TimelineView::H && f.v.xToT(TimelineView::HDR) == 0);
+        wheel(-1200);
+        CHECK(f.v.rowScroll() == hidden);                // the end
+        wheel(-120, Qt::AltModifier);
+        CHECK(f.v.rowScroll() == hidden && f.v.xToT(TimelineView::HDR) > 0);   // Alt: left and right
+        wheel(1200, Qt::AltModifier);
+        const int a = f.add(ClipKind::Audio, 0, 3, 4), top = f.add(ClipKind::Video, 0, 3, 2);
+        f.click(f.at(1, 4));                             // a click hits the scrolled row
+        CHECK(f.v.selected() == a);
+        f.click(QPoint(int(f.v.tToX(2)), 5));            // the ruler is still the ruler
+        CHECK(std::abs(f.v.playhead() - 2) < 0.05);
+        const QImage im = f.v.grab().toImage();
+        CHECK(im.pixelColor(im.width() - 30, int(2 * im.devicePixelRatio())) == theme::bg1);
+        f.v.setSelected(top);                            // selected by a command: its row comes into view
+        CHECK(f.v.rowY(2) >= TimelineView::R);
+        f.v.resize(1000, 420);
+        f.v.grab();
+        CHECK(f.v.rowScroll() == 0);                     // all fits again
+    }
+    {   // copy / paste attributes
+        F f;
+        const int a = f.add(ClipKind::Video, 0, 3, 0), b = f.add(ClipKind::Video, 3, 3, 0), s = f.add(ClipKind::Audio, 0, 3, 3);
+        CHECK(!f.v.copyAttributes() && !f.v.pasteAttributes(~0));
+        f.tl.clips[a].fx.blur = 0.5; f.tl.clips[a].volume = 0.3;
+        f.v.setSelected(a);
+        CHECK(f.v.copyAttributes() && f.v.hasAttributes());
+        f.v.setSelected(s);
+        CHECK(f.v.pastableAttributes() == AttrAudio && !f.v.pasteAttributes(AttrEffects) && f.n == 0);
+        f.v.selectAll();
+        CHECK(f.v.pasteAttributes(AttrEffects | AttrAudio) && f.n == 1);
+        CHECK(f.tl.clips[b].fx.blur == 0.5 && f.tl.clips[b].volume == 0.3 && f.tl.clips[s].volume == 0.3 && f.last.clips[b].volume == 1);
     }
     {   // snapping
         F f;

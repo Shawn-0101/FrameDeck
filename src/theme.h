@@ -15,6 +15,8 @@ inline const QColor t0("#e8e8ec"), t1("#a1a1aa"), t2("#6b6b75");
 inline const QColor accent("#3d8bfd"), accentHover("#5a9dfe"), accentPressed("#2f72d6"), danger("#ef5350"), warn("#ffa028");
 inline const QColor clipVideo("#2d5d7b"), clipImage("#1e7873"), clipAudio("#327341"), clipText("#6e4b8c");
 
+inline const QColor markerColors[] = {warn, danger, "#4fbf67", accent, "#a77bf3", "#ee6fae"};
+
 constexpr int kSpace = 4;      // spacing scale: multiples of 4 (4, 8, 12, 16 ...)
 constexpr int kRadius = 6;     // controls
 constexpr int kPanelRadius = 10;

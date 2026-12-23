@@ -170,6 +170,19 @@ Anim activeAnim(const Clip& c, double timelineT);
 // fraction 0..1 of the clip or text shown, left to right: below 1 only for Wipe and Typewriter.
 Transform animate(const Clip& c, Transform base, double timelineT, double* reveal);
 
+// What pasteAttributes() copies. Audio = volume, fades and noise reduction.
+enum Attribute { AttrTransform = 1, AttrBlend = 2, AttrColour = 4, AttrEffects = 8, AttrMask = 16, AttrBackground = 32,
+                 AttrAnimation = 64, AttrTextStyle = 128, AttrAudio = 256 };
+int sharedAttributes(const Clip& a, const Clip& b);                  // the attributes that both kinds of clip have
+void pasteAttributes(Clip& to, const Clip& from, int attributes);    // keyframes come along with Transform and Audio
+
+struct Marker {
+    double t = 0;
+    int color = 0;                                // index into theme::markerColors
+    Marker(double t = 0, int color = 0) : t(t), color(color) {}
+    bool operator==(const Marker& o) const { return t == o.t && color == o.color; }
+};
+
 struct Track {
     TrackKind kind = TrackKind::Visual;
     bool muted = false, hidden = false, locked = false;
@@ -182,9 +195,10 @@ struct Timeline {
     int width = 1920, height = 1080;    // canvas = export size
     double fps = 30;
     QColor background = Qt::black;
-    std::vector<double> markers;
+    std::vector<Marker> markers;        // sorted by time
     double rangeIn = -1, rangeOut = -1;   // I/O range in seconds, -1 = not set
     bool magnetMain = true;             // Main track keeps its clips packed from 0 (the callers of packMain check this)
+    bool linkMain = true;               // clips over a Main clip move with it, see riders()
 
     int trackCount() const { return int(tracks.size()); }
     double duration() const;
@@ -209,14 +223,21 @@ struct Timeline {
     int newGroup() const;                             // an unused group id
     void regroup(size_t first);                       // clips from index `first` on are copies: give their groups new ids
     std::vector<double> starts() const;               // of all clips, for syncGroups
-    // After an edit that moved clips along one track: the other members of their groups, on unlocked tracks, move from
+    // For each clip the Main clip it moves with, or -1: with linkMain on, a picture or text that starts over a Main clip and
+    // a sound that lies inside one. A group follows its lowest picture; one with a member on Main moves by its own rules.
+    // `at` = clip starts. Clips from index `first` on are new: they and the old clips only pair among themselves.
+    std::vector<int> riders(const std::vector<double>& at, size_t first = 0) const;
+    // After an edit that moved clips along one track: riders move by as much as their Main clip, and the other members of their groups, on unlocked tracks, move from
     // their old start (`was`) by as much as the visual clip they belong to: the one they come from (same file and time),
     // else the one they lie over. What would lie before 0 is cut off; a taken slot moves the member to a free track.
-    void syncGroups(const std::vector<double>& was);
+    void syncGroups(const std::vector<double>& was) { syncGroups(was, riders(was)); }
+    void syncGroups(const std::vector<double>& was, const std::vector<int>& ride);
+    void settle(const std::vector<int>& ids);         // those that overlap a clip go to a free track
     int freeTrack(TrackKind kind, int from, double s, double e);   // first unlocked track from index `from` free in [s, e); adds one if none
     // Main clips back to back from 0, groups follow; true if any moved. Order: by clip centre, so a clip dropped past a
     // neighbour's middle goes behind it; keepOrder: by start, after a trim. A locked Main track stays as it is.
-    bool packMain(bool keepOrder = false);
+    bool packMain(bool keepOrder = false) { return packMain(keepOrder, riders(starts())); }
+    bool packMain(bool keepOrder, const std::vector<int>& ride);
     void rippleDelete(int index);                     // remove and pull later clips on that track left
     // Each returns -1 / false and changes nothing when the clip's track is locked (or the clip does not fit).
     int addText(double t);                            // 3 s text on the first free visual track above Main; returns its index

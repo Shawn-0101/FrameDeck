@@ -9,6 +9,7 @@
 
 class MediaLibrary;
 class QPainter;
+class QScrollBar;
 
 // Frame (0..kScrubFrames-1) of the library's scrub strip to show for the point u seconds into the clip: the one
 // nearest to the source time there (in / out, speed and reversed respected; a still shows the frame at `in`).
@@ -30,7 +31,7 @@ public:
     double playhead() const { return ph; }
     int selected() const { return sel; }                       // primary clip (inspector), -1 = none
     const std::vector<int>& selection() const { return selv; } // sorted clip indexes
-    void setSelected(int i) { setSel(i < 0 ? std::vector<int>{} : std::vector<int>{i}); }
+    void setSelected(int i) { setSel(i < 0 ? std::vector<int>{} : std::vector<int>{i}); reveal(sel); }
     void zoomToFit();
     void zoomIn() { zoomAt(1.25, HDR + (width() - HDR) / 2.0); }
     void zoomOut() { zoomAt(0.8, HDR + (width() - HDR) / 2.0); }
@@ -49,6 +50,7 @@ public:
     int cacheRebuilds() const { return rebuilds; }   // how often that pixmap was painted
 
     double tToX(double t) const { return HDR + t * pps - scroll; }
+    int rowScroll() const;                                     // pixels the track rows are scrolled up
     double xToT(double x) const { return (x - HDR + scroll) / pps; }
     int rowY(int track) const;
     QRect headerButton(int track, int k) const;   // k: 0 mute, 1 hide, 2 lock
@@ -62,7 +64,11 @@ public:
     void copySelected();
     void paste();
     void duplicateSelected();
-    void addMarker();
+    void addMarker(bool newColor = false);        // in the last colour, or in the next one (which also recolours a marker at the playhead)
+    bool copyAttributes();                        // of the primary clip
+    bool hasAttributes() const { return !attributes.empty(); }
+    int pastableAttributes() const;               // Attribute bits that fit a selected clip
+    bool pasteAttributes(int what);
     void selectAll();
     void cutSelected();                           // copy + delete
     // Each of these returns false and changes nothing when there is nothing it can do (the caller says why).
@@ -96,6 +102,7 @@ public:
     // moves it to the track end, a grouped clip to a free track instead (it stays in sync with its group). No commit: the caller owns the undo step.
     bool addClip(Clip c);
 
+    QSize sizeHint() const override { return {900, rowsHeight()}; }
     std::function<void(Timeline before)> commit;   // undo snapshot after an edit
 
 signals:
@@ -118,6 +125,7 @@ protected:
     void mouseMoveEvent(QMouseEvent*) override;
     void mouseReleaseEvent(QMouseEvent*) override;
     void wheelEvent(QWheelEvent*) override;
+    void resizeEvent(QResizeEvent*) override { fitRows(); }
     void dragEnterEvent(QDragEnterEvent*) override;
     void dragMoveEvent(QDragMoveEvent*) override;
     void dropEvent(QDropEvent*) override;
@@ -126,6 +134,10 @@ private:
     std::vector<int> order() const;               // track indexes, top row first
     QString trackName(int track) const;
     QRect addButton(int k) const;                 // 0 video, 1 audio
+    int rowsHeight() const { return R + H * tl->trackCount() + 56; }   // of everything, scrolled or not
+    void fitRows();                               // the scroll bar's place and range after a new size or track count
+    void reveal(int clip);                        // scroll the rows until this clip's track is in view
+    std::vector<int> withRiders(std::vector<int> ids, const std::vector<int>& ride) const;   // plus the clips that ride on them
     int trackAtY(int y) const;                    // -1 = not on a track row
     int markerAt(double x) const;
     QPoint keyPos(double start, const Keyframe& k, int track) const;   // diamond centre, widget pixels
@@ -147,7 +159,7 @@ private:
     QPixmap stripFor(const QString& path, int tileW, int h);   // the scrub frames side by side, null until made
     void paintStatic(QPainter& p);
     void updatePlayhead(int oldX);
-    void packAndGlide(const std::vector<double>& from, bool keepOrder = false);   // pack Main, then glide clips from these starts
+    void packAndGlide(const std::vector<double>& from, bool keepOrder = false, const std::vector<int>* ride = nullptr);   // pack Main, then glide clips from these starts
     void scrollTo(double target);                 // smooth, for playback follow
     void setHover(int clip, int trackBtn, int btn);
 
@@ -161,7 +173,9 @@ private:
     bool snapOn = true;
     bool bladeOn = false;
     enum Drag { None, Scrub, Move, TrimL, TrimR, Band } drag = None;
-    std::vector<int> dragIds;      // clips being moved / trimmed
+    std::vector<int> dragIds;      // clips being moved / trimmed: the selected ones, then the clips that ride on them
+    size_t picked = 0;             // how many of them are selected
+    std::vector<int> ride;         // Timeline::riders at the press
     std::vector<Clip> origs;       // their state at the press
     int prim = -1;                 // the pressed clip
     Clip orig;
@@ -172,6 +186,9 @@ private:
     QRect band;                    // rubber band, widget pixels
     QPoint bandFrom;
     std::vector<int> bandBase;     // selection kept by Ctrl+drag
+    std::vector<Clip> attributes;  // the clip of copyAttributes(), or none
+    int markerColor = 0;
+    QScrollBar* rows;
     std::vector<Clip> clipboard;   // starts relative to the earliest copied clip
     QCache<QString, QPixmap> thumbs{16 * 1024}, filmstrips{48 * 1024};   // cost in KB
     QPixmap cache;                                // paintStatic() result, device pixels

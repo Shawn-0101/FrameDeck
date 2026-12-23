@@ -7,6 +7,7 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
+#include <QScrollBar>
 #include <algorithm>
 #include <cmath>
 #include <iterator>
@@ -35,7 +36,12 @@ TimelineView::TimelineView(Timeline* tl, MediaLibrary* lib, QWidget* parent)
     setAcceptDrops(true);
     setMouseTracking(true);
     setFocusPolicy(Qt::ClickFocus);
-    setMinimumHeight(R + H * tl->trackCount() + 56);
+    setMinimumHeight(R + 3 * H);
+    rows = new QScrollBar(Qt::Vertical, this);
+    rows->setSingleStep(H / 2);
+    rows->setCursor(Qt::ArrowCursor);
+    connect(rows, &QScrollBar::valueChanged, this, [this] { update(); });
+    fitRows();
     glideAnim.setStartValue(1.0);
     glideAnim.setEndValue(0.0);
     glideAnim.setDuration(160);
@@ -60,8 +66,8 @@ double TimelineView::shownStart(int i) const {
 }
 
 // Offsets are measured from the new place; a glide that is still running is retargeted, never restarted from the end.
-void TimelineView::packAndGlide(const std::vector<double>& from, bool keepOrder) {
-    tl->packMain(keepOrder);
+void TimelineView::packAndGlide(const std::vector<double>& from, bool keepOrder, const std::vector<int>* ride) {
+    if (ride) tl->packMain(keepOrder, *ride); else tl->packMain(keepOrder);
     if (theme::reducedMotion() || from.size() != tl->clips.size()) return;
     std::vector<double> off(from.size());
     bool any = false;
@@ -143,15 +149,32 @@ std::vector<int> TimelineView::order() const {
     return o;
 }
 
+int TimelineView::rowScroll() const { return rows->value(); }
+
+void TimelineView::fitRows() {
+    const int w = rows->sizeHint().width(), hidden = std::max(0, rowsHeight() - height());
+    rows->setGeometry(width() - w, R, w, std::max(0, height() - R));
+    rows->setPageStep(std::max(1, height() - R));
+    rows->setRange(0, hidden);
+    rows->setVisible(hidden > 0);
+}
+
+void TimelineView::reveal(int clip) {
+    if (clip < 0 || clip >= int(tl->clips.size())) return;
+    const int y = rowY(tl->clips[clip].track);
+    if (y < R) rows->setValue(rows->value() - (R - y));
+    else if (y + H > height()) rows->setValue(rows->value() + y + H - height());
+}
+
 int TimelineView::rowY(int track) const {
     auto o = order();
-    return R + int(std::find(o.begin(), o.end(), track) - o.begin()) * H;
+    return R - rowScroll() + int(std::find(o.begin(), o.end(), track) - o.begin()) * H;
 }
 
 int TimelineView::trackAtY(int y) const {
     if (y < R) return -1;
     auto o = order();
-    size_t row = size_t(y - R) / H;
+    size_t row = size_t(y - R + rowScroll()) / H;
     return row < o.size() ? o[row] : -1;
 }
 
@@ -164,11 +187,11 @@ QString TimelineView::trackName(int track) const {
 }
 
 QRect TimelineView::headerButton(int track, int k) const { return QRect(6 + k * 28, rowY(track) + H - 24, 24, 18); }
-QRect TimelineView::addButton(int k) const { return QRect(6, R + tl->trackCount() * H + 4 + k * 24, HDR - 12, 20); }
+QRect TimelineView::addButton(int k) const { return QRect(6, R - rowScroll() + tl->trackCount() * H + 4 + k * 24, HDR - 12, 20); }
 
 int TimelineView::markerAt(double x) const {
     for (size_t i = 0; i < tl->markers.size(); ++i)
-        if (std::abs(tToX(tl->markers[i]) - x) < 6) return int(i);
+        if (std::abs(tToX(tl->markers[i].t) - x) < 6) return int(i);
     return -1;
 }
 
@@ -195,7 +218,7 @@ double TimelineView::snap(double t) const {
     };
     test(0);
     test(ph);
-    for (double m : tl->markers) test(m);
+    for (const Marker& m : tl->markers) test(m.t);
     for (size_t i = 0; i < tl->clips.size(); ++i)
         if (std::find(dragIds.begin(), dragIds.end(), int(i)) == dragIds.end()) { test(tl->clips[i].start); test(tl->clips[i].end()); }
     return best;
@@ -228,7 +251,7 @@ void TimelineView::setSel(std::vector<int> v, int primary) {
     if (primary < 0 && !v.empty()) primary = *std::max_element(v.begin(), v.end());   // not a group member added below
     selv = withGroups(std::move(v));
     sel = std::binary_search(selv.begin(), selv.end(), primary) ? primary : selv.empty() ? -1 : selv.back();
-    setMinimumHeight(R + H * tl->trackCount() + 56);   // an undo may have changed the track count
+    fitRows();                                    // an undo may have changed the track count
     update();
     emit selectionChanged(sel);
 }
@@ -242,7 +265,7 @@ std::vector<int> TimelineView::editable() const {
 
 void TimelineView::finish(Timeline& b) {
     if (commit) commit(std::move(b));
-    setMinimumHeight(R + H * tl->trackCount() + 56);
+    fitRows();
     emit edited();
     update();
 }
@@ -330,10 +353,11 @@ void TimelineView::paste() {
     for (Clip c : clipboard) { c.start += ph; addClip(c); }
     if (tl->clips.size() == first) return;
     tl->regroup(first);
-    if (tl->magnetMain) tl->packMain();
+    if (tl->magnetMain) tl->packMain(false, tl->riders(tl->starts(), first));
     std::vector<int> added;
     for (size_t i = first; i < tl->clips.size(); ++i) added.push_back(int(i));
     setSel(added);
+    reveal(sel);
     finish(b);
 }
 
@@ -349,19 +373,46 @@ void TimelineView::duplicateSelected() {
     for (const Clip& c : copies) addClip(c);
     if (tl->clips.size() == first) return;
     tl->regroup(first);
-    if (tl->magnetMain) tl->packMain();
+    if (tl->magnetMain) tl->packMain(false, tl->riders(tl->starts(), first));
     std::vector<int> added;
     for (size_t i = first; i < tl->clips.size(); ++i) added.push_back(int(i));
     setSel(added);
+    reveal(sel);
     finish(b);
 }
 
-void TimelineView::addMarker() {
-    for (double m : tl->markers) if (std::abs(m - ph) < 1e-3) return;
+void TimelineView::addMarker(bool newColor) {
+    constexpr int colors = int(std::size(theme::markerColors));
+    const auto here = std::find_if(tl->markers.begin(), tl->markers.end(), [this](const Marker& m) { return std::abs(m.t - ph) < 1e-3; });
+    if (here != tl->markers.end() && !newColor) return;
     Timeline b = *tl;
-    tl->markers.push_back(ph);
-    std::sort(tl->markers.begin(), tl->markers.end());
+    if (here != tl->markers.end()) here->color = markerColor = (here->color + 1) % colors;
+    else {
+        if (newColor) markerColor = (markerColor + 1) % colors;
+        tl->markers.emplace_back(ph, markerColor);
+        std::sort(tl->markers.begin(), tl->markers.end(), [](const Marker& x, const Marker& y) { return x.t < y.t; });
+    }
     finish(b);
+}
+
+bool TimelineView::copyAttributes() {
+    if (sel < 0 || sel >= int(tl->clips.size())) return false;
+    attributes = {tl->clips[sel]};
+    return true;
+}
+
+int TimelineView::pastableAttributes() const {
+    int m = 0;
+    if (hasAttributes()) for (int i : editable()) m |= sharedAttributes(attributes[0], tl->clips[i]);
+    return m;
+}
+
+bool TimelineView::pasteAttributes(int what) {
+    if (!(what & pastableAttributes())) return false;
+    Timeline b = *tl;
+    for (int i : editable()) ::pasteAttributes(tl->clips[i], attributes[0], what);
+    finish(b);
+    return true;
 }
 
 void TimelineView::selectAll() {
@@ -450,8 +501,16 @@ bool TimelineView::ungroupSelected() {
     return true;
 }
 
+std::vector<int> TimelineView::withRiders(std::vector<int> ids, const std::vector<int>& on) const {
+    const size_t n = ids.size();
+    for (size_t i = 0; i < on.size(); ++i)
+        if (on[i] >= 0 && !tl->tracks[tl->clips[i].track].locked && std::find(ids.begin(), ids.begin() + n, on[i]) != ids.begin() + n
+            && std::find(ids.begin(), ids.begin() + n, int(i)) == ids.begin() + n) ids.push_back(int(i));
+    return ids;
+}
+
 bool TimelineView::nudgeSelected(int frames) {
-    const std::vector<int> ids = editable();
+    const std::vector<int> ids = tl->magnetMain ? editable() : withRiders(editable(), tl->riders(tl->starts()));
     if (ids.empty()) return false;
     Timeline b = *tl;
     double lo = 1e18;
@@ -462,7 +521,7 @@ bool TimelineView::nudgeSelected(int frames) {
         const Clip& c = tl->clips[i];
         if (!(tl->magnetMain && c.track == 0) && tl->overlaps(c.track, c.start, c.end(), i)) { *tl = b; return false; }
     }
-    if (tl->magnetMain) tl->packMain();                       // Main stays packed: a nudge there changes nothing
+    if (tl->magnetMain) tl->packMain(false, std::vector<int>(tl->clips.size(), -1));   // Main stays packed: a nudge there changes nothing
     if (samePlaces(*tl, b)) { *tl = std::move(b); return false; }   // without the rounding differences
     finish(b);
     return true;
@@ -471,6 +530,7 @@ bool TimelineView::nudgeSelected(int frames) {
 bool TimelineView::moveSelectedTracks(int up) {
     const std::vector<int> ids = oneGroup() ? std::vector<int>{sel} : editable(), ord = order();   // video and audio cannot go the same way
     if (ids.empty()) return false;
+    const std::vector<int> on = tl->riders(tl->starts());
     Timeline b = *tl;
     for (int i : ids) {
         Clip& c = tl->clips[i];
@@ -484,8 +544,9 @@ bool TimelineView::moveSelectedTracks(int up) {
         const Clip& c = tl->clips[i];
         if (!(tl->magnetMain && c.track == 0) && tl->overlaps(c.track, c.start, c.end(), i)) { *tl = b; return false; }
     }
-    if (tl->magnetMain) tl->packMain();
+    if (tl->magnetMain) tl->packMain(false, on);
     finish(b);
+    reveal(sel);
     return true;
 }
 
@@ -557,6 +618,7 @@ bool TimelineView::selectNeighbor(int dir) {
         }
         if (first < 0 || tl->tracks[tl->clips[first].track].locked) return false;   // a locked clip cannot be selected
         setSel({first});
+        reveal(first);
         return true;
     }
     const Clip& c = tl->clips[sel];
@@ -570,6 +632,7 @@ bool TimelineView::selectNeighbor(int dir) {
     }
     if (best < 0) return false;
     setSel({best});
+    reveal(best);
     return true;
 }
 
@@ -696,26 +759,8 @@ void TimelineView::paintStatic(QPainter& p) {
     p.fillRect(rect(), theme::bg0);
     const std::vector<int> ord = order();
 
-    // ruler: pick a tick step that keeps labels ~80px apart
-    static const double steps[] = {0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800};
-    double step = steps[std::size(steps) - 1];
-    for (double s : steps) if (s * pps >= 80) { step = s; break; }
-    p.fillRect(0, 0, width(), R, theme::bg1);
-    if (hasRange()) {                             // the in / out range
-        const auto [a, b] = range();
-        const double xa = tToX(a), xb = tToX(b);
-        p.fillRect(QRectF(xa, 0, xb - xa, R), theme::withAlpha(theme::accent, 70));
-        p.fillRect(QRectF(xa, 0, 2, R), theme::accent);
-        p.fillRect(QRectF(xb - 2, 0, 2, R), theme::accent);
-    }
-    p.setPen(theme::t1);
-    for (double t = std::floor(xToT(HDR) / step) * step; tToX(t) < width(); t += step) {
-        int x = int(tToX(t));
-        p.fillRect(x, R - 8, 1, 8, theme::t2);
-        p.drawText(x + 4, R - 10, fmtTime(t));
-    }
-
-    // track rows
+    // track rows and clips, under the ruler when they are scrolled
+    p.setClipRect(0, R, width(), height() - R);
     for (size_t row = 0; row < ord.size(); ++row) {
         int tr = ord[row];
         p.fillRect(QRect(0, rowY(tr) + 1, width(), H - 2), tr == 0 ? theme::bg2 : theme::bg1);
@@ -740,17 +785,19 @@ void TimelineView::paintStatic(QPainter& p) {
         const double sx = shownStart(int(i));
         double x0 = tToX(sx), x1 = tToX(sx + c.length());
         if (x1 < HDR || x0 > width()) continue;
+        const int y0 = rowY(c.track);
+        if (y0 + H <= R || y0 >= height()) continue;
         const bool locked = tl->tracks[c.track].locked;
         const bool isSel = std::binary_search(selv.begin(), selv.end(), int(i)) || int(i) == dropHot;
         const bool hot = int(i) == hoverClip && !isSel;
-        const QRect r(int(x0), rowY(c.track) + 5, std::max(2, int(x1) - int(x0)), H - 10);
+        const QRect r(int(x0), y0 + 5, std::max(2, int(x1) - int(x0)), H - 10);
         QPainterPath body;
         body.addRoundedRect(r, 4, 4);
         const QColor kc = kindColor(c.kind);
 
         p.save();
         p.setOpacity(!c.enabled ? 0.3 : locked ? 0.5 : 1);
-        p.setClipPath(body);
+        p.setClipPath(body, Qt::IntersectClip);
         p.fillRect(r, isSel ? kc.lighter(125) : kc);
         const bool video = c.kind == ClipKind::Video;
         const int th = r.height() - 2, tw = th * kScrubW / kScrubH;
@@ -885,21 +932,43 @@ void TimelineView::paintStatic(QPainter& p) {
         p.setBrush(theme::withAlpha(theme::accent, 40));
         p.drawRect(band);
     }
+    p.setClipping(false);
+
+    // ruler: pick a tick step that keeps labels ~80px apart
+    static const double steps[] = {0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800};
+    double step = steps[std::size(steps) - 1];
+    for (double s : steps) if (s * pps >= 80) { step = s; break; }
+    p.fillRect(0, 0, width(), R, theme::bg1);
+    if (hasRange()) {                             // the in / out range
+        const auto [a, b] = range();
+        const double xa = tToX(a), xb = tToX(b);
+        p.fillRect(QRectF(xa, 0, xb - xa, R), theme::withAlpha(theme::accent, 70));
+        p.fillRect(QRectF(xa, 0, 2, R), theme::accent);
+        p.fillRect(QRectF(xb - 2, 0, 2, R), theme::accent);
+    }
+    p.setPen(theme::t1);
+    for (double t = std::floor(xToT(HDR) / step) * step; tToX(t) < width(); t += step) {
+        int x = int(tToX(t));
+        p.fillRect(x, R - 8, 1, 8, theme::t2);
+        p.drawText(x + 4, R - 10, fmtTime(t));
+    }
 
     // markers; the playhead (a 1 px pole on a whole pixel, a pin on top) is drawn over this in paintEvent
-    for (double m : tl->markers) {
-        const int x = int(tToX(m));
+    for (const Marker& m : tl->markers) {
+        const QColor color = theme::markerColors[m.color % std::size(theme::markerColors)];
+        const int x = int(tToX(m.t));
         if (x < HDR || x > width()) continue;
-        p.fillRect(x, R, 1, height() - R, theme::withAlpha(theme::warn, 50));
-        p.fillRect(x, R - 17, 1, 17, theme::warn);
+        p.fillRect(x, R, 1, height() - R, theme::withAlpha(color, 50));
+        p.fillRect(x, R - 17, 1, 17, color);
         QPainterPath flag;
         flag.addPolygon(QPolygonF({{x + 1.0, R - 17.0}, {x + 11.0, R - 17.0}, {x + 8.0, R - 12.5}, {x + 11.0, R - 8.0}, {x + 1.0, R - 8.0}}));
-        p.fillPath(flag, theme::warn);
+        p.fillPath(flag, color);
     }
 
     // header column, drawn last so it stays fixed over scrolled content
     p.fillRect(0, 0, HDR, height(), theme::bg1);
     p.fillRect(HDR - 1, 0, 1, height(), theme::bg3);
+    p.setClipRect(0, R, HDR, height() - R);
     for (int tr : ord) {
         const Track& t = tl->tracks[tr];
         const int y = rowY(tr);
@@ -980,7 +1049,7 @@ void TimelineView::mousePressEvent(QMouseEvent* e) {
     if (e->button() != Qt::LeftButton) return;
     if (pos.x() < HDR) { headerClick(pos); return; }
     if (pos.y() < R) {
-        if (int m = markerAt(pos.x()); m >= 0) { ph = tl->markers[m]; update(); emit seekRequested(ph, true); return; }
+        if (int m = markerAt(pos.x()); m >= 0) { ph = tl->markers[m].t; update(); emit seekRequested(ph, true); return; }
         drag = Scrub; scrubTo(pos.x(), false); return;
     }
 
@@ -1030,6 +1099,9 @@ void TimelineView::mousePressEvent(QMouseEvent* e) {
             return i != hit && (c.path.isEmpty() || c.path != orig.path ||
                                 std::abs(drag == TrimL ? c.start - orig.start : c.end() - orig.end()) > 1e-6);
         }), dragIds.end());
+    picked = dragIds.size();
+    ride = tl->riders(tl->starts());
+    if (drag == Move) dragIds = withRiders(std::move(dragIds), ride);
     origs.clear();
     for (int i : dragIds) origs.push_back(tl->clips[i]);
     grabOff = xToT(pos.x()) - orig.start;
@@ -1080,11 +1152,13 @@ void TimelineView::mouseMoveEvent(QMouseEvent* e) {
         for (const Clip& o : origs) lo = std::min(lo, o.start);
         double dt = std::max(s - orig.start, -lo);   // the group keeps its offsets and stays right of 0
         for (size_t k = 0; k < dragIds.size(); ++k) tl->clips[dragIds[k]].start = origs[k].start + dt;
-        if (dragIds.size() == 1 || oneGroup()) {     // track change only for the pressed clip, kind must fit
+        if (picked == 1 || oneGroup()) {     // track change only for the pressed clip, kind must fit
             Clip& c = tl->clips[prim];
             int tr = trackAtY(int(pos.y()));
             bool ok = tr >= 0 && !tl->tracks[tr].locked && (tl->tracks[tr].kind == TrackKind::Visual) == c.visual();
             c.track = ok ? tr : orig.track;
+            if (orig.track == 0 && c.track != 0)     // off Main: what rode on it stays behind
+                for (size_t k = picked; k < dragIds.size(); ++k) tl->clips[dragIds[k]].start = origs[k].start;
         }
     } else for (size_t k = 0; k < dragIds.size(); ++k) {
         Clip c = origs[k];
@@ -1111,9 +1185,11 @@ void TimelineView::mouseReleaseEvent(QMouseEvent* e) {
         update();
     } else if (drag != None && changed) {
         std::set<int> onMain;                     // groups dragged along Main: packing places their partners
-        for (int i : dragIds) if (tl->magnetMain && tl->clips[i].track == 0 && tl->clips[i].group) onMain.insert(tl->clips[i].group);
+        const std::vector<int> own(dragIds.begin(), dragIds.begin() + picked), riding(dragIds.begin() + picked, dragIds.end());
+        for (int i : own) if (tl->magnetMain && tl->clips[i].track == 0 && tl->clips[i].group) onMain.insert(tl->clips[i].group);
+        for (int i : own) if (ride[i] >= 0 && std::find(own.begin(), own.end(), ride[i]) == own.end()) ride[i] = -1;   // dragged away from its Main clip
         bool bad = false;
-        for (int i : dragIds) {
+        for (int i : own) {
             const Clip& c = tl->clips[i];
             bad |= !(tl->magnetMain && c.track == 0) && !onMain.count(c.group) && tl->overlaps(c.track, c.start, c.end(), i);   // no overlaps on one track; Main reorders instead
         }
@@ -1124,11 +1200,12 @@ void TimelineView::mouseReleaseEvent(QMouseEvent* e) {
                 for (const Clip& c : tl->clips) from.push_back(c.start);
                 const bool trimMain = drag != Move && std::any_of(dragIds.begin(), dragIds.end(), [this](int i) { return tl->clips[i].track == 0; });
                 if (trimMain) for (size_t k = 0; k < dragIds.size(); ++k) tl->clips[dragIds[k]].start = origs[k].start;   // its place in the row
-                packAndGlide(from, drag != Move);
+                packAndGlide(from, drag != Move, &ride);
             }
+            tl->settle(riding);
             if (samePlaces(*tl, before)) *tl = std::move(before);   // without the rounding differences
             else if (commit) commit(std::move(before));
-            setMinimumHeight(R + H * tl->trackCount() + 56);   // a partner may have got a new track
+            fitRows();                            // a partner may have got a new track
         }
         emit edited();
         update();
@@ -1142,8 +1219,10 @@ void TimelineView::mouseReleaseEvent(QMouseEvent* e) {
 void TimelineView::wheelEvent(QWheelEvent* e) {
     if (e->modifiers() & Qt::ControlModifier) {
         zoomAt(std::pow(1.0015, e->angleDelta().y()), e->position().x());
+    } else if (const int d = e->angleDelta().x() ? e->angleDelta().x() : e->angleDelta().y();
+               !e->angleDelta().x() && !(e->modifiers() & (Qt::AltModifier | Qt::ShiftModifier)) && rows->maximum() > 0) {
+        rows->setValue(rows->value() - d * H / 120);   // one notch = one track
     } else {
-        int d = e->angleDelta().x() ? e->angleDelta().x() : e->angleDelta().y();
         scrollAnim.stop();
         scroll = std::max(0.0, scroll - d);
         update();
@@ -1221,8 +1300,9 @@ void TimelineView::dropEvent(QDropEvent* e) {
             double len = 0;
             for (size_t k = n0; k < tl->clips.size(); ++k) if (tl->clips[k].track == 0) { len += tl->clips[k].length(); from[k] = dropT; }
             const std::vector<double> was = tl->starts();
+            const std::vector<int> on = tl->riders(was, n0);
             for (size_t k = 0; k < n0; ++k) if (tl->clips[k].track == 0 && tl->clips[k].start >= ins - 1e-6) tl->clips[k].start += len;
-            tl->syncGroups(was);
+            tl->syncGroups(was, on);
         }
         if (tl->magnetMain) packAndGlide(from);
         finish(old);

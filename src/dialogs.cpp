@@ -56,8 +56,8 @@ Timeline cropToRange(const Timeline& src, double in, double out) {
     for (Clip& c : t.clips) c.start = std::max(0.0, c.start - in);
     for (size_t i = 0; i < t.clips.size(); ++i)
         if (t.clips[i].transition != Transition::None && t.prevAdjacent(int(i)) < 0) t.clips[i].transition = Transition::None;
-    std::vector<double> m;
-    for (double x : t.markers) if (x >= in && x <= out) m.push_back(x - in);
+    std::vector<Marker> m;
+    for (const Marker& x : t.markers) if (x.t >= in && x.t <= out) m.emplace_back(x.t - in, x.color);
     t.markers = m;
     return t;
 }
@@ -128,6 +128,41 @@ void ExportDialog::refresh() {
     const double mb = (s.videoKbps + 128) * dur / 8 / 1000;   // 128 kbps AAC
     info->setText(QString("%1x%2, %3 kbps, about %4").arg(s.width).arg(s.height).arg(s.videoKbps)
                   .arg(mb >= 1000 ? QString::number(mb / 1000, 'f', 2) + " GB" : QString::number(mb, 'f', 1) + " MB"));
+}
+
+static int attributesOff = 0;   // what the user unticked last time
+
+AttributesDialog::AttributesDialog(int available, QWidget* parent) : QDialog(parent) {
+    static const std::pair<int, const char*> names[] = {
+        {AttrTransform, "Position, size, rotation, opacity and crop"}, {AttrBlend, "Blend mode"}, {AttrColour, "Colour"},
+        {AttrEffects, "Effects"}, {AttrMask, "Mask"}, {AttrBackground, "Background fill"}, {AttrAnimation, "In / out animation"},
+        {AttrTextStyle, "Text style"}, {AttrAudio, "Volume, fades and noise reduction"}};
+    setWindowTitle("Paste attributes");
+    auto* l = new QVBoxLayout(this);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    buttons->button(QDialogButtonBox::Ok)->setText("Paste");
+    const auto refresh = [this, buttons] { buttons->button(QDialogButtonBox::Ok)->setEnabled(chosen()); };
+    for (const auto& [a, name] : names) {
+        if (!(available & a)) continue;
+        auto* b = new QCheckBox(name);
+        b->setChecked(!(attributesOff & a));
+        connect(b, &QCheckBox::toggled, this, refresh);
+        l->addWidget(b);
+        boxes.emplace_back(a, b);
+    }
+    l->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, this, [this] {
+        for (const auto& [a, b] : boxes) attributesOff = b->isChecked() ? attributesOff & ~a : attributesOff | a;
+        accept();
+    });
+    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    refresh();
+}
+
+int AttributesDialog::chosen() const {
+    int m = 0;
+    for (const auto& [a, b] : boxes) if (b->isChecked()) m |= a;
+    return m;
 }
 
 ExportProgress::ExportProgress(const Timeline& timeline, const ExportSettings& settings, QWidget* parent)

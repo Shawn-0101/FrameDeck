@@ -56,8 +56,69 @@ int main() {
     r.rippleDelete(0);
     CHECK(r.clips.size() == 2 && r.clips[0].start == 0 && r.clips[1].start == 6);
 
+    {   // linkage: who rides on which Main clip
+        Timeline l;
+        const auto add = [&](ClipKind k, double s, double len, int track, int group = 0) {
+            Clip c = Clip::media(k, "f", len, s, track);
+            c.group = group;
+            l.clips.push_back(c);
+            return int(l.clips.size()) - 1;
+        };
+        const int a = add(ClipKind::Video, 0, 4, 0), b = add(ClipKind::Video, 4, 4, 0);
+        const int over = add(ClipKind::Video, 5, 6, 1), edge = add(ClipKind::Video, 4, 1, 2), after = add(ClipKind::Video, 9, 1, 2);
+        const int music = add(ClipKind::Audio, 0, 8, 3), hit = add(ClipKind::Audio, 6, 1, 4);
+        const int g1 = add(ClipKind::Video, 5, 1, 2, 7), g2 = add(ClipKind::Audio, 9, 1, 3, 7);
+        std::vector<int> r2 = l.riders(l.starts());
+        CHECK(r2 == (std::vector<int>{-1, -1, b, b, -1, -1, b, b, b}));      // a long sound under both clips stays, a group goes together
+        (void)a; (void)over; (void)edge; (void)after; (void)music; (void)hit;
+        l.clips[a].out = 1;                                                 // 3 s shorter: b and what is on it close up
+        CHECK(l.packMain(true));
+        CHECK(l.clips[b].start == 1 && l.clips[over].start == 2 && l.clips[edge].start == 1 && l.clips[after].start == 9);
+        CHECK(l.clips[music].start == 0 && l.clips[hit].start == 3 && l.clips[g1].start == 2 && l.clips[g2].start == 6);
+        l.linkMain = false;
+        r2 = l.riders(l.starts());
+        CHECK(std::all_of(r2.begin(), r2.end(), [](int i) { return i == -1; }));
+        // new clips pair among themselves: clip 3 is new and starts over both Main clips
+        Timeline n;
+        n.clips = {Clip::media(ClipKind::Video, "a", 4, 0, 0), Clip::media(ClipKind::Video, "t", 1, 1, 1),
+                   Clip::media(ClipKind::Video, "p", 4, 0.5, 0), Clip::media(ClipKind::Video, "q", 1, 1.5, 2)};
+        CHECK(n.riders(n.starts(), 2) == (std::vector<int>{-1, 0, -1, 2}));
+    }
+    {   // paste attributes
+        Clip v = Clip::media(ClipKind::Video, "a", 4, 3, 0), t, s = Clip::media(ClipKind::Audio, "s", 1, 0, 3);
+        t.kind = ClipKind::Text; t.still = true; t.out = 3;
+        CHECK(sharedAttributes(v, v) == (AttrTransform | AttrBlend | AttrAnimation | AttrColour | AttrEffects | AttrMask | AttrBackground | AttrAudio));
+        CHECK(sharedAttributes(v, t) == (AttrTransform | AttrBlend | AttrAnimation) && sharedAttributes(v, s) == AttrAudio && !sharedAttributes(t, s));
+        v.tf.x = 0.3; v.tf.cropL = 0.2; v.color.contrast = 1.5; v.fx.blur = 0.4; v.volume = 0.5; v.fadeIn = 2; v.blend = Blend::Screen; v.muted = true;
+        Clip w = Clip::media(ClipKind::Video, "b", 6, 10, 0);
+        pasteAttributes(w, v, AttrColour);
+        CHECK(w.color.contrast == 1.5 && w.tf.x == 0 && w.volume == 1 && w.fx.blur == 0 && w.blend == Blend::Normal);
+        CHECK(w.path == "b" && w.start == 10 && w.out == 6);
+        pasteAttributes(w, v, ~0);
+        CHECK(w.tf.x == 0.3 && w.fx.blur == 0.4 && w.volume == 0.5 && w.fadeIn == 2 && w.blend == Blend::Screen && !w.muted);
+        pasteAttributes(s, v, ~0);
+        CHECK(s.volume == 0.5 && s.fadeIn == 1 && s.tf.x == 0);             // the fade fits the shorter clip
+        pasteAttributes(t, v, ~0);
+        CHECK(t.tf.x == 0.3 && t.tf.cropL == 0 && t.color.contrast == 1);
+        // keyframes: position from one clip, volume from the other
+        Keyframe k; k.t = 0; k.tf.x = 0; k.volume = 0.2; v.keys = {k}; k.t = 2; k.tf.x = 1; k.volume = 0.8; v.keys.push_back(k);
+        Clip u = Clip::media(ClipKind::Video, "c", 6, 20, 0);
+        u.volume = 1.5;
+        pasteAttributes(u, v, AttrTransform);
+        CHECK(u.keys.size() == 2 && u.tfAt(22).x == 1 && u.volumeAt(20) == 1.5 && u.volumeAt(22) == 1.5);
+        Clip m = u;
+        m.keys.clear(); m.tf.x = 0.7;
+        k.t = 1; k.volume = 0.1; k.tf.x = 0.7; m.keys = {k};
+        pasteAttributes(m, v, AttrTransform);
+        CHECK(m.keys.size() == 3 && m.keys[1].t == 1 && m.volumeAt(20) == 0.1 && m.tfAt(20).x == 0 && m.tfAt(22).x == 1);
+        v.keys.clear();
+        pasteAttributes(m, v, AttrTransform | AttrAudio);
+        CHECK(m.keys.empty() && m.tf.x == 0.3 && m.volume == 0.5);
+    }
+
     // freeze frame: split at 4, 2 s still of source frame 4, later clips on that track move right, other tracks not
     Timeline z;
+    z.linkMain = false;
     z.clips.push_back(Clip::media(ClipKind::Video, "a", 10, 0, 0));
     z.clips.push_back(Clip::media(ClipKind::Video, "b", 5, 10, 0));
     z.clips.push_back(Clip::media(ClipKind::Video, "o", 5, 12, 1));
@@ -109,6 +170,7 @@ int main() {
 
     // packMain: Main clips back to back from 0, other tracks untouched
     Timeline m;
+    m.linkMain = false;
     for (int i = 0; i < 3; ++i) m.clips.push_back(Clip::media(ClipKind::Video, "m", 4, i * 4, 0));   // 0..4, 4..8, 8..12
     m.clips.push_back(Clip::media(ClipKind::Video, "o", 2, 5, 1));
     CHECK(!m.packMain());

@@ -274,8 +274,8 @@ static void cropTests() {
         CK(found);
     }
     CK(c.clips.size() == 5);
-    std::vector<double> m = c.markers;
-    CK(m == (std::vector<double>{0, 1.0, 2.0, 2.5}));            // markers on both range edges are kept, shifted
+    const std::vector<Marker> m = c.markers;
+    CK(m == (std::vector<Marker>{0, 1.0, 2.0, 2.5}));            // markers on both range edges are kept, shifted
     CK(c.rangeIn < 0 && c.rangeOut < 0);
 
     ctx = "crop edges";
@@ -502,7 +502,7 @@ static void commandTests(Rig& r) {
              {Qt::Key_Left, Qt::AltModifier}, {Qt::Key_Right, Qt::AltModifier}, {Qt::Key_Up, Qt::ControlModifier}, {Qt::Key_Down, Qt::ControlModifier},
              {Qt::Key_BracketLeft, {}}, {Qt::Key_BracketRight, {}}, {Qt::Key_X, Qt::ShiftModifier}, {Qt::Key_X, Qt::AltModifier},
              {Qt::Key_Period, Qt::ControlModifier}, {Qt::Key_Comma, Qt::ControlModifier}, {Qt::Key_R, {}}, {Qt::Key_R, Qt::ControlModifier | Qt::ShiftModifier},
-             {Qt::Key_K, Qt::AltModifier}, {Qt::Key_J, Qt::AltModifier}, {Qt::Key_L, Qt::AltModifier}, {Qt::Key_Delete, {}}, {Qt::Key_Backspace, {}},
+             {Qt::Key_K, Qt::AltModifier | Qt::ShiftModifier}, {Qt::Key_J, Qt::AltModifier}, {Qt::Key_L, Qt::AltModifier}, {Qt::Key_Delete, {}}, {Qt::Key_Backspace, {}},
              {Qt::Key_Delete, Qt::ShiftModifier}, {Qt::Key_X, Qt::ControlModifier}, {Qt::Key_C, Qt::ControlModifier}, {Qt::Key_D, Qt::ControlModifier},
              {Qt::Key_Home, {}}, {Qt::Key_End, {}}, {Qt::Key_Up, {}}, {Qt::Key_Down, {}}, {Qt::Key_Left, {}}, {Qt::Key_Right, {}},
              {Qt::Key_M, Qt::ShiftModifier}, {Qt::Key_M, Qt::AltModifier | Qt::ShiftModifier}, {Qt::Key_X, Qt::ControlModifier | Qt::ShiftModifier},
@@ -548,7 +548,7 @@ static void commandTests(Rig& r) {
     }
     r.go("W, magnet on: the gap closes", F, {}, 3.0, true, key(Qt::Key_W), [&](const Timeline& x) { NR(x.clips[1].end(), 3.0); NR(x.clips[2].start, 3.0); });
     r.go("Q, two tracks selected", F, {1, 3}, 3.0, true, key(Qt::Key_Q), [&](const Timeline& x) {
-        NR(x.clips[3].start, 3.0); NR(x.clips[3].end(), 3.5); NR(x.clips[1].start, 2.5); NR(x.clips[1].length(), 2.0);
+        NR(x.clips[3].start, 2.5); NR(x.clips[3].end(), 3.0); NR(x.clips[1].start, 2.5);   // linkage: the overlay follows NR(x.clips[1].length(), 2.0);
     });
     r.go("W, selection where only one clip is under the playhead", F, {1, 2}, 3.0, true, key(Qt::Key_W), [&](const Timeline& x) { NR(x.clips[2].start, 3.0); NR(x.clips[2].length(), 2.5); });
     r.go("Q on a selected audio clip", F, {5}, 2.0, true, key(Qt::Key_Q), [&](const Timeline& x) { NR(x.clips[5].start, 2.0); NR(x.clips[5].in, 2.0); });
@@ -766,16 +766,16 @@ static void commandTests(Rig& r) {
     }
 
     // --- volume
-    r.go("volume up", F, {0}, 0, true, key(Qt::Key_Period, Qt::ControlModifier), [&](const Timeline& x) { NR(x.clips[0].volume, std::pow(10, 1 / 20.0)); });
-    r.go("volume down", F, {0}, 0, true, key(Qt::Key_Comma, Qt::ControlModifier), [&](const Timeline& x) { NR(x.clips[0].volume, std::pow(10, -1 / 20.0)); });
+    r.go("volume up", F, {0}, 0, true, key(Qt::Key_Period, Qt::ControlModifier), [&](const Timeline& x) { NR(x.clips[0].volume, std::pow(10, 0.1 / 20.0)); });
+    r.go("volume down", F, {0}, 0, true, key(Qt::Key_Comma, Qt::ControlModifier), [&](const Timeline& x) { NR(x.clips[0].volume, std::pow(10, -0.1 / 20.0)); });
     r.go("volume on a text clip", F, {4}, 0, false, key(Qt::Key_Period, Qt::ControlModifier));
     r.go("volume on a locked clip", locked(F, 0), {0}, 0, false, key(Qt::Key_Period, Qt::ControlModifier));
     r.go("volume up at 2.0", [&] { Timeline t = F; t.clips[0].volume = 2; return t; }(), {0}, 0, false, key(Qt::Key_Period, Qt::ControlModifier));
     r.go("volume down at 0", [&] { Timeline t = F; t.clips[0].volume = 0; return t; }(), {0}, 0, false, key(Qt::Key_Comma, Qt::ControlModifier));
     r.go("volume up from 0", [&] { Timeline t = F; t.clips[0].volume = 0; return t; }(), {0}, 0, true, key(Qt::Key_Period, Qt::ControlModifier), [&](const Timeline& x) { CK(x.clips[0].volume > 0); });
-    r.go("volume up near 2.0 clamps", [&] { Timeline t = F; t.clips[0].volume = 1.95; return t; }(), {0}, 0, true, key(Qt::Key_Period, Qt::ControlModifier), [&](const Timeline& x) { NR(x.clips[0].volume, 2.0); });
+    r.go("volume up near 2.0 clamps", [&] { Timeline t = F; t.clips[0].volume = 1.99; return t; }(), {0}, 0, true, key(Qt::Key_Period, Qt::ControlModifier), [&](const Timeline& x) { NR(x.clips[0].volume, 2.0); });
     r.go("volume, text and video selected", F, {0, 4}, 0, true, key(Qt::Key_Period, Qt::ControlModifier), [&](const Timeline& x) { NR(x.clips[4].volume, 1); });
-    r.go("volume on audio and video", F, {0, 5}, 0, true, key(Qt::Key_Period, Qt::ControlModifier), [&](const Timeline& x) { NR(x.clips[5].volume, std::pow(10, 1 / 20.0)); });
+    r.go("volume on audio and video", F, {0, 5}, 0, true, key(Qt::Key_Period, Qt::ControlModifier), [&](const Timeline& x) { NR(x.clips[5].volume, std::pow(10, 0.1 / 20.0)); });
     {
         Timeline t = F;
         for (double u : {0.5, 1.5}) { Keyframe k; k.t = u; k.volume = u == 0.5 ? 0.5 : 1.9; t.clips[0].keys.push_back(k); }
@@ -815,19 +815,19 @@ static void commandTests(Rig& r) {
     r.go("reset an audio clip with a transform", [&] { Timeline t = F; t.clips[5].tf.scale = 2; return t; }(), {5}, 0, false, key(Qt::Key_R, Qt::ControlModifier | Qt::ShiftModifier));
 
     // --- keyframes
-    r.go("keyframe add", F, {0}, 1.0, true, key(Qt::Key_K, Qt::AltModifier), [&](const Timeline& x) { CK(x.clips[0].keys.size() == 1); NR(x.clips[0].keys[0].t, 1.0); });
-    r.go("keyframe outside the clip", F, {0}, 3.0, false, key(Qt::Key_K, Qt::AltModifier));
-    r.go("keyframe nothing selected", F, {}, 1.0, false, key(Qt::Key_K, Qt::AltModifier));
-    r.go("keyframe on a clip of a locked track", locked(F, 0), {}, 1.0, false, [&] { r.press(Qt::Key_BracketRight); r.press(Qt::Key_K, Qt::AltModifier); });
-    r.go("keyframe at the clip end", F, {0}, 2.5 - 1e-9, true, key(Qt::Key_K, Qt::AltModifier), [&](const Timeline& x) { keysSane(x.clips[0]); });
+    r.go("keyframe add", F, {0}, 1.0, true, key(Qt::Key_K, Qt::AltModifier | Qt::ShiftModifier), [&](const Timeline& x) { CK(x.clips[0].keys.size() == 1); NR(x.clips[0].keys[0].t, 1.0); });
+    r.go("keyframe outside the clip", F, {0}, 3.0, false, key(Qt::Key_K, Qt::AltModifier | Qt::ShiftModifier));
+    r.go("keyframe nothing selected", F, {}, 1.0, false, key(Qt::Key_K, Qt::AltModifier | Qt::ShiftModifier));
+    r.go("keyframe on a clip of a locked track", locked(F, 0), {}, 1.0, false, [&] { r.press(Qt::Key_BracketRight); r.press(Qt::Key_K, Qt::AltModifier | Qt::ShiftModifier); });
+    r.go("keyframe at the clip end", F, {0}, 2.5 - 1e-9, true, key(Qt::Key_K, Qt::AltModifier | Qt::ShiftModifier), [&](const Timeline& x) { keysSane(x.clips[0]); });
     {
         Timeline t = F;
         for (double u : {0.5, 1.5}) { Keyframe k; k.t = u; k.tf.x = u; t.clips[0].keys.push_back(k); }
-        r.go("keyframe remove", t, {0}, 0.5, true, key(Qt::Key_K, Qt::AltModifier), [&](const Timeline& x) { CK(x.clips[0].keys.size() == 1); });
-        r.go("keyframe remove within half a frame", t, {0}, 0.5 + 0.4 * f, true, key(Qt::Key_K, Qt::AltModifier), [&](const Timeline& x) { CK(x.clips[0].keys.size() == 1); });
-        r.go("keyframe between two", t, {0}, 1.0, true, key(Qt::Key_K, Qt::AltModifier), [&](const Timeline& x) { CK(x.clips[0].keys.size() == 3); keysSane(x.clips[0]); NR(x.clips[0].keys[1].tf.x, 1.0); });
+        r.go("keyframe remove", t, {0}, 0.5, true, key(Qt::Key_K, Qt::AltModifier | Qt::ShiftModifier), [&](const Timeline& x) { CK(x.clips[0].keys.size() == 1); });
+        r.go("keyframe remove within half a frame", t, {0}, 0.5 + 0.4 * f, true, key(Qt::Key_K, Qt::AltModifier | Qt::ShiftModifier), [&](const Timeline& x) { CK(x.clips[0].keys.size() == 1); });
+        r.go("keyframe between two", t, {0}, 1.0, true, key(Qt::Key_K, Qt::AltModifier | Qt::ShiftModifier), [&](const Timeline& x) { CK(x.clips[0].keys.size() == 3); keysSane(x.clips[0]); NR(x.clips[0].keys[1].tf.x, 1.0); });
         Timeline one = F; { Keyframe k; k.t = 1; k.tf.x = 0.3; one.clips[0].keys.push_back(k); }
-        r.go("remove the last keyframe keeps its value", one, {0}, 1.0, true, key(Qt::Key_K, Qt::AltModifier), [&](const Timeline& x) { CK(x.clips[0].keys.empty()); NR(x.clips[0].tf.x, 0.3); });
+        r.go("remove the last keyframe keeps its value", one, {0}, 1.0, true, key(Qt::Key_K, Qt::AltModifier | Qt::ShiftModifier), [&](const Timeline& x) { CK(x.clips[0].keys.empty()); NR(x.clips[0].tf.x, 0.3); });
         r.go("next keyframe with none ahead", t, {0}, 1.5, false, key(Qt::Key_L, Qt::AltModifier));
         r.go("previous keyframe with none behind", t, {0}, 0.5, false, key(Qt::Key_J, Qt::AltModifier));
         ctx = "next keyframe moves the playhead";
@@ -837,7 +837,7 @@ static void commandTests(Rig& r) {
         r.press(Qt::Key_J, Qt::AltModifier); NR(A::head(r.w), 0.5);
         CK(r.undos() == 0);
         Timeline sp = F; sp.clips[1].speed = 2; sp.clips[1].out = 2.5; sp.clips[2].start = 3.75;
-        r.go("keyframe on a speed 2 clip", sp, {1}, 3.0, true, key(Qt::Key_K, Qt::AltModifier), [&](const Timeline& x) { NR(x.clips[1].keys[0].t, 0.5); });
+        r.go("keyframe on a speed 2 clip", sp, {1}, 3.0, true, key(Qt::Key_K, Qt::AltModifier | Qt::ShiftModifier), [&](const Timeline& x) { NR(x.clips[1].keys[0].t, 0.5); });
     }
 
     // --- magnet and snap
@@ -866,10 +866,61 @@ static void commandTests(Rig& r) {
         r.press(Qt::Key_M); CK(r.tl.markers.size() == 1 && r.undos() == 1);
         r.press(Qt::Key_M); CK(r.tl.markers.size() == 1 && r.undos() == 1);
         A::seek(r.w, 3.0); r.press(Qt::Key_M); CK(r.tl.markers.size() == 2);
+        r.press(Qt::Key_M, Qt::AltModifier); CK(r.tl.markers.size() == 2 && r.tl.markers[1].color == 1 && r.undos() == 3);
         A::seek(r.w, 0.0); r.press(Qt::Key_M, Qt::ShiftModifier); NR(A::head(r.w), 3.0);
         r.press(Qt::Key_M, Qt::ShiftModifier); NR(A::head(r.w), 3.0);
         r.press(Qt::Key_M, Qt::AltModifier | Qt::ShiftModifier); NR(A::head(r.w), 0.0);
         r.press(Qt::Key_M, Qt::AltModifier | Qt::ShiftModifier); NR(A::head(r.w), 0.0);
+    }
+
+    // --- linkage
+    {
+        ctx = "linkage switch";
+        auto* link = r.w.findChild<QAction*>("linkage");
+        r.load(F, {1}, 3.0);
+        CK(r.tl.linkMain && link->isChecked());
+        r.press(Qt::Key_QuoteLeft); CK(!r.tl.linkMain && !link->isChecked() && r.undos() == 0);
+        r.press(Qt::Key_M);
+        r.press(Qt::Key_QuoteLeft); CK(r.tl.linkMain);
+        r.press(Qt::Key_QuoteLeft);
+        r.press(Qt::Key_Z, Qt::ControlModifier); CK(!r.tl.linkMain && !link->isChecked());   // undo leaves the switch alone
+        r.press(Qt::Key_AsciiTilde, Qt::ShiftModifier); CK(r.tl.linkMain && link->isChecked());
+    }
+
+    // --- copy / paste attributes
+    {
+        ctx = "copy and paste attributes";
+        Timeline t = F;
+        t.clips[0].fx.blur = 0.5; t.clips[0].tf.x = 0.2;
+        const auto paste = [&](const std::function<void(AttributesDialog*)>& act) {
+            bool seen = false;
+            QTimer poll;
+            QObject::connect(&poll, &QTimer::timeout, &r.w, [&] {
+                if (auto* d = dynamic_cast<AttributesDialog*>(QApplication::activeModalWidget())) { seen = true; act(d); }
+            });
+            poll.start(20);
+            r.press(Qt::Key_V, Qt::ControlModifier | Qt::ShiftModifier);
+            r.w.activateWindow();
+            CK(QTest::qWaitForWindowActive(&r.w));
+            return seen;
+        };
+        r.load(t, {1});
+        CK(!paste([](AttributesDialog* d) { d->reject(); }));       // nothing copied yet: a toast, no window
+        r.load(t, {0});
+        r.press(Qt::Key_C, Qt::ControlModifier | Qt::ShiftModifier);
+        r.tv->setSelected(1);
+        CK(paste([](AttributesDialog* d) { d->reject(); }) && r.undos() == 0 && r.tl.clips[1].fx.blur == 0);
+        CK(paste([](AttributesDialog* d) {
+            for (auto* b : d->findChildren<QCheckBox*>()) if (b->text().startsWith("Position")) b->setChecked(false);
+            d->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok)->click();
+        }));
+        CK(r.undos() == 1 && r.tl.clips[1].fx.blur == 0.5 && r.tl.clips[1].tf.x == 0);
+        CK(paste([](AttributesDialog* d) {                          // the choice is remembered; nothing ticked: nothing to paste
+            for (auto* b : d->findChildren<QCheckBox*>()) { CK(b->isChecked() == !b->text().startsWith("Position")); b->setChecked(false); }
+            CK(!d->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok)->isEnabled());
+            d->reject();
+        }));
+        r.press(Qt::Key_Z, Qt::ControlModifier); CK(r.tl.clips[1].fx.blur == 0);
     }
 
     // --- J K L
@@ -921,7 +972,7 @@ static void windowTests() {
                  {Qt::Key_Z, Qt::ControlModifier}, {Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier}, {Qt::Key_Space, {}}, {Qt::Key_L, {}}, {Qt::Key_J, {}},
                  {Qt::Key_V, Qt::ControlModifier}, {Qt::Key_D, Qt::ControlModifier}, {Qt::Key_X, Qt::ControlModifier}, {Qt::Key_R, {}}, {Qt::Key_Question, Qt::ShiftModifier},
                  {Qt::Key_B, Qt::ControlModifier | Qt::ShiftModifier}, {Qt::Key_Right, Qt::AltModifier}, {Qt::Key_Home, {}}, {Qt::Key_End, {}}, {Qt::Key_Right, {}},
-                 {Qt::Key_K, Qt::AltModifier}, {Qt::Key_E, Qt::ControlModifier}, {Qt::Key_S, Qt::ControlModifier}, {Qt::Key_I, Qt::ControlModifier}, {Qt::Key_Equal, Qt::ControlModifier}}) {
+                 {Qt::Key_K, Qt::AltModifier | Qt::ShiftModifier}, {Qt::Key_E, Qt::ControlModifier}, {Qt::Key_S, Qt::ControlModifier}, {Qt::Key_I, Qt::ControlModifier}, {Qt::Key_Equal, Qt::ControlModifier}}) {
             ctx = QString("start screen key %1+%2").arg(int(k)).arg(int(m));
             press(k, m);
             CK(snapshot(A::tl(w)) == before && A::undo(w).empty() && A::head(w) == 0 && !A::timeline(w)->blade());
@@ -1888,16 +1939,20 @@ int main(int argc, char** argv) {
     theme::apply();
     installEditKeysGuard(qApp);
     if (argc > 1 && QString(argv[1]) == "--renderer-exit") std::_Exit(rendererExitChild());
-    modelTests();
-    cropTests();
-    keymapTests();
-    projectTests();
-    {
-        Rig r;
-        commandTests(r);
+    // qa_test --edit and qa_test --play run one half each
+    const QString part = argc > 1 ? argv[1] : "";
+    if (part != "--play") {
+        modelTests();
+        cropTests();
+        keymapTests();
+        projectTests();
+        {
+            Rig r;
+            commandTests(r);
+        }
+        windowTests();
     }
-    windowTests();
-    playbackTests();
+    if (part != "--edit") playbackTests();
     if (fails) std::printf("qa_test: %d checks FAILED\n", fails);
     else std::printf("qa_test OK\n");
     std::_Exit(fails ? 1 : 0);                             // the playback window stays open: closing it can hang (see rendererExitTest)

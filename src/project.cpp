@@ -340,7 +340,7 @@ bool parseTimeline(const QJsonObject& o, Timeline& t, QString& err) {
     if (t.width < 2 || t.height < 2 || t.width > 16384 || t.height > 16384) { err = "canvas size must be 2..16384 pixels"; return false; }
     if (!(t.fps > 0 && t.fps <= 240)) { err = "fps must be between 0 and 240"; return false; }
 
-    if (!readBool(o, "magnetMain", t.magnetMain, err) || !readNum(o, "rangeIn", t.rangeIn, err)
+    if (!readBool(o, "magnetMain", t.magnetMain, err) || !readBool(o, "linkMain", t.linkMain, err) || !readNum(o, "rangeIn", t.rangeIn, err)
         || !readNum(o, "rangeOut", t.rangeOut, err)) return false;
     for (const char* key : {"rangeIn", "rangeOut"})
         if (o.contains(key) && !(std::isfinite(o.value(key).toDouble()) && o.value(key).toDouble() >= 0)) {
@@ -357,6 +357,8 @@ bool parseTimeline(const QJsonObject& o, Timeline& t, QString& err) {
             if (!v.isDouble()) { err = "'markers' must contain numbers"; return false; }
             t.markers.push_back(v.toDouble());
         }
+        const QJsonArray colors = o.value("markerColors").toArray();
+        for (int i = 0; i < std::min(int(t.markers.size()), int(colors.size())); ++i) t.markers[i].color = std::max(0, colors[i].toInt());
     }
 
     if (o.contains("tracks")) {
@@ -414,8 +416,11 @@ QJsonObject toJson(const Timeline& tl) {
     o["background"] = argb(tl.background);
 
     QJsonArray markers;
-    for (double m : tl.markers) markers.append(m);
+    QJsonArray colors;                                // apart from the times, so an older FrameDeck can open the file
+    for (const Marker& m : tl.markers) { markers.append(m.t); colors.append(m.color); }
     o["markers"] = markers;
+    o["markerColors"] = colors;
+    o["linkMain"] = tl.linkMain;
     o["magnetMain"] = tl.magnetMain;
     if (tl.rangeIn >= 0) o["rangeIn"] = tl.rangeIn;
     if (tl.rangeOut >= 0) o["rangeOut"] = tl.rangeOut;

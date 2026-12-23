@@ -45,6 +45,8 @@ int main(int argc, char** argv) {
     CHECK(km.keys("fwd5") == QList<QKeySequence>{K("Shift+Right")} && km.keys("fwd1s").isEmpty());
     CHECK(km.keys("fullscreen").contains(K("F11")) && km.keys("fullscreen").contains(K("Ctrl+Shift+F")));
     CHECK(km.keys("cheat") == QList<QKeySequence>{K("Shift+?")});
+    CHECK(km.keys("keyframe") == QList<QKeySequence>{K("Alt+Shift+K")} && km.keys("detach") == QList<QKeySequence>{K("Ctrl+Shift+S")});
+    CHECK(km.keys("saveAs") == QList<QKeySequence>{K("Ctrl+Alt+S")});
     CHECK(km.keys("nope").isEmpty() && !km.find("nope"));
     CHECK(!QFile::exists(dir + "/cache/keys.json"));
 

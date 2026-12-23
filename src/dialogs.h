@@ -46,6 +46,15 @@ private:
     QLabel* info;
 };
 
+// Tick boxes for the attributes in `available` (Attribute bits); what was unticked stays unticked next time.
+class AttributesDialog : public QDialog {
+public:
+    AttributesDialog(int available, QWidget* parent = nullptr);
+    int chosen() const;
+private:
+    std::vector<std::pair<int, QCheckBox*>> boxes;
+};
+
 // Runs exportTimeline() on a low-priority thread and shows percent, elapsed and time left.
 // exec() returns when the export ends; error() is "" on success. Cancel (or Esc) stops it.
 class ExportProgress : public QDialog {

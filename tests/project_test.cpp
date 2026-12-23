@@ -65,7 +65,7 @@ bool same(const Track& a, const Track& b) {
 }
 
 bool same(const Timeline& a, const Timeline& b) {
-    FIELD(width); FIELD(height); FIELD(fps); FIELD(background); FIELD(markers); FIELD(magnetMain); FIELD(rangeIn); FIELD(rangeOut);
+    FIELD(width); FIELD(height); FIELD(fps); FIELD(background); FIELD(markers); FIELD(magnetMain); FIELD(linkMain); FIELD(rangeIn); FIELD(rangeOut);
     if (a.tracks.size() != b.tracks.size()) return differs("tracks.size");
     for (std::size_t i = 0; i < a.tracks.size(); ++i)
         if (!same(a.tracks[i], b.tracks[i])) { std::printf("  at track %zu\n", i); return false; }
@@ -82,7 +82,7 @@ Timeline sample() {
     t.height = 720;
     t.fps = 29.97;
     t.background = QColor(12, 34, 56, 200);
-    t.markers = {1.5, 4.25, 12.125};
+    t.markers = {1.5, {4.25, 3}, 12.125};
     t.magnetMain = false;
     t.rangeIn = 1.5; t.rangeOut = 4.25;
     t.tracks = {{TrackKind::Visual, true, false, false},
@@ -197,7 +197,7 @@ int main() {
     Timeline p;
     CHECK_ERR(fromJson(parse("{\"version\":1,\"width\":800,\"clips\":[{\"kind\":\"text\",\"text\":\"hi\",\"track\":0,\"tf\":{\"x\":0.5}}]}"), p, &err));
     CHECK(p.width == 800 && p.height == 1080 && p.fps == 30);
-    CHECK(p.tracks.size() == 5 && p.markers.empty() && p.magnetMain && p.rangeIn < 0 && p.rangeOut < 0);   // old file: magnet on
+    CHECK(p.tracks.size() == 5 && p.markers.empty() && p.magnetMain && p.linkMain && p.rangeIn < 0 && p.rangeOut < 0);   // old file: magnet on
     CHECK(p.clips.size() == 1);
     const Clip& c = p.clips[0];
     CHECK(c.kind == ClipKind::Text && c.text == QLatin1String("hi"));

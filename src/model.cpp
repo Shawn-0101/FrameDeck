@@ -83,6 +83,53 @@ static Keyframe sample(const std::vector<Keyframe>& k, double rel) {
 Transform Clip::tfAt(double timelineT) const { return keys.empty() ? tf : sample(keys, timelineT - start).tf; }
 double Clip::volumeAt(double timelineT) const { return keys.empty() ? volume : sample(keys, timelineT - start).volume; }
 
+int sharedAttributes(const Clip& a, const Clip& b) {
+    const auto has = [](const Clip& c) {
+        int m = 0;
+        if (c.visual()) m |= AttrTransform | AttrBlend | AttrAnimation;
+        if (c.kind == ClipKind::Video || c.kind == ClipKind::Image) m |= AttrColour | AttrEffects | AttrMask | AttrBackground;
+        if (c.kind == ClipKind::Video || c.kind == ClipKind::Audio) m |= AttrAudio;
+        if (c.kind == ClipKind::Text) m |= AttrTextStyle;
+        return m;
+    };
+    return has(a) & has(b);
+}
+
+void pasteAttributes(Clip& to, const Clip& from, int attributes) {
+    const int what = attributes & sharedAttributes(from, to);
+    if (what & (AttrTransform | AttrAudio)) {
+        // Both are keyed together: every key time of either clip stays, each value comes from the clip that owns it now.
+        const Clip old = to;
+        const Clip &a = what & AttrTransform ? from : old, &b = what & AttrAudio ? from : old;
+        to.tf = a.tf;
+        to.volume = b.volume;
+        to.keys = a.keys;
+        if (&a != &b) {
+            for (const Keyframe& k : b.keys)
+                if (std::none_of(a.keys.begin(), a.keys.end(), [&](const Keyframe& o) { return std::abs(o.t - k.t) < 1e-6; })) to.keys.push_back(k);
+            std::sort(to.keys.begin(), to.keys.end(), [](const Keyframe& x, const Keyframe& y) { return x.t < y.t; });
+            for (Keyframe& k : to.keys) { k.tf = a.tfAt(a.start + k.t); k.volume = b.volumeAt(b.start + k.t); }
+        }
+        if (to.kind == ClipKind::Text) {             // a title has no crop
+            const auto uncrop = [](Transform& t) { t.cropL = t.cropT = t.cropR = t.cropB = 0; };
+            uncrop(to.tf);
+            for (Keyframe& k : to.keys) uncrop(k.tf);
+        }
+    }
+    if (what & AttrBlend) to.blend = from.blend;
+    if (what & AttrColour) to.color = from.color;
+    if (what & AttrEffects) to.fx = from.fx;
+    if (what & AttrMask) to.mask = from.mask;
+    if (what & AttrBackground) { to.fill = from.fill; to.fillColor = from.fillColor; to.fillBlur = from.fillBlur; }
+    if (what & AttrAnimation) to.anim = from.anim;
+    if (what & AttrTextStyle) to.style = from.style;
+    if (what & AttrAudio) {
+        to.fadeIn = std::min(from.fadeIn, to.length());
+        to.fadeOut = std::min(from.fadeOut, to.length());
+        to.denoise = from.denoise;
+    }
+}
+
 // How far the animation has entered at t: 0 = hidden .. 1 = at rest (ease-out cubic; the out animation is the
 // in animation run backwards, i.e. ease-in over time). Returns the animation, None when at rest.
 void animSpans(const Clip& c, double* in, double* out) {
@@ -254,14 +301,64 @@ std::vector<double> Timeline::starts() const {
     return s;
 }
 
-void Timeline::syncGroups(const std::vector<double>& was) {
+std::vector<int> Timeline::riders(const std::vector<double>& at, size_t first) const {
+    std::vector<int> ride(clips.size(), -1);
+    if (!linkMain) return ride;
+    std::vector<std::pair<double, int>> main[2];     // start and index, old and new clips
+    std::map<int, int> lead;                         // of each group: its lowest picture, else its lowest sound; -1 = a member is on Main
+    const auto rank = [this](int i) { return std::pair(!clips[i].visual(), clips[i].track); };
+    for (int i = 0; i < int(clips.size()); ++i) {
+        const Clip& c = clips[i];
+        if (c.track == 0) main[size_t(i) >= first].emplace_back(at[i], i);
+        if (!c.group) continue;
+        const auto [it, added] = lead.emplace(c.group, i);
+        if (c.track == 0) it->second = -1;
+        else if (!added && it->second >= 0 && rank(i) < rank(it->second)) it->second = i;
+    }
+    for (auto& m : main) std::sort(m.begin(), m.end());
+    for (int i = 0; i < int(clips.size()); ++i) {
+        const int l = clips[i].group ? lead[clips[i].group] : i;
+        if (l < 0 || clips[i].track == 0 || tracks[clips[l].track].locked) continue;
+        const Clip& c = clips[l];
+        const auto& m = main[size_t(l) >= first];
+        auto it = std::upper_bound(m.begin(), m.end(), std::pair(at[l] + 1e-6, int(clips.size())));
+        if (it == m.begin()) continue;
+        const auto [s, under] = *--it;
+        const double e = s + clips[under].length();
+        if (at[l] < e - 1e-6 && (c.visual() || at[l] + c.length() <= e + 1e-6)) ride[i] = under;
+    }
+    return ride;
+}
+
+void Timeline::settle(const std::vector<int>& ids) {
+    for (int i : ids) {
+        const Clip c = clips[i];
+        if (overlaps(c.track, c.start, c.end(), i)) clips[i].track = freeTrack(tracks[c.track].kind, c.visual() ? 1 : 0, c.start, c.end());
+    }
+}
+
+void Timeline::syncGroups(const std::vector<double>& was, const std::vector<int>& ride) {
+    std::vector<int> partners;
+    const auto shift = [&](int i, double d) {
+        clips[i].start = was[i];
+        if (was[i] + d < 0) trim(i, -d, true);       // -d is the time that lands on 0
+        clips[i].start = std::max(0.0, clips[i].start + d);
+    };
+    std::vector<char> rode(clips.size());
+    for (size_t i = 0; i < clips.size(); ++i) {
+        if (ride[i] < 0 || clips[i].track == 0 || tracks[clips[i].track].locked) continue;
+        const double d = clips[ride[i]].start - was[ride[i]];
+        if (std::abs(d) < 1e-9) continue;
+        shift(int(i), d);
+        rode[i] = 1;
+        partners.push_back(int(i));
+    }
     std::map<int, std::vector<int>> groups;          // members, visual clips from the lowest track up, then sounds
     for (size_t i = 0; i < clips.size(); ++i) if (clips[i].group) groups[clips[i].group].push_back(int(i));
     std::vector<double> moved(clips.size());
     for (size_t i = 0; i < clips.size(); ++i) moved[i] = clips[i].start - was[i];
     // The source time at timeline time 0: equal for a video and its own sound.
     const auto origin = [&](int i) { const Clip& c = clips[i]; return c.reversed ? c.out + was[i] * c.speed : c.in - was[i] * c.speed; };
-    std::vector<int> partners;
     for (auto& [id, members] : groups) {
         std::stable_sort(members.begin(), members.end(), [this](int a, int b) {
             const Clip &x = clips[a], &y = clips[b];
@@ -269,7 +366,7 @@ void Timeline::syncGroups(const std::vector<double>& was) {
         });
         for (int p : members) {
             const Clip& c = clips[p];
-            if (tracks[c.track].locked) continue;
+            if (rode[p] || tracks[c.track].locked) continue;
             int lead = -1;
             double best = 0;
             for (int l : members) {
@@ -284,18 +381,13 @@ void Timeline::syncGroups(const std::vector<double>& was) {
             if (c.visual() && std::abs(moved[lead]) < 1e-9) continue;   // a picture that the edit itself moved stays there when the one below did not move
             const double d = moved[p] = moved[lead], to = was[p] + d;
             if (std::abs(to - clips[p].start) < 1e-9) continue;
-            clips[p].start = was[p];
-            if (to < 0) trim(p, -d, true);           // -d is the time that lands on 0
-            clips[p].start = std::max(0.0, clips[p].start + d);
+            shift(p, d);
         }
     }
-    for (int i : partners) {
-        const Clip c = clips[i];
-        if (overlaps(c.track, c.start, c.end(), i)) clips[i].track = freeTrack(tracks[c.track].kind, c.visual() ? 1 : 0, c.start, c.end());
-    }
+    settle(partners);
 }
 
-bool Timeline::packMain(bool keepOrder) {
+bool Timeline::packMain(bool keepOrder, const std::vector<int>& ride) {
     if (tracks.empty() || tracks[0].locked) return false;
     const std::vector<double> was = starts();
     std::vector<int> ids;
@@ -312,7 +404,7 @@ bool Timeline::packMain(bool keepOrder) {
         clips[i].start = t;
         t += clips[i].length();
     }
-    syncGroups(was);
+    syncGroups(was, ride);
     return moved;
 }
 
