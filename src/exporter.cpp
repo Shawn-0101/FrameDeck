@@ -170,6 +170,35 @@ QString encodeVideo(const Timeline& tl, const ExportSettings& s, const QString& 
     return {};
 }
 
+// Runs ffmpeg to its end. Returns "" or the error text; a failed or cancelled run leaves no file at `out`.
+QString runFfmpeg(const QStringList& args, const QString& out, const std::atomic<bool>& cancel) {
+    QProcess ff;
+    ff.setStandardOutputFile(QProcess::nullDevice());
+    ff.start(ffmpegPath(), QStringList{"-loglevel", "error", "-nostats", "-nostdin", "-y"} + args + QStringList{out});
+    if (!ff.waitForStarted(10000)) return "Cannot start ffmpeg: " + ffmpegPath();
+    while (!ff.waitForFinished(200) && ff.state() == QProcess::Running && !cancel) {}
+    if (cancel) ff.kill();
+    ff.waitForFinished(5000);
+    if (!cancel && ff.exitStatus() == QProcess::NormalExit && ff.exitCode() == 0) return {};
+    QFile::remove(out);
+    return cancel ? "Cancelled" : "ffmpeg failed: " + QString::fromLocal8Bit(ff.readAllStandardError()).right(800).trimmed();
+}
+
+QString encodeWithBest(const Timeline& tl, const ExportSettings& s, const QString& wav, int frames,
+                       const std::function<void(double)>& progress, const std::atomic<bool>& cancel) {
+    // Graphics card first. A driver can also fail in the middle of a film: then software starts again from the beginning.
+    static std::atomic<int> works{0};   // the encoder that made the last export
+    const QStringList encoders{"h264_nvenc", "h264_qsv", "h264_amf", "libopenh264"};
+    const int software = int(encoders.size()) - 1;
+    for (int i = works;;) {
+        int written = 0;
+        const QString err = encodeVideo(tl, s, wav, frames, encoders[i], written, progress, cancel);
+        if (err.isEmpty() && i < software) works = i;
+        if (err.isEmpty() || cancel || i == software) return err;
+        i = written > 60 ? software : i + 1;
+    }
+}
+
 }  // namespace
 
 QString exportTimeline(const Timeline& tl, const ExportSettings& s,
@@ -187,6 +216,9 @@ QString exportTimeline(const Timeline& tl, const ExportSettings& s,
     const int frames = int(std::ceil(dur * s.fps - 1e-6));
     if (frames <= 0) return "The timeline is empty";
 
+    const QString type = QFileInfo(s.path).suffix().toLower();
+    const bool soundOnly = type == "mp3" || type == "wav";
+
     // Reversed clips need their reversed copy (the library may have made it already): make what is missing.
     for (const Clip& c : tl.clips) {
         QString err;
@@ -202,15 +234,23 @@ QString exportTimeline(const Timeline& tl, const ExportSettings& s,
     if (cancel) return "Cancelled";
     if (!ok) return "Audio export failed: " + audioErr;
 
-    // Graphics card first. A driver can also fail in the middle of a film: then software starts again from the beginning.
-    static std::atomic<int> works{0};   // the encoder that made the last export
-    const QStringList encoders{"h264_nvenc", "h264_qsv", "h264_amf", "libopenh264"};
-    const int software = int(encoders.size()) - 1;
-    for (int i = works;;) {
-        int written = 0;
-        const QString err = encodeVideo(tl, s, wav, frames, encoders[i], written, progress, cancel);
-        if (err.isEmpty() && i < software) works = i;
-        if (err.isEmpty() || cancel || i == software) return err;
-        i = written > 60 ? software : i + 1;
+    if (soundOnly) {
+        progress(0.5);
+        return runFfmpeg(QStringList{"-i", wav} + (type == "mp3" ? QStringList{"-c:a", "libmp3lame", "-b:a", "256k"} : QStringList{"-c:a", "copy"}),
+                         s.path, cancel);
     }
+    if (type != "gif") return encodeWithBest(tl, s, wav, frames, progress, cancel);
+
+    // GIF: a good video first, then the best 256 colours of the whole film, then the picture with those colours.
+    ExportSettings v = s;
+    v.path = tmp.filePath("video.mp4");
+    v.videoKbps = std::max(v.videoKbps, 20000);
+    const QString colors = tmp.filePath("colors.png");
+    QString err = encodeWithBest(tl, v, wav, frames, [&](double p) { progress(p * 0.7); }, cancel);
+    if (err.isEmpty()) err = runFfmpeg({"-i", v.path, "-vf", "palettegen=stats_mode=diff"}, colors, cancel);
+    if (err.isEmpty()) {
+        progress(0.85);
+        err = runFfmpeg({"-i", v.path, "-i", colors, "-lavfi", "paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle"}, s.path, cancel);
+    }
+    return err;
 }

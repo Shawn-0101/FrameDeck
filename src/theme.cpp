@@ -66,6 +66,7 @@ static QPainterPath shape(const QString& n) {
     else if (n == "new") { poly({{6, 3}, {14, 3}, {19, 8}, {19, 21}, {6, 21}}, true); poly({{14, 3}, {14, 8}, {19, 8}}); line(9.5, 15, 15.5, 15); line(12.5, 12, 12.5, 18); }
     else if (n == "snap") { p.moveTo(7, 4); p.lineTo(7, 12); p.arcTo(QRectF(7, 7, 10, 10), 180, 180); p.lineTo(17, 4); line(4.5, 4, 9.5, 4); line(14.5, 4, 19.5, 4); }
     else if (n == "magnet") { p.addRoundedRect(QRectF(6, 8, 6, 8), 1, 1); p.addRoundedRect(QRectF(13, 8, 7, 8), 1, 1); line(3, 5, 3, 19); }
+    else if (n == "menu") { line(5, 7, 19, 7); line(5, 12, 19, 12); line(5, 17, 19, 17); }
     else if (n == "link") {
         poly({{10, 8}, {7, 8}}); p.moveTo(7, 8); p.arcTo(QRectF(3, 8, 8, 8), 90, 180); p.lineTo(10, 16);
         poly({{14, 8}, {17, 8}}); p.moveTo(17, 8); p.arcTo(QRectF(13, 8, 8, 8), 90, -180); p.lineTo(14, 16);

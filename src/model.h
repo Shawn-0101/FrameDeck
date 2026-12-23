@@ -140,11 +140,12 @@ struct Clip {
     QString text;            // Text clips
     TextStyle style;
 
-    // Whole source file placed at `start`. Images get 5 s, unlimited trim.
+    // Whole source file placed at `start`. Images get photoLength, unlimited trim.
+    static inline double photoLength = 5;              // seconds, from the Preferences
     static Clip media(ClipKind kind, const QString& path, double dur, double start, int track) {
         Clip c;
         c.kind = kind; c.path = path; c.start = start; c.track = track;
-        if (kind == ClipKind::Image) { c.still = true; c.out = 5; }
+        if (kind == ClipKind::Image) { c.still = true; c.out = photoLength; }
         else { c.out = dur; c.srcDur = dur; }
         return c;
     }

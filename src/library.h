@@ -36,6 +36,9 @@ std::optional<ClipKind> mediaKindOf(const QString& path);
 
 // File dialog filter for the import dialog, built from mediaExts().
 QString mediaFilter();
+// Looks for moved files by name in a folder and its subfolders: old path -> new path. When several files have that name,
+// the one whose folders match the old path best is taken.
+QHash<QString, QString> findMoved(const QStringList& missing, const QString& folder);
 
 // Reversed copy of the clip's source range [in, out]: cache/reversed/<key>.mkv (MJPEG all-intra + PCM, source size).
 // cacheDir empty = dataDir()/cache.
@@ -83,6 +86,9 @@ public:
     QString playPath(const QString& path) const;  // proxy when ready, else original
     int proxiesDone() const { return proxiesMade; }
     int proxiesNeeded() const { return proxiesWanted; }
+    void setMakeProxies(bool on);                 // off: no new ones start; on: also for the files that are open
+    // Deletes the cache files that belong to no open file; `keep` = reversed copies in use. Returns the bytes freed.
+    qint64 deleteUnused(const QStringList& keep);
     double proxySecondsLeft() const;              // -1 while the speed is unknown
     void setFocus(const QStringList& paths);      // these proxies run first, in this order (GUI thread)
 
@@ -123,6 +129,7 @@ private:
     std::vector<QThread*> workers;                // [0] GPU queue, [1] CPU queue
     std::atomic<bool> cancel{false};
     QString cacheDir;
+    bool makeProxies = true;
     int proxiesMade = 0, proxiesWanted = 0, active = 0;
     QElapsedTimer batchClock;                     // restarts when a batch of proxies starts from idle
     double batchDoneSec = 0;                      // source seconds of finished jobs in this batch

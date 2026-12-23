@@ -4,6 +4,7 @@
 #include <QObject>
 #include <atomic>
 #include <memory>
+#include <utility>
 
 // All audio is 48 kHz, stereo, interleaved float (L R L R ...), range -1..1.
 constexpr int kAudioRate = 48000;
@@ -49,14 +50,19 @@ public:
     explicit AudioPlayer(QObject* parent = nullptr);
     ~AudioPlayer() override;
     void setTimeline(std::shared_ptr<const Timeline> tl);   // may be called while playing
-    void play(double t);
+    // rate: 1 = normal, 2 = twice as fast (and higher), -1 = backwards. position() moves at that rate.
+    void play(double t, double rate = 1);
     void stop();
     bool playing() const;
+    std::pair<float, float> takePeaks();   // highest samples (left, right) handed to the device since the last call
     double position() const;   // timeline time of the sample being heard now (the playback clock)
 private:
     struct Impl;
     std::unique_ptr<Impl> d;
 };
+
+// `frames` stereo frames of the timeline played from t at `rate`; negative = backwards from t. Fast rates average, so nothing whistles.
+void mixAtRate(AudioMixer& mixer, double t, double rate, float* out, int frames);
 
 // Converts 48 kHz stereo float input to a device format (rate, channels, sample type) by linear
 // resampling, for devices that refuse 48 kHz float. `frac` carries the fractional input position

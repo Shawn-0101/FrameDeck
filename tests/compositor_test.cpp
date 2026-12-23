@@ -1,5 +1,7 @@
+#include <QImageReader>
 #include "../src/compositor.h"
 #include "../src/exporter.h"
+#include "../src/audio.h"
 #include "../src/media.h"
 #include <QDir>
 #include <QFile>
@@ -436,6 +438,25 @@ int main(int argc, char** argv) {
     cancel = false;
     ExportSettings sw = s; sw.path = clips + "clip01.mp4";
     CHECK(!exportTimeline(e, sw, [](double) {}, cancel).isEmpty());
+
+    // sound only and GIF
+    for (const char* name : {"fmt.mp3", "fmt.wav", "fmt.gif"}) {
+        ExportSettings f = s;
+        f.path = dataDir() + "/tmp/" + name;
+        f.width = 160; f.height = 90; f.fps = 10;
+        double done = 0;
+        const QString why = exportTimeline(e, f, [&](double p) { done = p; }, cancel);
+        if (!why.isEmpty()) std::printf("%s: %s\n", name, qPrintable(why));
+        CHECK(why.isEmpty() && QFileInfo(f.path).size() > 1000);
+        if (f.path.endsWith("gif")) {
+            QImageReader r(f.path);
+            CHECK(r.size() == QSize(160, 90) && std::abs(r.imageCount() - e.duration() * 10) <= 1.5);
+        } else {
+            AudioReader r(f.path);
+            CHECK(r.ok() && std::abs(r.duration() - e.duration()) < 0.1);
+        }
+        QFile::remove(f.path);
+    }
 
     std::puts("compositor_test OK");
     return 0;

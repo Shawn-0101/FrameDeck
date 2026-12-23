@@ -8,7 +8,12 @@
 // Testable helpers behind the export dialog, window title and cut navigation.
 inline const char* const kExportPresets[] = {"Canvas", "2160p", "1440p", "1080p", "720p", "480p"};
 inline const char* const kExportQualities[] = {"Low", "Medium", "High", "Max"};
-inline const int kExportFps[] = {0, 24, 25, 30, 50, 60};      // 0 = canvas fps
+inline const int kExportFps[] = {0, 24, 25, 30, 50, 60, 15, 10};   // 0 = canvas fps
+struct ExportTarget { const char* name; int preset, fps, quality; const char* suffix; };   // indexes of the lists above
+inline const ExportTarget kExportTargets[] = {
+    {"Video (MP4)", 0, 0, 2, "mp4"}, {"YouTube 1080p", 3, 0, 2, "mp4"}, {"YouTube 4K", 1, 0, 3, "mp4"},
+    {"TikTok, Reels, Shorts", 3, 3, 2, "mp4"}, {"Instagram post", 3, 3, 1, "mp4"}, {"Small file for chat", 4, 3, 0, "mp4"},
+    {"Animated picture (GIF)", 5, 6, 2, "gif"}, {"Sound only (MP3)", 0, 0, 2, "mp3"}, {"Sound only (WAV)", 0, 0, 2, "wav"}};
 
 QSize exportSize(const Timeline& tl, int preset);             // index into kExportPresets; keeps the canvas aspect, even sides
 int exportKbps(QSize size, double fps, int quality);          // index into kExportQualities; grows with pixels and fps
@@ -41,7 +46,8 @@ private:
     Timeline tl;
     std::pair<double, double> range;
     QCheckBox* rangeBox = nullptr;
-    QComboBox *preset, *fps, *quality;
+    QString suffix() const;
+    QComboBox *target, *preset, *fps, *quality;
     QLineEdit* pathEdit;
     QLabel* info;
 };

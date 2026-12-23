@@ -229,6 +229,26 @@ int main(int argc, char** argv) {
         }
         QDir(dataDir() + "/tmp/libtest-none").removeRecursively();
     }
+    // unused cache files go, those of open files and half-made ones stay; no proxies while they are off
+    {
+        QTemporaryDir c5(dataDir() + "/tmp/libtest-XXXXXX");
+        MediaLibrary lib(c5.path());
+        lib.setMakeProxies(false);
+        QEventLoop loop;
+        QObject::connect(&lib, &MediaLibrary::mediaReady, &loop, &QEventLoop::quit);
+        QTimer::singleShot(20000, &loop, &QEventLoop::quit);
+        lib.add(clips[0]);
+        loop.exec();
+        CHECK(lib.at(0).ready && lib.at(0).proxyState == ProxyState::None && lib.proxiesNeeded() == 0);
+        const auto put = [&](const QString& f) { QFile o(c5.filePath(f)); if (o.open(QIODevice::WriteOnly)) o.write(QByteArray(1000, 'x')); };
+        put("proxies/old.mkv"); put("scrub/old.proxy.png"); put("reversed/mine.mkv"); put("reversed/old.mkv"); put("proxies/now.part.mkv");
+        const qsizetype thumbs = QDir(c5.filePath("thumbs")).entryList(QDir::Files).size();
+        CHECK(thumbs == 1 && lib.deleteUnused({c5.filePath("reversed/mine.mkv")}) == 3000);
+        CHECK(QFile::exists(c5.filePath("reversed/mine.mkv")) && QFile::exists(c5.filePath("proxies/now.part.mkv")) && !QFile::exists(c5.filePath("proxies/old.mkv")));
+        CHECK(QDir(c5.filePath("thumbs")).entryList(QDir::Files).size() == thumbs);
+        lib.setMakeProxies(true);
+        CHECK(lib.at(0).proxyState == ProxyState::Waiting || lib.at(0).proxyState == ProxyState::Running);
+    }
     if (failures) return 1;
     std::puts("library_test OK");
     return 0;

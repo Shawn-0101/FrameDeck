@@ -68,11 +68,13 @@ ExportDialog::ExportDialog(const Timeline& timeline, const QString& path, QWidge
     preset = new QComboBox; preset->setObjectName("preset");
     fps = new QComboBox; fps->setObjectName("fps");
     quality = new QComboBox; quality->setObjectName("quality");
+    target = new QComboBox; target->setObjectName("target");
+    for (const ExportTarget& t : kExportTargets) target->addItem(t.name);
     for (int i = 0; i < 6; ++i) {
         const QSize s = exportSize(tl, i);
         preset->addItem(i ? kExportPresets[i] : QString("Canvas (%1x%2)").arg(s.width()).arg(s.height()));
-        fps->addItem(i ? QString::number(kExportFps[i]) + " fps" : QString("Canvas (%1 fps)").arg(tl.fps));
     }
+    for (int f : kExportFps) fps->addItem(f ? QString::number(f) + " fps" : QString("Canvas (%1 fps)").arg(tl.fps));
     for (const char* q : kExportQualities) quality->addItem(q);
     preset->setCurrentIndex(0);
     quality->setCurrentIndex(2);
@@ -84,6 +86,7 @@ ExportDialog::ExportDialog(const Timeline& timeline, const QString& path, QWidge
     pathRow->addWidget(pathEdit, 1);
     pathRow->addWidget(browse);
     auto* form = new QFormLayout(this);
+    form->addRow("Export as", target);
     form->addRow("Resolution", preset);
     form->addRow("Frame rate", fps);
     form->addRow("Quality", quality);
@@ -102,17 +105,31 @@ ExportDialog::ExportDialog(const Timeline& timeline, const QString& path, QWidge
     connect(ok, &QDialogButtonBox::accepted, this, &QDialog::accept);
     connect(ok, &QDialogButtonBox::rejected, this, &QDialog::reject);
     connect(browse, &QPushButton::clicked, this, [this] {
-        const QString p = QFileDialog::getSaveFileName(this, "Export video", pathEdit->text(), "MP4 video (*.mp4)");
+        const QString p = QFileDialog::getSaveFileName(this, "Export video", pathEdit->text(), QString("%1 (*.%2)").arg(suffix().toUpper(), suffix()));
         if (!p.isEmpty()) pathEdit->setText(p);
+    });
+    connect(target, &QComboBox::currentIndexChanged, this, [this](int i) {
+        const ExportTarget& t = kExportTargets[i];
+        preset->setCurrentIndex(t.preset);
+        fps->setCurrentIndex(t.fps);
+        quality->setCurrentIndex(t.quality);
+        const bool sound = suffix() == "mp3" || suffix() == "wav";
+        for (QComboBox* c : {preset, fps}) c->setEnabled(!sound);
+        quality->setEnabled(suffix() == "mp4");
+        const QFileInfo f(pathEdit->text().trimmed());
+        if (!f.fileName().isEmpty()) pathEdit->setText(QDir(f.path()).filePath(f.completeBaseName() + "." + suffix()));
+        refresh();
     });
     for (QComboBox* c : {preset, fps, quality}) connect(c, &QComboBox::currentIndexChanged, this, [this] { refresh(); });
     refresh();
 }
 
+QString ExportDialog::suffix() const { return kExportTargets[target->currentIndex()].suffix; }
+
 ExportSettings ExportDialog::settings() const {
     ExportSettings s;
     s.path = pathEdit->text().trimmed();
-    if (!s.path.isEmpty() && QFileInfo(s.path).suffix().isEmpty()) s.path += ".mp4";
+    if (!s.path.isEmpty() && QFileInfo(s.path).suffix().toLower() != suffix()) s.path += "." + suffix();   // the ending chooses the format
     const QSize z = exportSize(tl, preset->currentIndex());
     s.width = z.width(); s.height = z.height();
     s.fps = fps->currentIndex() ? kExportFps[fps->currentIndex()] : tl.fps;
@@ -125,6 +142,8 @@ bool ExportDialog::rangeOnly() const { return rangeBox && rangeBox->isChecked();
 void ExportDialog::refresh() {
     const ExportSettings s = settings();
     const double dur = rangeOnly() ? range.second - range.first : tl.duration();
+    if (suffix() == "gif") { info->setText(QString("%1x%2, %3 fps. Keep it short: a GIF gets large quickly.").arg(s.width).arg(s.height).arg(s.fps)); return; }
+    if (suffix() != "mp4") { info->setText(QString("about %1 MB").arg((suffix() == "mp3" ? 256 : 1536) * dur / 8000, 0, 'f', 1)); return; }
     const double mb = (s.videoKbps + 128) * dur / 8 / 1000;   // 128 kbps AAC
     info->setText(QString("%1x%2, %3 kbps, about %4").arg(s.width).arg(s.height).arg(s.videoKbps)
                   .arg(mb >= 1000 ? QString::number(mb / 1000, 'f', 2) + " GB" : QString::number(mb, 'f', 1) + " MB"));

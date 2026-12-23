@@ -8,8 +8,12 @@
 #include "inspector.h"
 #include "keymap.h"
 #include "keysdialog.h"
+#include "meters.h"
+#include "prefs.h"
 #include "project.h"
 #include "startscreen.h"
+#include "subtitles.h"
+#include "compositor.h"
 #include "theme.h"
 #include "timeline.h"
 #include <QtWidgets>
@@ -73,7 +77,9 @@ static const QString kProjectFilter = "FrameDeck project (*.fdproj)";
 
 class MainWindow : public QMainWindow {
 public:
-    explicit MainWindow(const QString& keysDir = dataDir()) : keys(keysDir) {   // keys.json lives in <keysDir>/cache
+    explicit MainWindow(const QString& keysDir = dataDir()) : keys(keysDir), settingsDir(keysDir), prefs(Prefs::load(keysDir)) {   // keys.json and prefs.json live in <keysDir>/cache
+        Clip::photoLength = prefs.photoSeconds;
+        lib.setMakeProxies(prefs.proxies);
         resize(1400, 860);
         setAcceptDrops(true);
 
@@ -145,14 +151,18 @@ public:
             importFiles(QFileDialog::getOpenFileNames(this, "Import media", {}, mediaFilter()));
         });
         QAction* aExport = act("export", "Export", "export", [this] { exportVideo(); });
+        QAction* aStill = act("still", "Save this frame as a picture...", nullptr, [this] { saveStill(); });
+        QAction* aImportSrt = act("importSrt", "Import subtitles (SRT)...", nullptr, [this] { importSubtitles(); });
+        QAction* aExportSrt = act("exportSrt", "Export subtitles (SRT)...", nullptr, [this] { exportSubtitles(); });
+        QAction* aRelink = act("relink", "Find moved files...", nullptr, [this] { relinkFiles(); });
         act("quit", "Quit", nullptr, [this] { close(); });
 
         // playback
         playAct = act("play", "Play / Pause", "play", [this] { togglePlay(); });
         act("stepBack", "Back 1 frame", nullptr, [this] { seekTo((std::ceil(playhead * tl.fps - 1e-6) - 1) / tl.fps); });
         act("stepFwd", "Forward 1 frame", nullptr, [this] { seekTo((std::floor(playhead * tl.fps + 1e-6) + 1) / tl.fps); });
-        act("back5", "Back 5 frames", nullptr, [=] { seekFrames(-5); });
-        act("fwd5", "Forward 5 frames", nullptr, [=] { seekFrames(5); });
+        act("back5", "Back 5 frames", nullptr, [=] { seekFrames(-prefs.stepFrames); });
+        act("fwd5", "Forward 5 frames", nullptr, [=] { seekFrames(prefs.stepFrames); });
         act("back1s", "Back 1 second", nullptr, [=] { seekFrames(-int(std::lround(tl.fps))); });
         act("fwd1s", "Forward 1 second", nullptr, [=] { seekFrames(int(std::lround(tl.fps))); });
         act("prevCut", "Previous cut", nullptr, [this] { seekTo(prevCut(tl, playhead)); });
@@ -161,7 +171,7 @@ public:
         act("toEnd", "Go to end", nullptr, [this] { seekTo(tl.duration()); });
         act("shuttleBack", "Play backward", nullptr, [this] { setShuttle(shuttleRate < 0 ? std::max(-8.0, shuttleRate * 2) : -1); });
         act("shuttleStop", "Stop", nullptr, [this] { setShuttle(0); });
-        act("shuttleFwd", "Play forward", nullptr, [this] { setShuttle(shuttleRate > 0 ? std::min(8.0, shuttleRate * 2) : playing ? 2 : 1); });
+        act("shuttleFwd", "Play forward", nullptr, [this] { setShuttle(shuttleRate > 0 ? std::min(8.0, shuttleRate * 2) : playing && shuttleRate == 0 ? 2 : 1); });
 
         // edit
         QAction* aSplit = act("split", "Split", "split", [this] { splitAtPlayhead(); });
@@ -201,6 +211,8 @@ public:
         });
 
         // clip
+        QAction* aSlowZoom = act("slowZoom", "Slow zoom (in / out / none)", nullptr,
+                                 [this] { need(timeline->slowZoom(), "Select a video or photo without keyframes of its own"); });
         QAction* aToggle = act("toggleClip", "Clip on / off", nullptr, [this] { need(timeline->toggleSelected(), "Select a clip first"); });
         QAction* aGroup = act("group", "Group", nullptr, [this] { need(timeline->groupSelected(), "Select two or more clips that are not one group yet"); });
         tipBase["group"] = "Group: link the selected clips, for example a video and its audio, so they move together";
@@ -208,7 +220,7 @@ public:
         connect(timeline, &TimelineView::clipMenuRequested, this, [=](QPoint pos) {
             auto* m = new QMenu(this);
             m->setAttribute(Qt::WA_DeleteOnClose);
-            m->addActions({aToggle, aGroup, aUngroup, aDetach, aCopyAttr, aPasteAttr});
+            m->addActions({aToggle, aGroup, aUngroup, aDetach, aSlowZoom, aCopyAttr, aPasteAttr});
             const Clip& c = tl.clips[timeline->selected()];
             aGroup->setEnabled(timeline->canGroup());
             aUngroup->setEnabled(timeline->canUngroup());
@@ -266,6 +278,22 @@ public:
         // view
         QAction* aFull = act("fullscreen", "Fullscreen preview", "fullscreen", [this] { setFullPreview(!fullView->isVisible()); });
         QAction* aKeys = act("keys", "Keyboard shortcuts", "keyboard", [this] { KeysDialog(&keys, this).exec(); });
+        scopesAct = act("scopes", "Colour scopes", nullptr);
+        meterAct = act("meter", "Sound meter", nullptr);
+        for (QAction* a : {scopesAct, meterAct}) a->setCheckable(true);
+        scopes = new ScopeView;
+        scopes->setFixedWidth(260);
+        meter = new AudioMeter;
+        meter->source = [this] { return audio.takePeaks(); };
+        const auto panelSwitch = [this](QAction* a, QWidget* w, bool Prefs::*m) {
+            a->setChecked(prefs.*m);
+            w->setVisible(prefs.*m);
+            connect(a, &QAction::toggled, this, [this, w, m](bool on) {
+                w->setVisible(on);
+                if (prefs.*m != on) { prefs.*m = on; prefs.save(settingsDir); }
+            });
+        };
+        QAction* aPrefs = act("prefs", "Preferences...", nullptr, [this] { showPrefs(); });
         act("cheat", "Show keyboard shortcuts", nullptr, [this] { toggleCheatSheet(this, keys); });
         applyKeys();
         connect(&keys, &Keymap::changed, this, [this] { applyKeys(); });
@@ -307,20 +335,41 @@ public:
         topRow->addWidget(titleLabel);
         topRow->addStretch();
         topRow->addWidget(button(aKeys, false));
+        auto* more = new QToolButton;
+        more->setObjectName("more");
+        more->setIcon(theme::icon("menu"));
+        more->setIconSize({18, 18});
+        more->setToolTip("More commands");
+        more->setFocusPolicy(Qt::NoFocus);
+        more->setPopupMode(QToolButton::InstantPopup);
+        auto* moreMenu = new QMenu(more);
+        moreMenu->addActions({aImportSrt, aExportSrt, aStill, aRelink});
+        moreMenu->addSeparator();
+        moreMenu->addActions({scopesAct, meterAct, aPrefs});
+        more->setMenu(moreMenu);
+        topRow->addWidget(more);
         QToolButton* exportBtn = button(aExport, true);
         exportBtn->setProperty("primary", true);
         topRow->addWidget(exportBtn);
 
-        auto* q = new QComboBox;                       // preview only; export is always full quality
+        auto* q = previewBox = new QComboBox;          // preview only; export is always full quality
         q->addItems({"Preview: Full", "Preview: Half", "Preview: Quarter"});
         q->setFocusPolicy(Qt::NoFocus);
         q->setToolTip("Lower preview quality = smoother playback with many layers. Export is not affected.");
         connect(q, &QComboBox::currentIndexChanged, this, [this](int i) { quality = 1.0 / (1 << i); requestFrame(true); });
+        q->setCurrentIndex(prefs.previewQuality);
         auto* pv = new QWidget;
         auto* pvl = new QVBoxLayout(pv);
         pvl->setContentsMargins(0, 0, 0, 0);
         pvl->setSpacing(8);
-        pvl->addWidget(preview, 1);
+        auto* picture = new QHBoxLayout;
+        picture->setSpacing(8);
+        picture->addWidget(preview, 1);
+        picture->addWidget(scopes);
+        picture->addWidget(meter);
+        panelSwitch(scopesAct, scopes, &Prefs::scopes);
+        panelSwitch(meterAct, meter, &Prefs::meter);
+        pvl->addLayout(picture, 1);
         auto* ctl = new QHBoxLayout;
         ctl->setSpacing(12);
         auto* playBtn = button(playAct, false);
@@ -445,6 +494,7 @@ public:
         connect(timeline, &TimelineView::edited, this, [this] { inspector->showClip(timeline->selected()); requestFrame(true); });
         connect(&renderer, &PreviewRenderer::frameReady, this, [this](const QImage& img, qint64 ms) {
             view()->img = img;
+            scopes->setPicture(img);
             view()->update();
             decodeMs = decodeMs * 0.9 + ms * 0.1;
             ++shown;
@@ -453,8 +503,6 @@ public:
         timer.setTimerType(Qt::PreciseTimer);
         timer.setInterval(16);
         connect(&timer, &QTimer::timeout, this, [this] { tick(); });
-        stepTimer.setInterval(33);
-        connect(&stepTimer, &QTimer::timeout, this, [this] { shuttleTick(); });
 
         auto* stats = new QTimer(this);
         connect(stats, &QTimer::timeout, this, [this] {
@@ -466,9 +514,9 @@ public:
         });
         stats->start(1000);
 
-        auto* autosave = new QTimer(this);
+        autosave = new QTimer(this);
         connect(autosave, &QTimer::timeout, this, [this] { if (modified) ::saveProject(tl, autosavePath(), nullptr); });
-        autosave->start(60000);
+        autosave->start(prefs.autosaveSeconds * 1000);
 
         updateTitle();
         renderer.start(QThread::LowPriority);
@@ -716,8 +764,93 @@ private:
         showEditor();                                // also when the project has no media
         resetDocument(std::move(t), path);
         if (QDir::cleanPath(path) != QDir::cleanPath(autosavePath())) addRecent(dataDir(), path);
-        if (!missing.isEmpty()) QMessageBox::warning(this, "Missing files", "These files were not found:\n" + missing.join('\n'));
+        if (!missing.isEmpty() && !skipConfirm) {
+            QMessageBox box(QMessageBox::Warning, "Missing files", "These files were not found:\n" + missing.join('\n'), QMessageBox::Close, this);
+            QPushButton* find = box.addButton("Find in folder...", QMessageBox::ActionRole);
+            box.exec();
+            if (box.clickedButton() == find) relinkFiles();
+        }
         return true;
+    }
+
+    // Clips and colour presets whose file is gone get the file of the same name from a folder the user chooses. One undo step.
+    void relinkFiles() {
+        QStringList missing;
+        for (const Clip& c : tl.clips) for (const QString& p : {c.path, c.fx.lut})
+            if (!p.isEmpty() && !QFileInfo::exists(p) && !missing.contains(p)) missing << p;
+        if (missing.isEmpty()) { theme::toast(this, "No file is missing"); return; }
+        const QString dir = QFileDialog::getExistingDirectory(this, "Where are the files now?", QFileInfo(projectPath).absolutePath());
+        if (!dir.isEmpty()) relinkFrom(missing, dir);
+    }
+
+    void relinkFrom(const QStringList& missing, const QString& dir) {
+        QApplication::setOverrideCursor(Qt::WaitCursor);
+        const QHash<QString, QString> found = findMoved(missing, dir);
+        QApplication::restoreOverrideCursor();
+        if (found.isEmpty()) { theme::toast(this, "None of the missing files is in that folder"); return; }
+        Timeline before = tl;
+        for (Clip& c : tl.clips) {
+            c.path = found.value(c.path, c.path);
+            c.fx.lut = found.value(c.fx.lut, c.fx.lut);
+        }
+        QStringList media;
+        for (const Clip& c : tl.clips) if (!c.path.isEmpty() && QFileInfo::exists(c.path) && !media.contains(c.path)) media << c.path;
+        importFiles(media);
+        commit(std::move(before));
+        timeline->update();
+        requestFrame(true);
+        theme::toast(this, QString("%1 of %2 missing files found").arg(found.size()).arg(missing.size()));
+    }
+
+    // A file name next to the project, else next to the first clip; never the process's current folder.
+    QString besideProject(const QString& suffix) const {
+        QString dir = projectPath.isEmpty() ? QString() : QFileInfo(projectPath).absolutePath();
+        for (const Clip& c : tl.clips) if (dir.isEmpty() && !c.path.isEmpty()) dir = QFileInfo(c.path).absolutePath();
+        return QDir(dir.isEmpty() ? dataDir() : dir).absoluteFilePath((projectPath.isEmpty() ? "export" : QFileInfo(projectPath).completeBaseName()) + suffix);
+    }
+
+    void saveStill() {
+        if (tl.clips.empty()) { theme::toast(this, "The timeline is empty"); return; }
+        const QString p = QFileDialog::getSaveFileName(this, "Save this frame", besideProject(QString("-%1s.png").arg(playhead, 0, 'f', 2)), "Picture (*.png *.jpg)");
+        if (p.isEmpty()) return;
+        halt();
+        QApplication::setOverrideCursor(Qt::WaitCursor);
+        ReaderPool pool(4, true, reversedMap(tl));    // the originals, full size
+        const bool ok = renderFrame(tl, playhead, {tl.width, tl.height}, pool, true).save(p);
+        QApplication::restoreOverrideCursor();
+        theme::toast(this, ok ? "Saved " + QFileInfo(p).fileName() : "Could not write " + p);
+    }
+
+    void importSubtitles() {
+        const QString p = QFileDialog::getOpenFileName(this, "Import subtitles", {}, "Subtitles (*.srt)");
+        if (!p.isEmpty()) importSubtitlesFrom(p);
+    }
+
+    void importSubtitlesFrom(const QString& path) {
+        QFile f(path);
+        if (!f.open(QIODevice::ReadOnly)) { theme::toast(this, "Could not read " + path); return; }
+        const QByteArray raw = f.readAll();
+        QStringDecoder utf8(QStringDecoder::Utf8);
+        QString text = utf8(raw);
+        if (utf8.hasError()) text = QString::fromLocal8Bit(raw);
+        const std::vector<Subtitle> subs = parseSrt(text);
+        if (subs.empty()) { theme::toast(this, "No subtitles found in this file"); return; }
+        Timeline before = tl;
+        const int n = addSubtitles(tl, subs, textPresets()[3].style, textPresets()[3].y);
+        commit(std::move(before));
+        timeline->setSelected(int(tl.clips.size()) - n);
+        requestFrame(true);
+        theme::toast(this, QString("%1 subtitles added").arg(n));
+    }
+
+    void exportSubtitles() {
+        const QString srt = toSrt(tl);
+        if (srt.isEmpty()) { theme::toast(this, "There are no text clips to export"); return; }
+        const QString p = QFileDialog::getSaveFileName(this, "Export subtitles", besideProject(".srt"), "Subtitles (*.srt)");
+        if (p.isEmpty()) return;
+        QSaveFile f(p);
+        const bool ok = f.open(QIODevice::WriteOnly) && f.write(srt.toUtf8()) >= 0 && f.commit();
+        theme::toast(this, ok ? "Saved " + QFileInfo(p).fileName() : "Could not write " + p);
     }
 
     void openProject() {
@@ -783,29 +916,14 @@ private:
     }
 
     // Stops playback and any J / L shuttle.
-    void halt() {
-        stepTimer.stop();
-        shuttleRate = 0;
-        if (playing) togglePlay();
-    }
+    void halt() { if (playing) stopPlay(); }
 
-    // 0 stops; 1 is normal playback with sound; other rates (J: negative) step the playhead in real time, video only.
+    // 0 stops, 1 is normal playback, 2..8 faster, negative backwards; always with sound.
     void setShuttle(double r) {
         halt();
         if (r == 0) { requestFrame(true); return; }
-        if (r == 1) { togglePlay(); shuttleRate = 1; return; }
+        startPlay(r);
         shuttleRate = r;
-        stepClock.restart();
-        stepTimer.start();
-    }
-
-    void shuttleTick() {
-        const double t = playhead + shuttleRate * stepClock.restart() / 1000.0;
-        if (t <= 0 || t >= tl.duration()) { seekTo(t); return; }   // seekTo stops the shuttle at the end
-        playhead = t;
-        inspector->setPlayhead(t);
-        timeline->setPlayhead(t, true);
-        requestFrame(false);
     }
 
     void seekTo(double t) {
@@ -891,35 +1009,65 @@ private:
         else theme::toast(this, "Too close to the clip edge");
     }
 
-    void togglePlay() {
-        stepTimer.stop();
+    void togglePlay() { if (playing) stopPlay(); else startPlay(1); }
+
+    void startPlay(double rate) {
+        playing = true;
         shuttleRate = 0;
-        playing = !playing;
-        playAct->setIcon(theme::icon(playing ? "pause" : "play"));
-        if (playing) {
-            if (playhead >= tl.duration()) playhead = 0;
-            feed.invalidate();
-            syncSnapshot();                            // the audio thread gets the document
-            feed.restart();
-            audio.play(playhead);
-            fineTimer.set(true);
-            timer.start(std::clamp(int(500 / tl.fps), 4, 16));   // at least two ticks per output frame
-        } else {
-            timer.stop();
-            fineTimer.set(false);
-            audio.stop();
-            requestFrame(true);                        // exact frame where playback stopped
-        }
+        playRate = rate;
+        playAct->setIcon(theme::icon("pause"));
+        if (rate == 1 && playhead >= tl.duration()) playhead = 0;
+        feed.invalidate();
+        syncSnapshot();                                // the audio thread gets the document
+        feed.restart();
+        audio.play(playhead, rate);
+        if (meter->isVisible()) meter->setRunning(true);
+        fineTimer.set(true);
+        timer.start(std::clamp(int(500 / tl.fps), 4, 16));   // at least two ticks per output frame
+    }
+
+    void stopPlay() {
+        playing = false;
+        shuttleRate = 0;
+        playAct->setIcon(theme::icon("play"));
+        timer.stop();
+        fineTimer.set(false);
+        audio.stop();
+        meter->setRunning(false);
+        requestFrame(true);                            // exact frame where playback stopped
+    }
+
+    void showPrefs() {
+        PrefsDialog d(prefs, dataDir() + "/cache", [this] {
+            QStringList keep;                          // the reversed copies of this project, also those that undo brings back
+            const auto collect = [&](const Timeline& t) { for (const Clip& c : t.clips) if (c.reversed) keep << lib.reversedFile(c); };
+            collect(tl);
+            for (const auto* stack : {&undo, &redo}) for (const Timeline& t : *stack) collect(t);
+            return lib.deleteUnused(keep);
+        }, this);
+        if (d.exec() == QDialog::Accepted) applyPrefs(d.prefs());
+    }
+
+    void applyPrefs(const Prefs& p) {
+        prefs = p;
+        if (!prefs.save(settingsDir)) theme::toast(this, "The preferences could not be saved");
+        Clip::photoLength = prefs.photoSeconds;
+        lib.setMakeProxies(prefs.proxies);
+        autosave->start(prefs.autosaveSeconds * 1000);
+        previewBox->setCurrentIndex(prefs.previewQuality);
+        scopesAct->setChecked(prefs.scopes);
+        meterAct->setChecked(prefs.meter);
     }
 
     void tick() {
         playhead = audio.position();             // the audio clock leads; video follows it
-        if (playhead >= tl.duration()) { playhead = tl.duration(); togglePlay(); }
+        if (playRate > 0 && playhead >= tl.duration()) { playhead = tl.duration(); stopPlay(); }
+        else if (playRate < 0 && playhead <= 0) { playhead = 0; stopPlay(); }
         inspector->setPlayhead(playhead);
         timeline->setPlayhead(playhead, true);
         if (timeline->editing()) feed.invalidate();   // a drag changes the document live, before its commit
         syncSnapshot();
-        if (feed.newFrame(playhead, tl.fps)) sendFrame(true);   // 60 ticks a second, one render per output frame
+        if (feed.newFrame(playhead, tl.fps)) sendFrame(playRate == 1 || !playing);   // 60 ticks a second, one render per output frame
     }
 
     // Starts the reversed copies the timeline needs and tells the preview thread which proxies and copies exist.
@@ -957,12 +1105,8 @@ private:
 
     void exportVideo() {
         if (tl.clips.empty()) { QMessageBox::information(this, "Export", "The timeline is empty."); return; }
-        const QString name = (projectPath.isEmpty() ? "export" : QFileInfo(projectPath).completeBaseName()) + ".mp4";
-        // next to the project, else next to the first clip; never the process's current folder
-        QString dir = projectPath.isEmpty() ? QString() : QFileInfo(projectPath).absolutePath();
-        for (const Clip& c : tl.clips) if (dir.isEmpty() && !c.path.isEmpty()) dir = QFileInfo(c.path).absolutePath();
         const auto [rin, rout] = timeline->hasRange() ? timeline->range() : std::pair<double, double>{0, 0};
-        ExportDialog d(tl, QDir(dir.isEmpty() ? dataDir() : dir).absoluteFilePath(name), this, {rin, rout});
+        ExportDialog d(tl, besideProject(".mp4"), this, {rin, rout});
         if (d.exec() != QDialog::Accepted) return;
         const Timeline src = d.rangeOnly() ? cropToRange(tl, rin, rout) : tl;
         if (src.clips.empty()) { QMessageBox::information(this, "Export", "There is nothing inside the range."); return; }
@@ -1007,10 +1151,17 @@ private:
     std::deque<int> appendQueue;
     std::vector<Timeline> undo, redo;
     QHash<QString, QString> pathMap;                 // what the preview thread was last told
-    QTimer timer, stepTimer;
+    QTimer timer;
     FineTimer fineTimer;
-    QElapsedTimer stepClock;
+    QTimer* autosave;
     Keymap keys;
+    QString settingsDir;                             // keys.json and prefs.json
+    Prefs prefs;
+    double playRate = 1;
+    AudioMeter* meter;
+    ScopeView* scopes;
+    QAction *scopesAct, *meterAct;
+    QComboBox* previewBox;
     QHash<QString, QString> tipBase;                 // tool tip text without the key
     double shuttleRate = 0;                          // J / L: -8..8, 0 = not shuttling
     bool playing = false;

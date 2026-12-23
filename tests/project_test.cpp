@@ -1,3 +1,5 @@
+#include "library.h"
+#include "subtitles.h"
 #include "media.h"
 #include "../src/project.h"
 #include <QColor>
@@ -272,6 +274,40 @@ int main() {
     CHECK(!err.isEmpty());
     CHECK(same(tl, before));
     std::puts("  non-JSON and missing file rejected");
+
+    // subtitles
+    {
+        const auto s = parseSrt(QString::fromUtf8("\xEF\xBB\xBF" "1\r\n00:00:01,000 --> 00:00:02,500\r\n<i>Hello</i>\r\nyou\r\n\r\n"
+            "2\r\n00:00:02.000 --> 00:00:03.5\r\nOverlap\r\n3\r\n00:01:00,000 --> 00:01:01,000 X1:0\r\n{\\an8}Top\r\n\r\n"
+            "4\r\n00:00:09,000 --> 00:00:08,000\r\nbackwards\r\n\r\n5\r\nnonsense\r\n"));
+        CHECK(s.size() == 3 && s[0].start == 1 && s[0].end == 2.5 && s[0].text == "Hello\nyou");
+        CHECK(s[1].text == "Overlap" && s[1].start == 2 && s[1].end == 3.5 && s[2].text == "Top" && s[2].start == 60);
+        CHECK(parseSrt("").empty() && parseSrt("1\n00:00:01,000 --> 00:00:02,000").empty());
+        Timeline t;
+        const int tracks = t.trackCount();
+        CHECK(addSubtitles(t, s, TextStyle{}, 0.36) == 3 && t.trackCount() == tracks + 2);   // the overlapping one needs a second track
+        CHECK(t.clips[0].track == tracks && t.clips[1].track == tracks + 1 && t.clips[2].track == tracks && t.clips[0].tf.y == 0.36);
+        const auto back = parseSrt(toSrt(t));
+        CHECK(back.size() == 3);
+        for (size_t i = 0; i < 3; ++i) CHECK(back[i].text == s[i].text && std::abs(back[i].start - s[i].start) < 1e-9 && std::abs(back[i].end - s[i].end) < 1e-9);
+        t.clips[0].enabled = false;
+        t.clips[1].text = "a\n\nb";
+        CHECK(parseSrt(toSrt(t)).size() == 2 && parseSrt(toSrt(t))[0].text == "a\nb");
+        t.tracks[tracks].hidden = true;
+        CHECK(parseSrt(toSrt(t)).size() == 1);
+        CHECK(toSrt(Timeline()).isEmpty());
+        std::puts("  subtitles read and written");
+    }
+
+    // moved files
+    {
+        QDir d(dir.path());
+        for (const char* p : {"new/2024/Trip", "new/2025/Trip", "new/x"}) d.mkpath(p);
+        for (const char* p : {"new/2024/Trip/a.mp4", "new/2025/Trip/A.MP4", "new/x/b.mp4"}) { QFile n(dir.filePath(p)); CHECK(n.open(QIODevice::WriteOnly)); }
+        const auto f = findMoved({"D:/old/2025/Trip/a.mp4", "D:/old/b.mp4", "D:/old/c.mp4"}, dir.filePath("new"));
+        CHECK(f.size() == 2 && f["D:/old/2025/Trip/a.mp4"].endsWith("2025/Trip/A.MP4") && f["D:/old/b.mp4"].endsWith("x/b.mp4"));
+        std::puts("  moved files found");
+    }
 
     std::puts("project_test OK");
     return 0;

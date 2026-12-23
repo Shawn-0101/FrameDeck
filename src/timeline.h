@@ -84,6 +84,7 @@ public:
     bool moveSelectedTracks(int up);              // +1 = one row up, -1 = one row down; kinds, locks and overlaps respected
     bool volumeStep(double db);                   // selected video / audio clips, keyframes included
     bool rotateSelected();                        // +90 degrees on selected visual clips
+    bool slowZoom();                              // selected videos and photos: a slow zoom in over the clip, then out, then none; not when they have other keyframes
     bool resetTransform();                        // position, scale, rotation, opacity of selected visual clips
     bool selectNeighbor(int dir);                 // -1 / +1: the unlocked clip left / right on the same track (nothing selected: the clip under the playhead, Main first, audio last; none if that one is locked)
     void selectUnderPlayhead();

@@ -1,5 +1,6 @@
 #include "media.h"
 #include "../src/audio.h"
+#include <QElapsedTimer>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
@@ -258,6 +259,39 @@ int main(int argc, char** argv) {
     }
 
     { Clip st = w; st.still = true; st.out = 2; mixAt(tlWith({st}), 0); CHECK(peak(o, 0, N) == 0); }   // still clips are silent
+
+    // ---- other speeds and backwards
+    {
+        AudioMixer m;
+        m.setTimeline(tlWith({w}));                            // 1 kHz, 0..2 s
+        const int n = 12000;
+        std::vector<float> fwd(n * 2), back(n * 2), fast(n * 2), four(n * 2);
+        m.mix(0.5, fwd.data(), n);
+        mixAtRate(m, 0.5 + double(n) / kAudioRate, -1, back.data(), n);   // the same 0.25 s, from its end
+        double worst = 0;
+        for (int i = 0; i < n; ++i) worst = std::max(worst, double(std::fabs(back[size_t(i) * 2] - fwd[size_t(n - 1 - i) * 2])));
+        NEAR(worst, 0, 0.02);
+        const auto crossings = [&](const std::vector<float>& b) { int k = 0; for (int i = 1; i < n; ++i) k += (b[size_t(i) * 2] >= 0) != (b[size_t(i - 1) * 2] >= 0); return k; };
+        mixAtRate(m, 0.2, 2, fast.data(), n);
+        NEAR(crossings(fast), 2 * crossings(fwd), 4);          // an octave higher
+        NEAR(rms(fast, 0, n), A, 0.03);
+        mixAtRate(m, 1.8, -4, four.data(), n);
+        NEAR(crossings(four), 4 * crossings(fwd), 8);
+        mixAtRate(m, 0.05, -1, back.data(), n);                // runs past the start: silence there
+        NEAR(rms(back, 4800, 4800), 0, 0.001);
+
+        AudioPlayer p;
+        p.setTimeline(tlWith({w}));
+        for (double rate : {-2.0, 2.0}) {                      // a device can take a moment to start
+            p.play(1.0, rate);
+            QElapsedTimer t;
+            t.start();
+            while (std::abs(p.position() - 1.0) < 0.1 && t.elapsed() < 3000) { QThread::msleep(20); QCoreApplication::processEvents(); }
+            CHECK((p.position() - 1.0) * rate >= 0.2);
+        }
+        const auto [l, r] = p.takePeaks();
+        CHECK(l >= 0 && l <= 1 && r >= 0 && r <= 1);
+    }
 
     // ---- AudioPlayer: works with or without an output device (steady clock fallback)
     {

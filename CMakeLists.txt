@@ -21,7 +21,7 @@ endif()
 # Everything except the window: shared by the app and the tests.
 add_library(fdcore STATIC
     src/model.cpp src/media.cpp src/library.cpp src/audio.cpp src/compositor.cpp
-    src/exporter.cpp src/project.cpp src/playback.cpp src/keymap.cpp)
+    src/exporter.cpp src/project.cpp src/playback.cpp src/keymap.cpp src/subtitles.cpp)
 target_include_directories(fdcore PUBLIC ${FFMPEG_DIR}/include src)
 target_compile_definitions(fdcore PUBLIC FD_DATA_DIR="${_fd_data}")
 target_link_directories(fdcore PUBLIC ${FFMPEG_DIR}/lib)
@@ -33,7 +33,7 @@ add_custom_command(TARGET fdcore POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${FFMPEG_RUNTIME} ${CMAKE_BINARY_DIR})
 
 add_executable(FrameDeck WIN32 src/main.cpp src/dialogs.cpp src/timeline.cpp src/inspector.cpp src/theme.cpp
-    src/mediapanel.cpp src/startscreen.cpp src/keysdialog.cpp)
+    src/mediapanel.cpp src/startscreen.cpp src/keysdialog.cpp src/meters.cpp src/prefs.cpp)
 target_link_libraries(FrameDeck PRIVATE fdcore Qt6::Widgets winmm)
 
 foreach(t model_test pipeline_test audio_test compositor_test project_test library_test keymap_test)
@@ -49,15 +49,15 @@ target_link_libraries(timeline_test PRIVATE fdcore Qt6::Widgets Qt6::Test)
 
 # app_test includes main.cpp (main renamed) to reach the real MainWindow.
 add_executable(app_test tests/app_test.cpp src/dialogs.cpp src/timeline.cpp src/inspector.cpp src/theme.cpp
-    src/mediapanel.cpp src/startscreen.cpp src/keysdialog.cpp)
+    src/mediapanel.cpp src/startscreen.cpp src/keysdialog.cpp src/meters.cpp src/prefs.cpp)
 target_link_libraries(app_test PRIVATE fdcore Qt6::Widgets Qt6::Test winmm)
 
 # qa_test: edge cases of the shortcuts and edit commands; includes main.cpp like app_test.
 add_executable(qa_test tests/qa_test.cpp src/dialogs.cpp src/timeline.cpp src/inspector.cpp src/theme.cpp
-    src/mediapanel.cpp src/startscreen.cpp src/keysdialog.cpp)
+    src/mediapanel.cpp src/startscreen.cpp src/keysdialog.cpp src/meters.cpp src/prefs.cpp)
 target_link_libraries(qa_test PRIVATE fdcore Qt6::Widgets Qt6::Test winmm)
 
 # perf_test: headless benchmark (metrics as "name value unit"); includes main.cpp like app_test to drive the real MainWindow.
 add_executable(perf_test tests/perf_test.cpp src/dialogs.cpp src/timeline.cpp src/inspector.cpp src/theme.cpp
-    src/mediapanel.cpp src/startscreen.cpp src/keysdialog.cpp)
+    src/mediapanel.cpp src/startscreen.cpp src/keysdialog.cpp src/meters.cpp src/prefs.cpp)
 target_link_libraries(perf_test PRIVATE fdcore Qt6::Widgets Qt6::Test psapi winmm)

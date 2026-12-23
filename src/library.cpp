@@ -4,6 +4,7 @@
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
+#include <QDirIterator>
 #include <QFileInfo>
 #include <QProcess>
 #include <QElapsedTimer>
@@ -61,6 +62,26 @@ QString mediaFilter() {
     for (const QStringList* l : {&x.video, &x.image, &x.audio})
         for (const QString& e : *l) all << "*." + e;
     return "Media (" + all.join(' ') + ");;All files (*)";
+}
+
+QHash<QString, QString> findMoved(const QStringList& missing, const QString& folder) {
+    QHash<QString, QStringList> named;                // file name -> the missing paths with that name
+    for (const QString& m : missing) named[QFileInfo(m).fileName().toLower()] << m;
+    // how many folder names above the file are the same
+    const auto alike = [](const QString& a, const QString& b) {
+        const QStringList x = QDir::cleanPath(a).toLower().split('/'), y = QDir::cleanPath(b).toLower().split('/');
+        int n = 0;
+        while (n < std::min(x.size(), y.size()) && x[x.size() - 1 - n] == y[y.size() - 1 - n]) ++n;
+        return n;
+    };
+    QHash<QString, QString> found;
+    QDirIterator it(folder, QDir::Files, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString f = it.next();
+        for (const QString& m : named.value(it.fileName().toLower()))
+            if (!found.contains(m) || alike(m, f) > alike(m, found[m])) found[m] = f;
+    }
+    return found;
 }
 
 MediaLibrary::MediaLibrary(QString cacheFolder, QObject* parent) : QObject(parent) {
@@ -158,7 +179,7 @@ int MediaLibrary::add(const QString& path) {
             m.ready = dur > 0;
             m.probed = true;
             emit mediaReady(idx);
-            if (m.ready && m.height > 540) startProxy(idx);
+            if (makeProxies && m.ready && m.height > 540) startProxy(idx);
             if (m.ready && m.hasAudio) startWave(idx);
         });
     });
@@ -261,6 +282,24 @@ void MediaLibrary::startProxy(int idx) {
         pending.push_back({idx, path, proxyFile, items[idx].dur, items[idx].codec == "hevc"});
     }
     cv.notify_all();
+}
+
+void MediaLibrary::setMakeProxies(bool on) {
+    if (makeProxies == on) return;
+    makeProxies = on;
+    if (on) for (int i = 0; i < count(); ++i)
+        if (items[i].ready && items[i].height > 540 && items[i].proxyState == ProxyState::None) startProxy(i);
+}
+
+qint64 MediaLibrary::deleteUnused(const QStringList& keep) {
+    QSet<QString> used;
+    for (const Media& m : items) used.insert(cacheKey(m.path));
+    for (const QString& k : keep) used.insert(QFileInfo(k).baseName());
+    qint64 freed = 0;
+    for (const char* sub : {"/proxies", "/reversed", "/scrub", "/waves", "/thumbs"})
+        for (const QFileInfo& f : QDir(cacheDir + sub).entryInfoList(QDir::Files))
+            if (!used.contains(f.baseName()) && !f.fileName().contains(".part") && QFile::remove(f.absoluteFilePath())) freed += f.size();
+    return freed;
 }
 
 void MediaLibrary::setFocus(const QStringList& paths) {

@@ -589,6 +589,39 @@ bool TimelineView::rotateSelected() {
     return true;
 }
 
+bool TimelineView::slowZoom() {
+    constexpr double zoom = 1.15;
+    // 0 = none, 1 = in, 2 = out, -1 = keyframes of another kind
+    const auto now = [&](const Clip& c) {
+        if (c.keys.empty()) return 0;
+        if (c.keys.size() != 2 || c.keys[0].t != 0) return -1;
+        const double a = c.keys[0].tf.scale, b = c.keys[1].tf.scale;
+        return std::abs(b - a * zoom) < 1e-6 ? 1 : std::abs(a - b * zoom) < 1e-6 ? 2 : -1;
+    };
+    std::vector<int> ids;
+    for (int i : editable())
+        if (const Clip& c = tl->clips[i]; (c.kind == ClipKind::Video || c.kind == ClipKind::Image) && now(c) >= 0) ids.push_back(i);
+    if (ids.empty()) return false;
+    Timeline b = *tl;
+    const int next = (now(tl->clips[ids[0]]) + 1) % 3;
+    for (int i : ids) {
+        Clip& c = tl->clips[i];
+        if (now(c) == 2) { c.tf = c.keys[1].tf; c.volume = c.keys[1].volume; }
+        else if (now(c) == 1) { c.tf = c.keys[0].tf; c.volume = c.keys[0].volume; }
+        c.keys.clear();
+        if (!next) continue;
+        Keyframe k;
+        k.tf = c.tf;
+        k.volume = c.volume;
+        k.ease1 = kKeyEases[0].ease1; k.ease2 = kKeyEases[0].ease2;   // an even speed
+        c.keys = {k, k};
+        c.keys[1].t = c.length();
+        c.keys[next == 1].tf.scale *= zoom;
+    }
+    finish(b);
+    return true;
+}
+
 bool TimelineView::resetTransform() {
     Timeline b = *tl;
     bool any = false;

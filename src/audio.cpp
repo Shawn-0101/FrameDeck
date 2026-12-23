@@ -353,9 +353,26 @@ size_t convertToDevice(const float* in, size_t inFrames, double& frac, const QAu
     return size_t(end);
 }
 
+void mixAtRate(AudioMixer& mixer, double t, double rate, float* out, int frames) {
+    if (rate == 1) { mixer.mix(t, out, frames); return; }
+    const double k = std::abs(rate);
+    const int m = std::max(1, int(std::lround(frames * k)));
+    std::vector<float> src(size_t(m) * 2);
+    mixer.mix(rate < 0 ? t - double(m) / kAudioRate : t, src.data(), m);
+    for (int i = 0; i < frames; ++i) {
+        const int a = std::min(m - 1, int(i * k)), b = std::clamp(int((i + 1) * k), a + 1, m);
+        for (int c = 0; c < 2; ++c) {
+            float sum = 0;
+            for (int j = a; j < b; ++j) sum += src[size_t(rate < 0 ? m - 1 - j : j) * 2 + c];
+            out[size_t(i) * 2 + c] = sum / (b - a);
+        }
+    }
+}
+
 namespace {
 constexpr int kChunk = 1024;                  // frames mixed per step
 constexpr int kAhead = kAudioRate * 150 / 1000;
+constexpr int kBackChunk = kAudioRate / 4;    // backwards every step is a seek in the file, so the steps are longer
 constexpr int kRing = kAudioRate;             // 1 s of frames, far above kAhead
 }
 
@@ -368,6 +385,8 @@ struct AudioPlayer::Impl {
     std::shared_ptr<const Timeline> tl;
     bool run = false, quit = false;
     unsigned gen = 0;
+    double rate = 1;
+    std::atomic<float> peak[2]{};
     double tmix = 0;                          // timeline time of the next chunk to mix
     std::thread th;
 
@@ -398,6 +417,11 @@ struct AudioPlayer::Impl {
                 const size_t k = (p->rd + i) % kRing;
                 tmp[i * 2] = p->ring[k * 2]; tmp[i * 2 + 1] = p->ring[k * 2 + 1];
             }
+            for (int c = 0; c < 2; ++c) {
+                float top = p->peak[c];
+                for (size_t i = 0; i < need; ++i) top = std::max(top, std::abs(tmp[i * 2 + c]));
+                p->peak[c] = top;
+            }
             const size_t used = std::min(convertToDevice(tmp.data(), need, frac, f, data, want), p->count);
             p->rd = (p->rd + used) % kRing; p->count -= used;
             p->cv.notify_one();
@@ -409,21 +433,21 @@ struct AudioPlayer::Impl {
     void loop() {
         AudioMixer mixer;
         std::shared_ptr<const Timeline> cur;
-        std::vector<float> chunk(size_t(kChunk) * 2);
+        std::vector<float> chunk(size_t(kBackChunk) * 2);
         std::unique_lock<std::mutex> l(m);
         while (!quit) {
             if (!run || count >= size_t(kAhead)) { cv.wait_for(l, std::chrono::milliseconds(20)); continue; }
-            unsigned g = gen; double t = tmix;
+            unsigned g = gen; const double t = tmix, r = rate; const int n = r < 0 ? kBackChunk : kChunk;
             if (tl != cur) { cur = tl; mixer.setTimeline(cur); }
             l.unlock();
-            mixer.mix(t, chunk.data(), kChunk);
+            mixAtRate(mixer, t, r, chunk.data(), n);
             l.lock();
             if (g != gen || !run) continue;            // play() or stop() happened meanwhile
-            for (int i = 0; i < kChunk; ++i) {
+            for (int i = 0; i < n; ++i) {
                 size_t k = (rd + count + i) % kRing;
                 ring[k * 2] = chunk[size_t(i) * 2]; ring[k * 2 + 1] = chunk[size_t(i) * 2 + 1];
             }
-            count += kChunk; tmix += double(kChunk) / kAudioRate;
+            count += n; tmix += r * n / kAudioRate;
         }
     }
 };
@@ -441,8 +465,10 @@ void AudioPlayer::setTimeline(std::shared_ptr<const Timeline> tl) {
     d->tl = std::move(tl);
 }
 
-void AudioPlayer::play(double t) {
+void AudioPlayer::play(double t, double rate) {
     stop();
+    d->rate = rate;                                    // the mixer thread is idle: stop() ended its run
+    d->peak[0] = d->peak[1] = 0;
     d->on = true; d->start = t; d->lastPos = t;
     d->clock.start();
     QAudioDevice info = QMediaDevices::defaultAudioOutput();
@@ -477,9 +503,11 @@ bool AudioPlayer::playing() const { return d->on; }
 
 double AudioPlayer::position() const {
     if (!d->on) return d->lastPos;
-    double p = d->start + (d->hasDevice && d->sink ? d->sink->processedUSecs() / 1e6 : d->clock.nsecsElapsed() / 1e9);
-    return d->lastPos = std::max(d->lastPos, p);       // never go backwards
+    const double p = d->start + d->rate * (d->hasDevice && d->sink ? d->sink->processedUSecs() / 1e6 : d->clock.nsecsElapsed() / 1e9);
+    return d->lastPos = d->rate < 0 ? std::min(d->lastPos, p) : std::max(d->lastPos, p);   // never against the direction
 }
+
+std::pair<float, float> AudioPlayer::takePeaks() { return {d->peak[0].exchange(0), d->peak[1].exchange(0)}; }
 
 // ---------------------------------------------------------------- WAV export
 

@@ -46,9 +46,13 @@ struct AppTestAccess {
     static bool playing(MainWindow& w) { return w.playing; }
     static bool timerOn(MainWindow& w) { return w.timer.isActive(); }
     static QTimer& timer(MainWindow& w) { return w.timer; }
-    static bool stepOn(MainWindow& w) { return w.stepTimer.isActive(); }
+    static bool stepOn(MainWindow& w) { return w.timer.isActive() && w.shuttleRate != 0; }
     static void shuttle(MainWindow& w, double r) { w.setShuttle(r); }
     static void split(MainWindow& w) { w.splitAtPlayhead(); }
+    static ScopeView* scopes(MainWindow& w) { return w.scopes; }
+    static void prefs(MainWindow& w, const Prefs& p) { w.applyPrefs(p); }
+    static void srt(MainWindow& w, const QString& p) { w.importSubtitlesFrom(p); }
+    static void relink(MainWindow& w, const QStringList& m, const QString& dir) { w.relinkFrom(m, dir); }
 };
 using A = AppTestAccess;
 
@@ -402,9 +406,10 @@ static void keymapTests() {
         const QString d = dirFor("round");
         Keymap km(d);
         int n = 0;
-        const Qt::KeyboardModifiers mods[] = {Qt::ControlModifier | Qt::AltModifier, Qt::MetaModifier, Qt::ControlModifier | Qt::AltModifier | Qt::ShiftModifier};
+        const Qt::KeyboardModifiers mods[] = {Qt::ControlModifier | Qt::AltModifier, Qt::MetaModifier, Qt::ControlModifier | Qt::AltModifier | Qt::ShiftModifier,
+                                               Qt::MetaModifier | Qt::ControlModifier, Qt::MetaModifier | Qt::AltModifier};
         for (const KeyCmd& c : Keymap::commands()) {
-            const QKeySequence ks(QKeyCombination(mods[n / 26 % 3], Qt::Key(Qt::Key_A + n % 26)));
+            const QKeySequence ks(QKeyCombination(mods[n / 26], Qt::Key(Qt::Key_A + n % 26)));
             km.setKeys(c.id, {ks});
             ++n;
         }
@@ -871,6 +876,53 @@ static void commandTests(Rig& r) {
         r.press(Qt::Key_M, Qt::ShiftModifier); NR(A::head(r.w), 3.0);
         r.press(Qt::Key_M, Qt::AltModifier | Qt::ShiftModifier); NR(A::head(r.w), 0.0);
         r.press(Qt::Key_M, Qt::AltModifier | Qt::ShiftModifier); NR(A::head(r.w), 0.0);
+    }
+
+    // --- slow zoom: in, out, none
+    {
+        r.go("slow zoom in", F, {0}, 1.0, true, key(Qt::Key_Z, Qt::AltModifier), [&](const Timeline& x) {
+            CK(x.clips[0].keys.size() == 2); NR(x.clips[0].tfAt(0).scale, 1); NR(x.clips[0].tfAt(1.25).scale, 1.075); NR(x.clips[0].tfAt(2.5).scale, 1.15);
+        });
+        r.load(F, {0});
+        r.press(Qt::Key_Z, Qt::AltModifier);
+        r.press(Qt::Key_Z, Qt::AltModifier); NR(r.tl.clips[0].tfAt(0).scale, 1.15); NR(r.tl.clips[0].tfAt(2.5).scale, 1);
+        r.press(Qt::Key_Z, Qt::AltModifier); CK(r.tl.clips[0].keys.empty()); NR(r.tl.clips[0].tf.scale, 1);
+        r.go("slow zoom on a text clip", F, {4}, 1.0, false, key(Qt::Key_Z, Qt::AltModifier));
+        Timeline own = F; own.clips[0].keys.resize(1);
+        r.go("slow zoom leaves other keyframes alone", own, {0}, 1.0, false, key(Qt::Key_Z, Qt::AltModifier));
+    }
+
+    // --- subtitles and moved files through the window
+    {
+        const QString d = dirFor("files");
+        QDir().mkpath(d + "/moved/deep");
+        QFile f(d + "/s.srt");
+        CK(f.open(QIODevice::WriteOnly)); f.write("1\n00:00:01,000 --> 00:00:02,000\nHi\n\n2\n00:00:03,000 --> 00:00:04,000\nThere\n"); f.close();
+        const size_t n = F.clips.size();
+        r.go("import subtitles", F, {}, 0, true, [&] { A::srt(r.w, d + "/s.srt"); }, [&](const Timeline& x) { CK(x.clips.size() == n + 2 && x.clips[n].text == "Hi" && x.tracks.size() == F.tracks.size() + 1); });
+        r.go("import something else as subtitles", F, {}, 0, false, [&] { A::srt(r.w, mediaPath()); });
+        const QString name = QFileInfo(mediaPath()).fileName();
+        QFile::copy(mediaPath(), d + "/moved/deep/" + name);
+        Timeline gone = F; for (Clip& c : gone.clips) if (!c.path.isEmpty()) c.path = "Q:/away/" + name;
+        r.go("find moved files", gone, {}, 0, true, [&] { A::relink(r.w, {"Q:/away/" + name}, d); }, [&](const Timeline& x) { CK(QFileInfo::exists(x.clips[0].path) && x.clips[0].path == x.clips[5].path); });
+        r.go("find moved files in the wrong folder", gone, {}, 0, false, [&] { A::relink(r.w, {"Q:/away/other.mp4"}, d); });
+    }
+
+    // --- scopes, meter and preferences
+    {
+        ctx = "scopes and preferences";
+        r.load(F);
+        auto* sc = r.w.findChild<QAction*>("scopes");
+        CK(!sc->isChecked() && !A::scopes(r.w)->isVisible());
+        r.press(Qt::Key_S, Qt::AltModifier); CK(sc->isChecked() && A::scopes(r.w)->isVisible() && Prefs::load(dataDir() + "/tmp/qa_keys_rig").scopes);
+        r.press(Qt::Key_S, Qt::AltModifier); CK(!A::scopes(r.w)->isVisible());
+        Prefs p; p.stepFrames = 10; p.photoSeconds = 2; p.meter = false;
+        A::prefs(r.w, p);
+        A::seek(r.w, 1.0); r.press(Qt::Key_Right, Qt::ShiftModifier); NR(A::head(r.w), 1.0 + 10 * f);
+        NR(Clip::media(ClipKind::Image, "x.png", 0, 0, 0).length(), 2);
+        CK(!r.w.findChild<QAction*>("meter")->isChecked());
+        A::prefs(r.w, Prefs{});
+        CK(r.undos() == 0);
     }
 
     // --- linkage

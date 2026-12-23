@@ -99,6 +99,20 @@ int main(int argc, char** argv) {
     d.findChild<QComboBox*>("fps")->setCurrentIndex(0);
     s = d.settings();
 
+    // export targets set the other boxes and the file ending
+    {
+        ExportDialog e(tl, out, nullptr);
+        auto* target = e.findChild<QComboBox*>("target");
+        target->setCurrentIndex(6);
+        CHECK(e.settings().path.endsWith(".gif") && e.settings().height == 480 && e.settings().fps == 15);
+        target->setCurrentIndex(7);
+        CHECK(e.settings().path.endsWith(".mp3") && !e.findChild<QComboBox*>("preset")->isEnabled());
+        target->setCurrentIndex(3);
+        CHECK(e.settings().path.endsWith(".mp4") && e.settings().height == 1080 && e.settings().fps == 30 && e.findChild<QComboBox*>("preset")->isEnabled());
+        e.findChild<QLineEdit*>("path")->setText("x.gif");
+        CHECK(e.settings().path == "x.gif.mp4");
+    }
+
     // real export through the progress dialog
     {
         ExportProgress p(tl, s, nullptr);
@@ -615,6 +629,59 @@ int main(int argc, char** argv) {
         CHECK(sheet && sheet->isVisible());
         QTest::qWait(250);
         CHECK(closeCheatSheet(&host) && !closeCheatSheet(&host));
+    }
+
+    // sound meter: up at once, down slowly, clip lamp until a click
+    {
+        AudioMeter m;
+        m.feed(0.5f, 0.0f, 0.03);
+        NEAR(m.level(0), -6.0206); NEAR(m.level(1), -60);
+        m.feed(0, 0, 0.1);
+        NEAR(m.level(0), -10.0206);
+        CHECK(!m.clipped());
+        m.feed(1, 0, 0.03);
+        CHECK(m.clipped());
+        m.grab();
+        QTest::mouseClick(&m, Qt::LeftButton);
+        CHECK(!m.clipped());
+    }
+
+    // scopes: where flat colours end up
+    {
+        const auto lit = [](const QImage& i, int x, int y) { const QRgb c = i.pixel(x, y); return std::max({qRed(c), qGreen(c), qBlue(c)}) > 90; };
+        QImage grey(320, 180, QImage::Format_ARGB32_Premultiplied);
+        grey.fill(QColor(128, 128, 128));
+        const QSize s(256, 129);
+        const QImage w = renderScope(grey, Scope::Waveform, s);
+        CHECK(lit(w, 40, 63) && lit(w, 200, 63) && !lit(w, 40, 20) && !lit(w, 40, 110));
+        const QImage v = renderScope(grey, Scope::Vectorscope, s);
+        CHECK(lit(v, 128, 64) && !lit(v, 160, 40));
+        QImage red(320, 180, QImage::Format_RGB32);
+        red.fill(QColor(255, 0, 0));
+        const QImage p = renderScope(red, Scope::Parade, s);
+        CHECK(lit(p, 30, 0) && lit(p, 128, 128) && !lit(p, 128, 5));
+        const QImage h = renderScope(grey, Scope::Histogram, s);
+        CHECK(lit(h, 128, 100) && !lit(h, 60, 100));
+        CHECK(renderScope(QImage(), Scope::Waveform, s).size() == s && renderScope(grey, Scope::Parade, {3, 3}).size() == QSize(3, 3));
+    }
+
+    // preferences: round trip, wrong values, the window
+    {
+        const QString d = dataDir() + "/tmp/prefs_test";
+        QDir(d).removeRecursively();
+        Prefs p = Prefs::load(d);
+        CHECK(p.photoSeconds == 5 && p.proxies && p.stepFrames == 5);
+        p.photoSeconds = 3; p.previewQuality = 1; p.scopes = true;
+        CHECK(p.save(d) && Prefs::load(d).photoSeconds == 3 && Prefs::load(d).previewQuality == 1 && Prefs::load(d).scopes);
+        QFile f(d + "/cache/prefs.json");
+        CHECK(f.open(QIODevice::WriteOnly)); f.write(R"({"photoSeconds":-4,"stepFrames":"x","previewQuality":9,"proxies":3})"); f.close();
+        p = Prefs::load(d);
+        CHECK(p.photoSeconds == 0.1 && p.stepFrames == 5 && p.previewQuality == 2 && p.proxies);
+        PrefsDialog dlg(Prefs{}, d + "/cache", [] { return 0; });
+        dlg.findChild<QDoubleSpinBox*>("photoSeconds")->setValue(8);
+        dlg.findChild<QCheckBox*>("proxies")->setChecked(false);
+        CHECK(dlg.prefs().photoSeconds == 8 && !dlg.prefs().proxies && dlg.prefs().stepFrames == 5);
+        QDir(d).removeRecursively();
     }
 
     // hover scrub: x over the thumbnail picks a cached frame; the edges clamp

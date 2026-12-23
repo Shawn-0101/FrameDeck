@@ -4,7 +4,7 @@
 #include <functional>
 
 struct ExportSettings {
-    QString path;              // output .mp4
+    QString path;              // .mp4 video, .gif picture, .mp3 / .wav sound only
     int width = 1920, height = 1080;
     double fps = 30;
     int videoKbps = 12000;
